@@ -236,3 +236,5 @@ Every change MUST pass these gates before landing on `main`:
 
 Non-blocking but expected: public `///` doc comments on types and functions
 exposed by each crate; no feature flag left without a retirement timeline.
+
+Decisions taken on this repository's issues are in `.pacenotes/decisions/`, one file each: read those about what you change, and ask before going against one. <!-- pacenotes:decisions -->
