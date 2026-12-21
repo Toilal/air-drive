@@ -49,36 +49,6 @@ impl HttpEngine {
         }
     }
 
-    /// Convert a Drive `files` resource into a [`RemoteFile`].
-    fn parse_remote_file(v: &serde_json::Value) -> Result<RemoteFile> {
-        let id = v
-            .get("id")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| Error::Drive("missing `id` in upload response".into()))?
-            .to_owned();
-        let mime = v
-            .get("mimeType")
-            .and_then(|x| x.as_str())
-            .unwrap_or("application/octet-stream")
-            .to_owned();
-        // Drive returns size as a string; coerce.
-        let size = match v.get("size") {
-            Some(serde_json::Value::String(s)) => s.parse::<i64>().unwrap_or(0),
-            Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0),
-            _ => 0,
-        };
-        let md5 = v
-            .get("md5Checksum")
-            .and_then(|x| x.as_str())
-            .map(str::to_owned);
-        Ok(RemoteFile {
-            id,
-            mime,
-            size,
-            md5,
-        })
-    }
-
     fn content_type_for(name: &str) -> &'static str {
         match name.rsplit('.').next().unwrap_or("") {
             "txt" => "text/plain",
@@ -88,6 +58,36 @@ impl HttpEngine {
             _ => "application/octet-stream",
         }
     }
+}
+
+/// Convert a Drive `files` resource into a [`RemoteFile`].
+pub(crate) fn parse_remote_file(v: &serde_json::Value) -> Result<RemoteFile> {
+    let id = v
+        .get("id")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| Error::Drive("missing `id` in upload response".into()))?
+        .to_owned();
+    let mime = v
+        .get("mimeType")
+        .and_then(|x| x.as_str())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    // Drive returns size as a string; coerce.
+    let size = match v.get("size") {
+        Some(serde_json::Value::String(s)) => s.parse::<i64>().unwrap_or(0),
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0),
+        _ => 0,
+    };
+    let md5 = v
+        .get("md5Checksum")
+        .and_then(|x| x.as_str())
+        .map(str::to_owned);
+    Ok(RemoteFile {
+        id,
+        mime,
+        size,
+        md5,
+    })
 }
 
 #[async_trait::async_trait]
@@ -103,7 +103,7 @@ impl SyncEngine for HttpEngine {
             .http
             .upload_multipart(&metadata, Self::content_type_for(name), &content)
             .await?;
-        Self::parse_remote_file(&response)
+        parse_remote_file(&response)
     }
 
     async fn update(&self, remote_id: &str, local: &Path) -> Result<RemoteFile> {
@@ -113,7 +113,7 @@ impl SyncEngine for HttpEngine {
             .http
             .patch_upload_media(remote_id, Self::content_type_for(name), &content)
             .await?;
-        Self::parse_remote_file(&response)
+        parse_remote_file(&response)
     }
 
     async fn download(&self, remote_id: &str, local: &Path, local_root: &Path) -> Result<()> {
@@ -251,7 +251,7 @@ mod tests {
             "size": "42",
             "md5Checksum": "abcd",
         });
-        let f = HttpEngine::parse_remote_file(&v).unwrap();
+        let f = parse_remote_file(&v).unwrap();
         assert_eq!(f.id, "x");
         assert_eq!(f.size, 42);
         assert_eq!(f.md5.as_deref(), Some("abcd"));
@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn parse_remote_file_defaults_when_size_missing() {
         let v = serde_json::json!({ "id": "x" });
-        let f = HttpEngine::parse_remote_file(&v).unwrap();
+        let f = parse_remote_file(&v).unwrap();
         assert_eq!(f.size, 0);
         assert!(f.md5.is_none());
     }

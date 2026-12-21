@@ -16,6 +16,9 @@
 //!
 //! - **upload**: `rclone copyto <local> airdrive:<parent_id>/<name> --drive-root-folder-id <parent_id>`
 //! - **download**: stages via [`super::staging`] then `rclone copyto airdrive:<id> <stage>`
+//! - **update**: by id via `DriveHttp`, a resumable upload. Not rclone: when the local
+//!   file changes mid-transfer, `rclone copyto` sees a checksum mismatch, removes the
+//!   destination and retries as a new file — trashing the Drive id we track.
 //! - **move_remote**: Drive `files.update` via `DriveHttp` (rename + reparent) —
 //!   a metadata-only op; rclone addresses Drive by path, not id, so `moveto`
 //!   cannot locate a source given only its id.
@@ -338,45 +341,30 @@ impl SyncEngine for RcloneEngine {
     }
 
     async fn update(&self, remote_id: &str, local: &Path) -> Result<RemoteFile> {
-        // Same dance as `download`: look up name + parent via a cheap
-        // files.get call, then let rclone address the file by path (the only
-        // form its Drive backend accepts) and overwrite in place via copyto.
-        let meta =
-            crate::drive::metadata::get_file_raw(&self.http, remote_id, "id,name,parents").await?;
-        let name = meta
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::Drive(format!("file {remote_id} has no `name`")))?
-            .to_owned();
-        let parent_id = meta
-            .get("parents")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|p| p.as_str())
-            .ok_or_else(|| Error::Drive(format!("file {remote_id} has no `parents`")))?
-            .to_owned();
-
-        let mut cmd = self.base_command().await?;
-        cmd.arg("copyto")
-            .arg(local)
-            // Follow symlinks (see `upload`) so a followed symlink's edits propagate.
-            .arg("--copy-links")
-            .arg(format!("{REMOTE_NAME}:{name}"))
-            .arg("--drive-root-folder-id")
-            .arg(&parent_id);
-        self.run(cmd).await?;
-
-        // Re-fetch size + md5 from rclone so the caller can refresh the cached
-        // fingerprint without an extra Drive API round-trip.
-        let mut probe = self.base_command().await?;
-        probe
-            .arg("lsjson")
-            .arg("--hash")
-            .arg(format!("{REMOTE_NAME}:{name}"))
-            .arg("--drive-root-folder-id")
-            .arg(&parent_id);
-        let raw = self.run(probe).await?;
-        parse_lsjson_single(&raw)
+        // Pin the current MIME type: without one, Drive re-detects it from the bytes.
+        let current =
+            crate::drive::metadata::get_file_raw(&self.http, remote_id, "mimeType").await?;
+        let mut source = tokio::fs::File::open(local).await?;
+        let mut metadata = serde_json::Map::new();
+        if let Some(mime) = current.get("mimeType") {
+            metadata.insert("mimeType".to_owned(), mime.clone());
+        }
+        let modified = source.metadata().await?.modified()?;
+        if let Ok(ts) = time::OffsetDateTime::from(modified)
+            .format(&time::format_description::well_known::Rfc3339)
+        {
+            metadata.insert("modifiedTime".to_owned(), ts.into());
+        }
+        let file = self
+            .http
+            .patch_upload_resumable(
+                remote_id,
+                &serde_json::Value::Object(metadata),
+                "id,mimeType,size,md5Checksum",
+                &mut source,
+            )
+            .await?;
+        crate::engine::http::parse_remote_file(&file)
     }
 
     async fn download(&self, remote_id: &str, local: &Path, local_root: &Path) -> Result<()> {
@@ -596,7 +584,7 @@ fn parse_lsjson_single(raw: &[u8]) -> Result<RemoteFile> {
     let size = entry.get("Size").and_then(|x| x.as_i64()).unwrap_or(0);
     let md5 = entry
         .get("Hashes")
-        .and_then(|h| h.get("MD5"))
+        .and_then(|h| h.get("md5").or_else(|| h.get("MD5")))
         .and_then(|x| x.as_str())
         .map(str::to_owned);
     Ok(RemoteFile {
@@ -674,6 +662,13 @@ mod tests {
         let f = parse_lsjson_single(raw).unwrap();
         assert_eq!(f.id, "abc");
         assert_eq!(f.size, 12);
+        assert_eq!(f.md5.as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn parse_lsjson_single_reads_lowercase_hash_key() {
+        let raw = br#"[{"ID":"abc","Size":12,"Hashes":{"md5":"deadbeef"}}]"#;
+        let f = parse_lsjson_single(raw).unwrap();
         assert_eq!(f.md5.as_deref(), Some("deadbeef"));
     }
 
@@ -829,6 +824,82 @@ mod tests {
         // No DELETE mock is mounted: if the engine issued one, wiremock would 404
         // and `delete_remote` would error. A clean return proves it PATCHed.
         engine.delete_remote("file-abc").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_overwrites_by_id_without_rclone() {
+        use wiremock::matchers::{body_partial_json, body_string, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/files/file-abc"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "mimeType": "application/x-keepass2" })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/upload/files/file-abc"))
+            .and(query_param("uploadType", "resumable"))
+            .and(body_partial_json(serde_json::json!({
+                "mimeType": "application/x-keepass2",
+                "modifiedTime": "2026-12-21T11:12:43Z",
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("location", format!("{}/session", server.uri())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/session"))
+            .and(body_string("new content"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "file-abc",
+                "mimeType": "application/x-keepass2",
+                "size": "11",
+                "md5Checksum": "cafe",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("db.kdbx");
+        std::fs::write(&local, b"new content").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&local)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_797_851_563))
+            .unwrap();
+
+        let token = Arc::new(StaticToken::new("t"));
+        let http = DriveHttp::with_bases(
+            token.clone(),
+            server.uri(),
+            format!("{}/upload", server.uri()),
+        )
+        .unwrap();
+        let mut binary = dummy_binary();
+        binary.path = PathBuf::from("/nonexistent/rclone");
+        let engine = RcloneEngine::new(
+            binary,
+            token,
+            None,
+            None,
+            dir.path().to_path_buf(),
+            http,
+            RemoteDeleteMode::Trash,
+        );
+
+        let rf = engine.update("file-abc", &local).await.unwrap();
+        assert_eq!(rf.id, "file-abc");
+        assert_eq!(rf.size, 11);
+        assert_eq!(rf.md5.as_deref(), Some("cafe"));
     }
 
     #[tokio::test]

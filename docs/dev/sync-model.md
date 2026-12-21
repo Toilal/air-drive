@@ -85,6 +85,17 @@ parent chain), the row moves to `synced`; this is
 the state the shell overlay reads for its per-file emblem. Only `pending_*` rows
 are promoted — a `conflict` or `skipped` row keeps its state.
 
+**Uploading an edit.** `update` replaces the content of the tracked Drive id with
+a resumable upload through the Drive API. Drive swaps the content only once every
+byte has arrived, so an interrupted transfer leaves the remote file as it was. It
+is not routed through `rclone copyto`: when the local file changes mid-transfer
+(an editor or password manager saving several times in a row), rclone finds a
+checksum mismatch, removes the destination and retries as a new file. The tracked
+id would end up in Drive's trash, and that trash would come back through
+`changes.list` as a deletion of the local file. The dispatcher records the
+fingerprint Drive reports, not the hash taken before the transfer, so a file that
+changed in between is compared against what Drive actually holds.
+
 `delete_remote` (and the directory variant) is addressed **by Drive id**, not by
 path: the engine PATCHes `trashed=true` or issues a `files.delete`, depending on
 [`[sync].remote_deletes`](../user/configuration.md#sync--synchronisation-policy)
