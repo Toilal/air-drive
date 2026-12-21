@@ -151,6 +151,9 @@ fn carry_along(from: &Path, to: &Path, pending: &mut Pending, deadline: Instant)
             },
         };
         deadline += Duration::from_nanos(1);
+        if let WatchEvent::Renamed { from, .. } = &ev {
+            hold_deletion_above(from, deadline, pending);
+        }
         pending.insert(key_of(&ev), (ev, deadline));
     }
 }
@@ -287,6 +290,28 @@ mod tests {
                 Created("e/new".into()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_that_leaves_a_deleted_folder_for_a_renamed_one_comes_out_before() {
+        use WatchEvent::Deleted;
+        for from in ["p/x", "p/sub/x"] {
+            let burst = [
+                renamed(from, "d/x"),
+                Deleted("p".into()),
+                Deleted("other".into()),
+                renamed("d", "e"),
+            ];
+            assert_eq!(
+                debounced(&burst).await,
+                [
+                    Deleted("other".into()),
+                    renamed("d", "e"),
+                    renamed(from, "e/x"),
+                    Deleted("p".into()),
+                ]
+            );
+        }
     }
 
     #[tokio::test]
