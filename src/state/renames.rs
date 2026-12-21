@@ -116,7 +116,8 @@ fn save_over(
     }) else {
         return Ok(false);
     };
-    delete(tx, item)?;
+    // Its first upload may be running.
+    replace(tx, item, now)?;
     tx.execute(
         "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2",
         params![saved.id.0, Operation::DeleteRemote.as_sql()],
@@ -751,8 +752,16 @@ mod tests {
         s.queue("a", Operation::DeleteRemote).await;
         s.add("tmp", None, ItemState::PendingLocal).await;
         s.queue("tmp", Operation::Upload).await;
+        let tmp = s.id("tmp").await;
         s.rename("tmp", "a").await;
-        assert_eq!(s.rows().await, ["a = a: upload"]);
+        // The upload of the new file was running.
+        link_remote(s.db.connection(), tmp, "late", "tmp", 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            s.rows().await,
+            ["(replaced) = late: delete_remote", "a = a: upload"]
+        );
 
         let s = State::new(&[]).await;
         s.add("a.gdoc", Some("doc"), ItemState::Skipped).await;
