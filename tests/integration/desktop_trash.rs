@@ -374,6 +374,38 @@ async fn a_new_folder_can_take_the_name_of_a_trashed_one() {
     daemon.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_folder_restored_under_another_name_comes_back_there() {
+    let env = Env::new().await;
+    let dir = env.synced_dir(None, "docs");
+    let child = env.synced_file(Some(&dir), "docs/a.txt", b"aaa");
+    let daemon = env.start().await;
+    env.set_trashed(&[&dir, &child], true);
+    wait_gone(&env.local("docs")).await;
+
+    env.mock
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .get_mut(&dir)
+        .unwrap()
+        .name = "archive".to_owned();
+    env.set_trashed(&[&dir, &child], false);
+    wait_content(&env.local("archive/a.txt"), b"aaa").await;
+    tokio::time::sleep(SETTLE).await;
+    daemon.shutdown().await;
+    assert!(!env.local("docs").exists());
+    assert_eq!(
+        env.drive(),
+        ["a.txt", "archive"].map(|n| (n.to_owned(), false))
+    );
+    assert_eq!(
+        env.rows(),
+        ["archive", "archive/a.txt"].map(|p| (p.to_owned(), false))
+    );
+}
+
 /// Within one poll, in both orders: what Drive moved out of the folder is kept.
 #[tokio::test]
 async fn a_file_moved_out_of_a_trashed_folder_stays() {

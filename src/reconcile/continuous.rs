@@ -20,7 +20,7 @@ use crate::drive::changes::RemoteChange;
 use crate::error::{Error, Result};
 use crate::reconcile::shortcut;
 use crate::state::Db;
-use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem};
+use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
 use crate::state::unix_now;
@@ -468,6 +468,12 @@ pub async fn apply_remote(
                 .await?;
                 enqueue_write_shortcut(db, new_id, &file.mime_type, &file.id).await?;
             }
+            Some(existing) if existing.trashed_at.is_some() => {
+                // Restored from trash → clear the tombstone and re-write the pointer.
+                if revive_tombstone(db, local_root, &existing, &rel).await? {
+                    enqueue_write_shortcut(db, existing.id, &file.mime_type, &file.id).await?;
+                }
+            }
             Some(existing) if existing.relative_path != rel => {
                 // The doc was renamed on Drive → rename the local shortcut to match.
                 let payload = ops::encode_payload(&ops::RenamePayload {
@@ -482,11 +488,6 @@ pub async fn apply_remote(
                 )
                 .await?;
             }
-            Some(existing) if existing.trashed_at.is_some() => {
-                // Restored from trash → clear the tombstone and re-write the pointer.
-                items::clear_trashed(db.connection(), existing.id).await?;
-                enqueue_write_shortcut(db, existing.id, &file.mime_type, &file.id).await?;
-            }
             Some(_) => { /* unchanged (e.g. a content edit) — the pointer is stable */ }
         }
         return Ok(());
@@ -500,16 +501,22 @@ pub async fn apply_remote(
         Some(item) => {
             // Restore: the row is a tombstone (file was trashed on Drive, local
             // copy removed) and the file is back. Clear the tombstone and
-            // re-download to the ORIGINAL path — re-using this row, so no
-            // duplicate is created (#8). Checked before echo suppression because
+            // re-download to where Drive has it now, usually the original path —
+            // re-using this row, so no duplicate is created (#8). Checked before echo suppression because
             // a restore usually carries the same md5 the row still remembers.
             if item.trashed_at.is_some() {
-                items::clear_trashed(db.connection(), item.id).await?;
+                let rel = change
+                    .relative_path
+                    .as_deref()
+                    .unwrap_or(&item.relative_path);
+                if !revive_tombstone(db, local_root, &item, rel).await? {
+                    return Ok(());
+                }
                 let payload = ops::encode_payload(&ops::DownloadPayload {
                     remote_id: file.id.clone(),
                     size: remote_size,
                     md5: remote_md5.clone(),
-                    relative_path: item.relative_path.to_string(),
+                    relative_path: rel.to_owned(),
                 });
                 ops::enqueue(
                     db.connection(),
@@ -732,6 +739,28 @@ async fn release_tombstoned_path(
         items::delete(db.connection(), item.id).await?;
     }
     Ok(())
+}
+
+/// Turn the tombstone of a file restored on Drive into a live row at `rel`, where
+/// Drive has it now. `false`, and nothing done, when another item holds that path.
+async fn revive_tombstone(db: &Db, local_root: &Path, item: &SyncItem, rel: &str) -> Result<bool> {
+    let conn = db.connection();
+    if rel != item.relative_path {
+        release_tombstoned_path(db, item.mapping_id, local_root, rel).await?;
+        if items::get_by_relative_path(conn, item.mapping_id, rel)
+            .await?
+            .is_some()
+        {
+            tracing::warn!(
+                relative_path = rel,
+                "restored on Drive where another item already is; not brought back"
+            );
+            return Ok(false);
+        }
+        items::set_relative_path(conn, item.id, rel).await?;
+    }
+    items::clear_trashed(conn, item.id).await?;
+    Ok(true)
 }
 
 /// Whether something is at `path`, a dangling symlink included.
@@ -985,6 +1014,31 @@ mod tests {
         let paths: Vec<_> = rows.iter().map(|i| i.relative_path.as_str()).collect();
         assert_eq!(paths, ["recreated.txt"]);
         assert!(ops::count_by_op(db.connection()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_doc_restored_under_another_name_is_written_there() {
+        let (tmp, db, mapping_id) = setup().await;
+        let id = insert_synced(&db, mapping_id, "Notes.gdoc", ItemKind::File).await;
+        items::mark_trashed(db.connection(), id, 5).await.unwrap();
+        apply_remote(
+            native_change("Notes.gdoc", "Plan", "Plan"),
+            &db,
+            mapping_id,
+            tmp.path(),
+            &InFlightOps::new(),
+        )
+        .await
+        .unwrap();
+        let item = items::get_by_id(db.connection(), id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.relative_path, "Plan.gdoc");
+        assert_eq!(item.trashed_at, None);
+        let counts = ops::count_by_op(db.connection()).await.unwrap();
+        assert_eq!(counts.get(&Operation::WriteShortcut), Some(&1));
+        assert_eq!(counts.get(&Operation::RenameLocal), None);
     }
 
     #[tokio::test]

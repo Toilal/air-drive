@@ -137,8 +137,8 @@ the deletion is retried; it shows as a pending deletion in `air-drive status`.
 Set `local_deletes = "permanent"` to **erase** the local copy instead, so that the
 trash does not use disk space; this is **not recoverable** locally.
 
-Whatever the setting, a file restored from Drive's trash comes back at its original
-path (see [sync model](../dev/sync-model.md#deletions-on-drive)).
+Whatever the setting, a file restored from Drive's trash comes back where Drive has
+it now (see [sync model](../dev/sync-model.md#deletions-on-drive)).
 
 ## Native Google Docs
 
