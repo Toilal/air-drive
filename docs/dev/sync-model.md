@@ -56,6 +56,10 @@ destination tells (`watch::resolve_rename`):
   backup name (`*~`) before writing the new one;
 - a **file leaving its ignored name** is a `Created`.
 
+Renames in a row (`a` to `b`, then `b` to `c`) are followed as one, by the debouncer, or
+by the watcher when an intermediate folder with an ignored name was already gone when its
+rename was read.
+
 When something with an ignored name is removed or moved out of the tree, nothing on disk
 tells what it was. The watcher emits a `DeletedIfDir`, which `apply_local` handles as a
 `Deleted` when a folder is synced at that path, and drops otherwise.

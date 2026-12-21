@@ -2011,6 +2011,16 @@ async fn us2_13_folder_with_an_ignored_name_is_renamed_on_drive() {
 }
 
 #[tokio::test]
+async fn us2_13_folder_renamed_twice_in_a_row_keeps_its_drive_ids() {
+    let s = Synced::start(&["d/", "d/x.txt"]).await;
+    s.rename("d", "d~");
+    s.rename("d~", "e");
+    let renamed = [("d", "e", false), ("d/x.txt", "e/x.txt", false)];
+    s.wait_remote(&renamed).await;
+    s.settle(&renamed).await;
+}
+
+#[tokio::test]
 async fn us2_13_folder_with_an_ignored_name_is_deleted_on_drive() {
     let s = Synced::start(&["moved~/", "removed~/", "removed~/x.txt"]).await;
     std::fs::rename(s.local("moved~"), s.fx.config_dir.join("moved")).unwrap();

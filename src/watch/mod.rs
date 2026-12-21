@@ -44,11 +44,34 @@ const RENAME_CORRELATION_TTL: Duration = Duration::from_secs(1);
 /// emitted on an otherwise quiet tree (worst case TTL + this interval).
 const RENAME_REAP_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Rename `From` halves buffered by tracker (cookie), shared between the notify
+/// A buffered rename `From` half.
+#[derive(Debug)]
+struct RenameSource {
+    path: PathBuf,
+    seen: Instant,
+    /// Where it was renamed, when it was gone from there too soon to tell whether it is
+    /// a folder.
+    renamed_to: Option<PathBuf>,
+}
+
+impl RenameSource {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            seen: Instant::now(),
+            renamed_to: None,
+        }
+    }
+}
+
+/// Rename `From` halves by tracker (cookie).
+type PendingRenames = HashMap<usize, RenameSource>;
+
+/// The [`PendingRenames`], shared between the notify
 /// callback (which inserts/correlates) and the reaper task (which times out
 /// uncorrelated halves into deletions). A plain `std::sync::Mutex` is enough:
 /// every critical section is a quick map operation with no `.await` inside.
-type SharedRenames = Arc<Mutex<HashMap<usize, (PathBuf, Instant)>>>;
+type SharedRenames = Arc<Mutex<PendingRenames>>;
 
 /// Compile a list of glob patterns into a matcher. Each pattern is matched
 /// against the **file name** (not the full path) at runtime — see
@@ -229,7 +252,7 @@ fn convert_event(
     root: &Path,
     ignore: &GlobSet,
     symlinks: SymlinkPolicy,
-    pending_renames: &mut HashMap<usize, (PathBuf, Instant)>,
+    pending_renames: &mut PendingRenames,
 ) -> Vec<WatchEvent> {
     let mut out = Vec::new();
     let stage_dir = root.join(crate::engine::staging::PARTIAL_DIR);
@@ -259,7 +282,7 @@ fn convert_event(
             if let (Some(t), Some(p)) = (tracker, paths.first())
                 && (has_ignored_name(p, ignore) || accepted(p))
             {
-                pending_renames.insert(t, ((*p).clone(), Instant::now()));
+                pending_renames.insert(t, RenameSource::new((*p).clone()));
             }
         }
         EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
@@ -329,29 +352,35 @@ fn resolve_rename(
     root: &Path,
     ignore: &GlobSet,
     symlinks: SymlinkPolicy,
-    pending_renames: &mut HashMap<usize, (PathBuf, Instant)>,
+    pending_renames: &mut PendingRenames,
 ) -> Option<WatchEvent> {
     let source_ignored = tracker
         .and_then(|t| pending_renames.get(&t))
-        .is_some_and(|(from, _)| has_ignored_name(from, ignore));
-    let mut take_source = || {
+        .is_some_and(|source| has_ignored_name(&source.path, ignore));
+    let take_source = |pending: &mut PendingRenames| {
         tracker
-            .and_then(|t| pending_renames.remove(&t))
-            .map(|(from, _)| from)
+            .and_then(|t| pending.remove(&t))
+            .map(|source| source.path)
     };
 
     if crate::trash::is_in_trash(to, root) {
-        return take_source().map(|from| deletion(from, ignore));
+        return take_source(pending_renames).map(|from| deletion(from, ignore));
     }
     // In this order, a destination vanishing in between is seen as gone.
     let kind = classify_local(to, root, symlinks);
     let is_gone = std::fs::symlink_metadata(to).is_err();
     let is_folder = kind == Some(LocalKind::Dir);
     if !is_folder && (has_ignored_name(to, ignore) || (is_gone && source_ignored)) {
+        if is_gone && let Some(source) = tracker.and_then(|t| pending_renames.get_mut(&t)) {
+            source.renamed_to = Some(to.to_path_buf());
+        }
         return None;
     }
 
-    let source = take_source();
+    let mut source = take_source(pending_renames);
+    if is_folder {
+        source = source.map(|from| first_source(from, pending_renames));
+    }
     if to.starts_with(root.join(crate::engine::staging::PARTIAL_DIR))
         || (kind.is_none() && !is_gone)
     {
@@ -364,6 +393,24 @@ fn resolve_rename(
         },
         _ => WatchEvent::Created(to.to_path_buf()),
     })
+}
+
+/// Where a folder last seen at `path` was before the renames whose destination was gone
+/// already, taking these out of `pending_renames`. A path that exists again is not
+/// followed.
+fn first_source(mut path: PathBuf, pending_renames: &mut PendingRenames) -> PathBuf {
+    while let Some(tracker) = pending_renames
+        .iter()
+        .find(|(_, source)| {
+            source.renamed_to.as_ref() == Some(&path)
+                && std::fs::symlink_metadata(&source.path).is_err()
+        })
+        .map(|(tracker, _)| *tracker)
+        && let Some(source) = pending_renames.remove(&tracker)
+    {
+        path = source.path;
+    }
+    path
 }
 
 /// The event for a path that left the tree.
@@ -386,19 +433,15 @@ fn has_ignored_name(path: &Path, ignore: &GlobSet) -> bool {
 /// than `ttl`. A `From` with no following `To` within the TTL was a move out of
 /// the watched tree (commonly into the desktop trash); each returned path is a
 /// deletion the caller must propagate. Pure and time-injectable for testing.
-fn drain_stale_renames(
-    pending: &mut HashMap<usize, (PathBuf, Instant)>,
-    now: Instant,
-    ttl: Duration,
-) -> Vec<PathBuf> {
+fn drain_stale_renames(pending: &mut PendingRenames, now: Instant, ttl: Duration) -> Vec<PathBuf> {
     let stale: Vec<usize> = pending
         .iter()
-        .filter(|(_, (_, seen))| now.duration_since(*seen) >= ttl)
+        .filter(|(_, source)| now.duration_since(source.seen) >= ttl)
         .map(|(t, _)| *t)
         .collect();
     stale
         .into_iter()
-        .filter_map(|t| pending.remove(&t).map(|(p, _)| p))
+        .filter_map(|t| pending.remove(&t).map(|source| source.path))
         .collect()
 }
 
@@ -779,12 +822,13 @@ mod tests {
     /// and removes them, leaving fresh ones buffered.
     #[test]
     fn drain_stale_renames_returns_only_expired() {
-        let mut pending: HashMap<usize, (PathBuf, Instant)> = HashMap::new();
+        let mut pending: PendingRenames = HashMap::new();
         let now = Instant::now();
         let old = PathBuf::from("/x/old.txt");
         let fresh = PathBuf::from("/x/fresh.txt");
-        pending.insert(1, (old.clone(), now - Duration::from_secs(10)));
-        pending.insert(2, (fresh.clone(), now));
+        pending.insert(1, RenameSource::new(old.clone()));
+        pending.insert(2, RenameSource::new(fresh.clone()));
+        pending.get_mut(&1).unwrap().seen = now - Duration::from_secs(10);
 
         let drained = drain_stale_renames(&mut pending, now, RENAME_CORRELATION_TTL);
 
@@ -799,10 +843,11 @@ mod tests {
     fn convert_sweeps_expired_from_into_deleted() {
         let m = default_matcher();
         let root = Path::new("/x");
-        let mut pending: HashMap<usize, (PathBuf, Instant)> = HashMap::new();
+        let mut pending: PendingRenames = HashMap::new();
         let gone = root.join("gone.txt");
         // A From from 10s ago that never got a To (moved to trash).
-        pending.insert(99, (gone.clone(), Instant::now() - Duration::from_secs(10)));
+        pending.insert(99, RenameSource::new(gone.clone()));
+        pending.get_mut(&99).unwrap().seen -= Duration::from_secs(10);
 
         // An unrelated fresh `From` arrives and triggers the sweep.
         let other = root.join("other.txt");
@@ -862,7 +907,7 @@ mod tests {
         pending
             .lock()
             .unwrap()
-            .insert(7, (gone.clone(), Instant::now()));
+            .insert(7, RenameSource::new(gone.clone()));
 
         let (tx, mut rx) = mpsc::channel::<WatchEvent>(8);
         // ttl = 0 → the entry is stale on the first tick.
@@ -926,15 +971,16 @@ mod tests {
     /// What inotify reports for `from` renamed to `to`, the disk being as it is now.
     fn convert_rename(
         root: &Path,
+        tracker: usize,
         from: &Path,
         to: &Path,
-        pending: &mut HashMap<usize, (PathBuf, Instant)>,
+        pending: &mut PendingRenames,
     ) -> Vec<WatchEvent> {
         let m = default_matcher();
         [
-            rename(RenameMode::From, 5, &[from]),
-            rename(RenameMode::To, 5, &[to]),
-            rename(RenameMode::Both, 5, &[from, to]),
+            rename(RenameMode::From, tracker, &[from]),
+            rename(RenameMode::To, tracker, &[to]),
+            rename(RenameMode::Both, tracker, &[from, to]),
         ]
         .iter()
         .flat_map(|ev| convert_event(ev, root, &m, SymlinkPolicy::Skip, pending))
@@ -942,7 +988,7 @@ mod tests {
     }
 
     /// The events the buffered sources expire into.
-    fn expired(mut pending: HashMap<usize, (PathBuf, Instant)>) -> Vec<WatchEvent> {
+    fn expired(mut pending: PendingRenames) -> Vec<WatchEvent> {
         drain_stale_renames(&mut pending, Instant::now(), Duration::ZERO)
             .into_iter()
             .map(|p| deletion(p, &default_matcher()))
@@ -961,7 +1007,10 @@ mod tests {
                 std::fs::remove_file(&to).unwrap();
             }
             let mut pending = HashMap::new();
-            assert_eq!(convert_rename(tmp.path(), &from, &to, &mut pending), vec![]);
+            assert_eq!(
+                convert_rename(tmp.path(), 1, &from, &to, &mut pending),
+                vec![]
+            );
             assert_eq!(expired(pending), vec![WatchEvent::Deleted(from.clone())]);
         }
     }
@@ -973,7 +1022,7 @@ mod tests {
         std::fs::write(&to, b"x").unwrap();
         let mut pending = HashMap::new();
         assert_eq!(
-            convert_rename(tmp.path(), &from, &to, &mut pending),
+            convert_rename(tmp.path(), 1, &from, &to, &mut pending),
             vec![WatchEvent::Created(to)]
         );
         assert!(pending.is_empty());
@@ -987,10 +1036,47 @@ mod tests {
             std::fs::create_dir(&to).unwrap();
             let mut pending = HashMap::new();
             assert_eq!(
-                convert_rename(tmp.path(), &from, &to, &mut pending),
+                convert_rename(tmp.path(), 1, &from, &to, &mut pending),
                 vec![WatchEvent::Renamed { from, to }]
             );
             assert!(pending.is_empty());
+        }
+    }
+
+    /// Each rename is seen once the next ones are done.
+    #[test]
+    fn renames_of_a_folder_through_ignored_names_are_followed() {
+        for (steps, first_exists) in [
+            (["d", "d~", "e~", "f"], false),
+            (["d~", "d", "e~", "f"], false),
+            (["d", "d~", "e~", "f"], true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let [first, second, _, last] = steps.map(|s| tmp.path().join(s));
+            std::fs::create_dir(&last).unwrap();
+            if first_exists {
+                std::fs::create_dir(&first).unwrap();
+            }
+            let mut pending = HashMap::new();
+            let mut events = Vec::new();
+            for (tracker, step) in steps.windows(2).enumerate() {
+                let (from, to) = (tmp.path().join(step[0]), tmp.path().join(step[1]));
+                events.extend(convert_rename(
+                    tmp.path(),
+                    tracker,
+                    &from,
+                    &to,
+                    &mut pending,
+                ));
+            }
+            // Something new at the first path does not leave with the folder.
+            let (from, left) = if first_exists {
+                (second, vec![WatchEvent::Deleted(first)])
+            } else {
+                (first, vec![])
+            };
+            assert_eq!(events, vec![WatchEvent::Renamed { from, to: last }]);
+            assert_eq!(expired(pending), left);
         }
     }
 
@@ -1002,12 +1088,12 @@ mod tests {
 
         let mut pending = HashMap::new();
         let next = root.join("already-renamed-again");
-        assert_eq!(convert_rename(root, &from, &next, &mut pending), vec![]);
+        assert_eq!(convert_rename(root, 1, &from, &next, &mut pending), vec![]);
         assert_eq!(expired(pending), gone);
 
         let trashed = root.join(".Trash-1000/files/d~");
         let mut pending = HashMap::new();
-        assert_eq!(convert_rename(root, &from, &trashed, &mut pending), gone);
+        assert_eq!(convert_rename(root, 1, &from, &trashed, &mut pending), gone);
         assert!(pending.is_empty());
     }
 
