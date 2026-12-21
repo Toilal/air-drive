@@ -512,12 +512,14 @@ pub async fn detach_remote(conn: &Connection, id: ItemId) -> Result<()> {
 }
 
 /// Permanently delete tombstones trashed strictly before `cutoff` (a Unix epoch
-/// second). Returns the number of rows reclaimed. Live items (`trashed_at IS NULL`)
-/// are never touched.
+/// second). Returns the number of rows reclaimed. Never touched: live items
+/// (`trashed_at IS NULL`), and those still to be deleted on Drive.
 pub async fn gc_tombstones(conn: &Connection, cutoff: i64) -> Result<usize> {
     conn.call(move |c| {
         let n = c.execute(
-            "DELETE FROM sync_item WHERE trashed_at IS NOT NULL AND trashed_at < ?1",
+            "DELETE FROM sync_item WHERE trashed_at IS NOT NULL AND trashed_at < ?1
+               AND id NOT IN (SELECT sync_item_id FROM pending_operation
+                              WHERE op = 'delete_remote')",
             params![cutoff],
         )?;
         Ok(n)
@@ -856,8 +858,16 @@ mod tests {
         let recent = insert(conn, &sample(mapping_id, "recent.txt"))
             .await
             .unwrap();
-        mark_trashed(conn, old, 1000).await.unwrap();
-        mark_trashed(conn, recent, 5000).await.unwrap();
+        let waiting = insert(conn, &sample(mapping_id, "waiting.txt"))
+            .await
+            .unwrap();
+        for (id, at) in [(old, 1000), (waiting, 1000), (recent, 5000)] {
+            mark_trashed(conn, id, at).await.unwrap();
+        }
+        let deletion = crate::state::ops::Operation::DeleteRemote;
+        crate::state::ops::enqueue(conn, waiting, deletion, None, 1000)
+            .await
+            .unwrap();
 
         // cutoff 3000: reclaims the old tombstone (1000), keeps the recent (5000)
         // and never touches the live row.
@@ -866,6 +876,7 @@ mod tests {
         assert!(get_by_id(conn, live).await.unwrap().is_some());
         assert!(get_by_id(conn, old).await.unwrap().is_none());
         assert!(get_by_id(conn, recent).await.unwrap().is_some());
+        assert!(get_by_id(conn, waiting).await.unwrap().is_some());
     }
 
     /// The Drive id at `new/a.txt` after renaming `old`, which holds one, onto it.
