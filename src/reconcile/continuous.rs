@@ -470,9 +470,9 @@ pub async fn apply_remote(
             }
             Some(existing) if existing.trashed_at.is_some() => {
                 // Restored from trash → clear the tombstone and re-write the pointer.
-                if revive_tombstone(db, local_root, &existing, &rel).await? {
-                    enqueue_write_shortcut(db, existing.id, &file.mime_type, &file.id).await?;
-                }
+                let payload = shortcut_payload(&file.mime_type, &file.id);
+                let op = Operation::WriteShortcut;
+                revive_tombstone(db, local_root, &existing, &rel, op, &payload).await?;
             }
             Some(existing) if existing.relative_path != rel => {
                 // The doc was renamed on Drive → rename the local shortcut to match.
@@ -505,24 +505,13 @@ pub async fn apply_remote(
             // re-using this row, so no duplicate is created (#8). Checked before echo suppression because
             // a restore usually carries the same md5 the row still remembers.
             if item.trashed_at.is_some() {
-                if !revive_tombstone(db, local_root, &item, &rel).await? {
-                    return Ok(());
-                }
-                items::set_state(db.connection(), item.id, ItemState::PendingLocal).await?;
                 let payload = ops::encode_payload(&ops::DownloadPayload {
                     remote_id: file.id.clone(),
                     size: remote_size,
                     md5: remote_md5.clone(),
                 });
-                ops::enqueue(
-                    db.connection(),
-                    item.id,
-                    Operation::Download,
-                    Some(&payload),
-                    unix_now(),
-                )
-                .await?;
-                return Ok(());
+                let op = Operation::Download;
+                return revive_tombstone(db, local_root, &item, &rel, op, &payload).await;
             }
             // Rename / move: the file's resolved path changed. Propagate the move
             // locally (mirrors the folder + gdoc rename branches) instead of
@@ -776,8 +765,19 @@ async fn release_tombstoned_path(
 }
 
 /// Turn the tombstone of a file restored on Drive into a live row at `rel`, where
-/// Drive has it now. `false`, and nothing done, when another item holds that path.
-async fn revive_tombstone(db: &Db, local_root: &Path, item: &SyncItem, rel: &str) -> Result<bool> {
+/// Drive has it now, and queue the operation that writes it there. Nothing is done when
+/// another item holds that path.
+///
+/// The row stays a tombstone until the operation is queued: Drive's change is then handled
+/// as a restore again if the daemon stops halfway.
+async fn revive_tombstone(
+    db: &Db,
+    local_root: &Path,
+    item: &SyncItem,
+    rel: &str,
+    op: Operation,
+    payload: &str,
+) -> Result<()> {
     let conn = db.connection();
     if rel != item.relative_path {
         release_tombstoned_path(db, item.mapping_id, local_root, rel).await?;
@@ -789,12 +789,17 @@ async fn revive_tombstone(db: &Db, local_root: &Path, item: &SyncItem, rel: &str
                 relative_path = rel,
                 "restored on Drive where another item already is; not brought back"
             );
-            return Ok(false);
+            return Ok(());
         }
         items::set_relative_path(conn, item.id, rel).await?;
     }
-    items::clear_trashed(conn, item.id).await?;
-    Ok(true)
+    ops::enqueue(conn, item.id, op, Some(payload), unix_now()).await?;
+    let state = match item.state {
+        ItemState::Skipped => ItemState::Skipped,
+        _ if exists(&local_root.join(rel)) => ItemState::Synced,
+        _ => ItemState::PendingLocal,
+    };
+    items::revive(conn, item.id, state).await
 }
 
 /// Whether something is at `path`, a dangling symlink included.
@@ -821,18 +826,21 @@ async fn enqueue_local_delete(db: &Db, item_id: ItemId, tombstone: bool) -> Resu
 /// Enqueue a [`Operation::WriteShortcut`] for a native Google Doc, rendering the
 /// pointer body into the op payload so the dispatcher only has to write bytes.
 async fn enqueue_write_shortcut(db: &Db, item_id: ItemId, mime: &str, id: &str) -> Result<()> {
-    let payload = ops::encode_payload(&ops::ShortcutPayload {
-        content: shortcut::content(mime, id),
-    });
     ops::enqueue(
         db.connection(),
         item_id,
         Operation::WriteShortcut,
-        Some(&payload),
+        Some(&shortcut_payload(mime, id)),
         unix_now(),
     )
     .await?;
     Ok(())
+}
+
+fn shortcut_payload(mime: &str, id: &str) -> String {
+    ops::encode_payload(&ops::ShortcutPayload {
+        content: shortcut::content(mime, id),
+    })
 }
 
 fn strip_root(absolute: &Path, root: &Path) -> Result<String> {
@@ -1405,5 +1413,95 @@ mod tests {
             item.remote_id.is_none(),
             "the pending upload op owns the remote-id link, not the echo path"
         );
+    }
+
+    fn restored(id: &str, rel: &str, mime: &str) -> RemoteChange {
+        let mut change = native_change(id, rel, rel);
+        let file = change.file.as_mut().unwrap();
+        file.mime_type = mime.to_owned();
+        if mime != DOC_MIME {
+            (file.size, file.md5) = (Some(1), Some("m".to_owned()));
+        }
+        change
+    }
+
+    /// The restore of `rel`, a tombstone, applied under `root`.
+    async fn restore(db: &Db, mapping_id: MappingId, root: &Path, rel: &str) -> Result<()> {
+        let change = restored(rel, rel, "text/plain");
+        apply_remote(change, db, mapping_id, root, &InFlightOps::new()).await
+    }
+
+    #[tokio::test]
+    async fn a_restore_interrupted_at_any_step_is_done_when_drive_reports_it_again() {
+        for step in [
+            "BEFORE INSERT ON pending_operation",
+            "BEFORE UPDATE OF state ON sync_item",
+            "BEFORE UPDATE OF trashed_at ON sync_item WHEN NEW.trashed_at IS NULL",
+        ] {
+            let (tmp, db, mapping_id) = setup().await;
+            let conn = db.connection();
+            let id = insert_synced(&db, mapping_id, "a.txt", ItemKind::File).await;
+            items::mark_trashed(conn, id, 1).await.unwrap();
+            let sql =
+                format!("CREATE TRIGGER stop {step} BEGIN SELECT RAISE(ABORT, 'stopped'); END");
+            conn.call(move |c| Ok(c.execute_batch(&sql)?))
+                .await
+                .unwrap();
+            restore(&db, mapping_id, tmp.path(), "a.txt")
+                .await
+                .unwrap_err();
+            conn.call(|c| Ok(c.execute_batch("DROP TRIGGER stop")?))
+                .await
+                .unwrap();
+            let row = items::get_by_id(conn, id).await.unwrap().unwrap();
+            assert!(row.trashed_at.is_some(), "{step}");
+
+            restore(&db, mapping_id, tmp.path(), "a.txt").await.unwrap();
+            let row = items::get_by_id(conn, id).await.unwrap().unwrap();
+            assert!(row.trashed_at.is_none() && row.is_import_pending());
+            let counts = ops::count_by_op(conn).await.unwrap();
+            assert!(counts[&Operation::Download] >= 1, "{step}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restored_item_is_pending_only_when_it_is_not_on_disk() {
+        for (mime, on_disk, was, expected) in [
+            (
+                "text/plain",
+                false,
+                ItemState::Synced,
+                ItemState::PendingLocal,
+            ),
+            ("text/plain", true, ItemState::Synced, ItemState::Synced),
+            (
+                "text/plain",
+                true,
+                ItemState::PendingLocal,
+                ItemState::Synced,
+            ),
+            (DOC_MIME, false, ItemState::Skipped, ItemState::Skipped),
+        ] {
+            let (tmp, db, mapping_id) = setup().await;
+            let conn = db.connection();
+            let id = insert_synced(&db, mapping_id, "a", ItemKind::File).await;
+            items::set_state(conn, id, was).await.unwrap();
+            items::mark_trashed(conn, id, 1).await.unwrap();
+            if on_disk {
+                std::fs::write(tmp.path().join("a"), b"new").unwrap();
+            }
+            let in_flight = InFlightOps::new();
+            apply_remote(
+                restored("a", "a", mime),
+                &db,
+                mapping_id,
+                tmp.path(),
+                &in_flight,
+            )
+            .await
+            .unwrap();
+            let row = items::get_by_id(conn, id).await.unwrap().unwrap();
+            assert_eq!((row.state, row.trashed_at), (expected, None));
+        }
     }
 }

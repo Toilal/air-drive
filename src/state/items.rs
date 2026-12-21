@@ -482,12 +482,12 @@ pub async fn mark_trashed(conn: &Connection, id: ItemId, trashed_at: i64) -> Res
     .map_err(Into::into)
 }
 
-/// Clear an item's tombstone (a trashed file was restored on Drive).
-pub async fn clear_trashed(conn: &Connection, id: ItemId) -> Result<()> {
+/// Clear an item's tombstone (a trashed file was restored on Drive), leaving it in `state`.
+pub async fn revive(conn: &Connection, id: ItemId, state: ItemState) -> Result<()> {
     conn.call(move |c| {
         c.execute(
-            "UPDATE sync_item SET trashed_at = NULL WHERE id = ?1",
-            params![id.0],
+            "UPDATE sync_item SET trashed_at = NULL, state = ?1 WHERE id = ?2",
+            params![state.as_sql(), id.0],
         )?;
         Ok(())
     })
@@ -746,7 +746,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mark_then_clear_trashed_roundtrip() {
+    async fn mark_trashed_then_revive_roundtrip() {
         let (_tmp, db, mapping_id) = open_temp_with_mapping().await;
         let conn = db.connection();
         let id = insert(conn, &sample(mapping_id, "f.txt")).await.unwrap();
@@ -763,7 +763,7 @@ mod tests {
             get_by_id(conn, id).await.unwrap().unwrap().trashed_at,
             Some(1234)
         );
-        clear_trashed(conn, id).await.unwrap();
+        revive(conn, id, ItemState::Synced).await.unwrap();
         assert!(
             get_by_id(conn, id)
                 .await
