@@ -113,6 +113,21 @@ pub async fn apply_local(
             }
         }
 
+        WatchEvent::DeletedIfDir(p) => {
+            let rel = strip_root(&p, local_root)?;
+            let item = items::get_by_relative_path(db.connection(), mapping_id, &rel).await?;
+            if item.is_some_and(|i| i.kind == ItemKind::Dir) {
+                return Box::pin(apply_local(
+                    WatchEvent::Deleted(p),
+                    db,
+                    mapping_id,
+                    local_root,
+                    symlinks,
+                ))
+                .await;
+            }
+        }
+
         WatchEvent::Renamed { from, to } => {
             let from_rel = strip_root(&from, local_root)?;
             let to_rel = strip_root(&to, local_root)?;

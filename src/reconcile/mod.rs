@@ -356,9 +356,10 @@ pub async fn initial(
     Ok(())
 }
 
-/// Match a relative path against the watcher's ignore globs — by **file name**
-/// only, mirroring [`crate::watch`]'s steady-state behaviour so a pattern means
-/// the same thing during bootstrap and during continuous sync.
+/// Match the relative path of a **file** against the watcher's ignore globs — by name
+/// only, mirroring [`crate::watch`]'s steady-state behaviour so a pattern means the
+/// same thing during bootstrap and during continuous sync. Folders are synced whatever
+/// their name.
 fn is_ignored(matcher: &GlobSet, rel_path: &str) -> bool {
     let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
     matcher.is_match(name)
@@ -398,7 +399,7 @@ pub async fn startup_local_scan(
 
     // New or modified local entries → Created / Modified events.
     for entry in &local_entries {
-        if is_ignored(&ignore, &entry.relative_path) {
+        if !entry.is_dir && is_ignored(&ignore, &entry.relative_path) {
             continue;
         }
         let abs = local_root.join(&entry.relative_path);

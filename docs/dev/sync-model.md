@@ -14,7 +14,8 @@ noisy — a single save can produce several events — so they pass through a
 **debouncer** (`watch/debounce.rs`) before becoming `WatchEvent`s.
 
 Files whose **name** matches any `[watch].ignore_patterns` glob are dropped at
-this stage: no upload, no rename propagation, no delete propagation. See
+this stage: no upload, no rename propagation, no delete propagation. The patterns
+never apply to a **folder**, live or at start-up: it is synced whatever its name. See
 [configuration](../user/configuration.md#default-ignore-patterns).
 
 Symlinks are classified by `watch::classify_local` according to the
@@ -45,6 +46,19 @@ prompt event-driven path instead of waiting for the safety-net reconcile.
 Because such a `Deleted` comes about a second late, the path may hold a new file by
 then. `apply_local` treats a deletion of a path that exists again, as the same kind
 of item, as an edit of it.
+
+A **rename to or from an ignored name** depends on what was renamed, which only the
+destination tells (`watch::resolve_rename`):
+
+- a **folder** is a `Renamed`, like any other;
+- a **file renamed to an ignored name** is left in the buffer, to expire into a
+  `Deleted`. The deletion waits because some editors save by renaming the file to a
+  backup name (`*~`) before writing the new one;
+- a **file leaving its ignored name** is a `Created`.
+
+When something with an ignored name is removed or moved out of the tree, nothing on disk
+tells what it was. The watcher emits a `DeletedIfDir`, which `apply_local` handles as a
+`Deleted` when a folder is synced at that path, and drops otherwise.
 
 A desktop trash can sit **inside** the synced folder: `.Trash` or `.Trash-<uid>` when
 that folder, or a folder below it, is the top of a filesystem, or the home trash when it

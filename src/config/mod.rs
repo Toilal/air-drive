@@ -137,7 +137,8 @@ impl Default for DaemonConfig {
 /// Local filesystem watcher tuning. Currently only carries the
 /// `ignore_patterns` list — glob patterns matched against the **file name**
 /// (not the full path). Files whose name matches any pattern are never synced
-/// (no upload, no rename propagation, no delete propagation).
+/// (no upload, no rename propagation, no delete propagation). Folders are synced
+/// whatever their name.
 ///
 /// Defaults cover the well-known editor/OS scratch files: vim swap, emacs
 /// auto-save + backup + lock, gedit, LibreOffice locks, MS Office owner

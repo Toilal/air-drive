@@ -74,7 +74,10 @@ pub async fn run(
 /// share the key.
 fn key_of(ev: &WatchEvent) -> PathBuf {
     match ev {
-        WatchEvent::Created(p) | WatchEvent::Modified(p) | WatchEvent::Deleted(p) => p.clone(),
+        WatchEvent::Created(p)
+        | WatchEvent::Modified(p)
+        | WatchEvent::Deleted(p)
+        | WatchEvent::DeletedIfDir(p) => p.clone(),
         WatchEvent::Renamed { to, .. } => to.clone(),
     }
 }
