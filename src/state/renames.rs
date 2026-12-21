@@ -346,9 +346,11 @@ pub async fn bring_back(
 }
 
 /// Queue the deletion on Drive of an item that is gone from the disk, unless it was not
-/// there yet.
+/// there yet, such as a new Google Doc whose shortcut is still to be written.
 fn delete_on_drive(tx: &Transaction<'_>, item: &SyncItem, now: i64) -> rusqlite::Result<()> {
-    let was_there = item.trashed_at.is_none() && !item.is_import_pending();
+    let was_there = item.trashed_at.is_none()
+        && !item.is_import_pending()
+        && !has_op(tx, item, Operation::WriteShortcut)?;
     if was_there && !has_op(tx, item, Operation::DeleteRemote)? {
         ops::insert(tx, item.id, Operation::DeleteRemote, None, now)?;
     }
@@ -774,6 +776,10 @@ mod tests {
         let s = State::new(&["g/", "g/h/", "g/h/z", "g/there", "k/", "k/y"]).await;
         s.add("g/new", Some("g/new"), ItemState::PendingLocal).await;
         s.add("g/unsent", None, ItemState::PendingLocal).await;
+        for doc in ["g/doc", "g/new doc"] {
+            s.add(doc, Some(doc), ItemState::Skipped).await;
+        }
+        s.queue("g/new doc", Operation::WriteShortcut).await;
         let bring_back = async |path: &str| {
             let on_disk = |path: &str| path == "g/there";
             bring_back(s.db.connection(), s.mapping_id, path, on_disk, 1)
@@ -788,9 +794,11 @@ mod tests {
             s.rows().await,
             [
                 "g = g/: ",
+                "g/doc = g/doc: delete_remote",
                 "g/h = g/h/: ",
                 "g/h/z = g/h/z: delete_remote",
                 "g/new = g/new: ",
+                "g/new doc = g/new doc: write_shortcut",
                 "g/there = g/there: ",
                 "k = k/: ",
                 "k/y = k/y: ",
