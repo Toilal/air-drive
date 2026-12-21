@@ -3467,6 +3467,37 @@ async fn us2_17_last_of_the_renames_made_on_drive_wins() {
 }
 
 #[tokio::test]
+async fn us2_17_folder_moved_on_drive_into_what_is_moved_into_it_locally_stays_out() {
+    for first in [Side::Local, Side::Drive] {
+        let paths = ["a/", "a/1.txt", "b/", "b/2.txt"];
+        let s = Synced::start_held(&paths, Held::Paused).await;
+        s.wait_first_poll().await;
+        match first {
+            Side::Local => {
+                s.rename_seen("b", "a/b").await;
+                let polled = s.page_token();
+                s.move_on_drive("a", "b", "a");
+                let polled = wait_until(T_REMOTE_TO_LOCAL, || async { s.page_token() != polled });
+                assert!(polled.await);
+            }
+            Side::Drive => {
+                s.move_on_drive("a", "b", "a");
+                s.wait_queued("rename_local", 1).await;
+                s.rename_seen("b", "a/b").await;
+            }
+        }
+        s.release(Held::Paused);
+        s.converges(&[
+            ("a", "a", FOLDER),
+            ("a/1.txt", "a/1.txt", V0),
+            ("a/b", "b", FOLDER),
+            ("a/b/2.txt", "b/2.txt", V0),
+        ])
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn us2_17_rename_into_a_new_folder_under_a_former_name_is_not_redirected() {
     for renamed in [Side::Local, Side::Drive] {
         let mut s = Synced::start_held(&["d/", "d/a.txt", "x.txt"], Held::Paused).await;

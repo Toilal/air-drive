@@ -183,6 +183,15 @@ impl DriveState {
         id
     }
 
+    /// Whether `id` is the folder `above`, or is below it.
+    fn is_in(&self, id: &str, above: &str) -> bool {
+        let mut at = Some(id);
+        while let Some(id) = at.filter(|id| *id != above) {
+            at = self.files.get(id).and_then(|f| f.parent_id.as_deref());
+        }
+        at.is_some()
+    }
+
     /// What a trashed folder contains is in the trash with it.
     fn trash_below(&mut self, folder_id: &str) {
         let children: Vec<String> = self
@@ -738,6 +747,10 @@ impl Respond for FilePatchResponder {
         let id = last_path_segment(req.url.path());
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
         let mut st = self.0.lock().unwrap();
+        let new_parent = req.url.query_pairs().find(|(k, _)| k == "addParents");
+        if new_parent.is_some_and(|(_, parent)| st.is_in(&parent, &id)) {
+            return ResponseTemplate::new(403);
+        }
         let Some(f) = st.files.get_mut(&id) else {
             return ResponseTemplate::new(404);
         };

@@ -401,6 +401,24 @@ pub async fn link_remote(
     .map_err(Into::into)
 }
 
+/// Keep `item` where it is when `path`, where Drive has it now, is in itself: it was moved
+/// on Drive into a folder that was moved into it locally. The local move wins, and the item
+/// is put back on Drive first, as neither side can have each folder in the other one.
+///
+/// `false` when it can move to `path`, or could once a move made on Drive has run.
+pub async fn stays_out(conn: &Connection, item: &SyncItem, path: &str, now: i64) -> Result<bool> {
+    let Some((folder, _)) = path.rsplit_once('/') else {
+        return Ok(false);
+    };
+    let is_inside =
+        folder == item.relative_path || folder.starts_with(&format!("{}/", item.relative_path));
+    if !is_inside || !is_waiting_at_or_above(conn, item.mapping_id, folder).await? {
+        return Ok(false);
+    }
+    ops::enqueue(conn, item.id, Operation::RenameRemote, None, now).await?;
+    Ok(true)
+}
+
 /// Whether the rename of this very item is waiting.
 pub async fn is_waiting(conn: &Connection, id: ItemId) -> Result<bool> {
     conn.call(move |c| {
@@ -674,6 +692,26 @@ mod tests {
                 "e/a = d/a: rename_local",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn only_an_item_going_into_what_waits_in_it_stays_out() {
+        let s = State::new(&["a/", "b/", "c/", "c/d/"]).await;
+        s.rename("b", "a/b").await;
+        for (item, path, expected) in [
+            ("a", "a", false),
+            ("a", "ab/a", false),
+            ("a/b", "a/c", false),
+            ("c", "c/d/c", false),
+            ("a", "a/b/a", true),
+        ] {
+            let row = s.id(item).await;
+            let conn = s.db.connection();
+            let row = items::get_by_id(conn, row).await.unwrap().unwrap();
+            assert_eq!(stays_out(conn, &row, path, 1).await.unwrap(), expected);
+            let queued = is_waiting(conn, row.id).await.unwrap();
+            assert_eq!(queued, expected || item == "a/b", "{item} to {path}");
+        }
     }
 
     #[tokio::test]

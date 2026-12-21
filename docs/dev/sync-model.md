@@ -234,6 +234,10 @@ A `rename_local` can be queued before a local rename and run after it:
 - **It is dropped by a local rename of its own item**, which wins (`renames::follow_local`).
 - **It drops those queued before it for its item** (`ops::drop_older`): one that waits for a
   retry would bring back an older name.
+- **It is not queued, or not run, when its item would go into itself**: the folder it was
+  moved into on Drive was moved into it locally. The local move wins, and a
+  `rename_remote` puts the item back on Drive (`renames::stays_out`). Drive refuses the
+  move of the other folder until then, so it is retried.
 - **It can run before the local rename is reported.** An item or a folder that is not on
   disk where its row tells was just renamed or deleted: the operation creates nothing and
   is retried (`runtime::rename_on_disk`). After `SETTLING_ATTEMPTS` failures, it goes on

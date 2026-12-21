@@ -427,7 +427,7 @@ pub async fn apply_remote(
                 // Known folder whose path changed on Drive → renamed or moved.
                 // Propagate locally; the descendants follow on disk and are
                 // rewritten in the DB by the dispatcher (no per-child events).
-                enqueue_local_rename(db, existing.id, &rel, &change.folders).await?;
+                enqueue_local_rename(db, &existing, &rel, &change.folders).await?;
             }
             Some(_) => { /* same path — echo of a folder we created; nothing to do */ }
         }
@@ -466,7 +466,7 @@ pub async fn apply_remote(
             }
             Some(existing) if existing.relative_path != rel => {
                 // The doc was renamed on Drive → rename the local shortcut to match.
-                enqueue_local_rename(db, existing.id, &rel, &change.folders).await?;
+                enqueue_local_rename(db, &existing, &rel, &change.folders).await?;
             }
             Some(_) => { /* unchanged (e.g. a content edit) — the pointer is stable */ }
         }
@@ -522,10 +522,10 @@ pub async fn apply_remote(
                     && dir.remote_id.as_deref() == Some(parent_id.as_str())
                 {
                     let above = change.folders.split_last().map_or(&[][..], |(_, f)| f);
-                    enqueue_local_rename(db, dir.id, new_parent, above).await?;
+                    enqueue_local_rename(db, &dir, new_parent, above).await?;
                     return Ok(());
                 }
-                enqueue_local_rename(db, item.id, &rel, &change.folders).await?;
+                enqueue_local_rename(db, &item, &rel, &change.folders).await?;
                 // Rename + content edit: also pull the new bytes. A pure rename
                 // (unchanged md5) skips the Download.
                 if item.md5.as_deref() != Some(remote_md5.as_str())
@@ -787,17 +787,20 @@ async fn enqueue_local_delete(db: &Db, item_id: ItemId, tombstone: bool) -> Resu
 /// Enqueue the move of an item to `path`, in the last of `folders` on Drive.
 async fn enqueue_local_rename(
     db: &Db,
-    item_id: ItemId,
+    item: &SyncItem,
     path: &str,
     folders: &[FolderRef],
 ) -> Result<()> {
+    if renames::stays_out(db.connection(), item, path, unix_now()).await? {
+        return Ok(());
+    }
     let payload = ops::encode_payload(&ops::RenamePayload {
         new_relative_path: path.to_owned(),
         folder_id: folders.last().map(|folder| folder.id.clone()),
     });
     ops::enqueue(
         db.connection(),
-        item_id,
+        item.id,
         Operation::RenameLocal,
         Some(&payload),
         unix_now(),
