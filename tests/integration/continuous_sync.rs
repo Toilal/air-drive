@@ -2425,6 +2425,23 @@ impl Synced {
             .collect()
     }
 
+    /// Wait until nothing is queued, nor known without being on Drive.
+    async fn nothing_waits(&self) {
+        let done = wait_until(T_LOCAL_TO_REMOTE, || async {
+            let left: i64 = with_state_db(&self.fx, |c| {
+                c.query_row(
+                    "SELECT (SELECT COUNT(*) FROM pending_operation)
+                          + (SELECT COUNT(*) FROM sync_item WHERE remote_id IS NULL)",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+            left == 0
+        });
+        assert!(done.await);
+    }
+
     /// Wait until both sides hold exactly these, and check that they stay so and that
     /// nothing else was uploaded. What is not there any more is in Drive's trash.
     async fn converges(mut self, expected: &[Live<'_>]) {
@@ -2870,6 +2887,42 @@ async fn us2_15_new_drive_file_in_a_replaced_folder_is_kept() {
 }
 
 #[tokio::test]
+async fn us2_15_change_on_drive_of_a_replaced_item_is_ignored() {
+    let paths = ["a.txt", "b.txt", "d/", "e/", "k/"];
+    let s = Synced::start_held(&paths, Held::Paused).await;
+    s.rename("a.txt", "b.txt");
+    s.rename("d", "e");
+    s.wait_queued("delete_remote", 2).await;
+    // Its former path is free again.
+    s.rename_seen("b.txt", "c.txt").await;
+    s.edit_on_drive("b.txt", b"v1");
+    s.mock.insert_file(Some(&s.ids["e"]), "late.txt", b"v0");
+    s.mock.insert_file(Some(&s.ids["k"]), "seen.txt", b"v0");
+    s.wait_row("k/seen.txt").await;
+    assert!(item_state(&s.fx, "b.txt").is_none(), "b.txt is back");
+    s.release(Held::Paused);
+    s.converges(&[
+        ("c.txt", "a.txt", V0),
+        ("e", "d", FOLDER),
+        ("k", "k", FOLDER),
+        ("k/seen.txt", "new", V0),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn us2_15_new_file_that_leaves_with_its_folder_is_forgotten() {
+    let s = Synced::start_held(&["a.txt", "d/"], Held::Paused).await;
+    s.write("d/new.txt", b"v0");
+    s.wait_row("d/new.txt").await;
+    s.move_out("d");
+    s.wait_queued("delete_remote", 1).await;
+    s.release(Held::Paused);
+    s.nothing_waits().await;
+    s.converges(&[("a.txt", "a.txt", V0)]).await;
+}
+
+#[tokio::test]
 async fn us2_15_new_items_deleted_while_the_daemon_is_stopped_are_forgotten() {
     let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
     std::fs::create_dir(s.local("d")).unwrap();
@@ -2878,19 +2931,7 @@ async fn us2_15_new_items_deleted_while_the_daemon_is_stopped_are_forgotten() {
     s.stop().await;
     std::fs::remove_dir_all(s.local("d")).unwrap();
     s.run().await;
-    let forgotten = wait_until(T_LOCAL_TO_REMOTE, || async {
-        let left: i64 = with_state_db(&s.fx, |c| {
-            c.query_row(
-                "SELECT (SELECT COUNT(*) FROM pending_operation)
-                      + (SELECT COUNT(*) FROM sync_item WHERE remote_id IS NULL)",
-                [],
-                |r| r.get(0),
-            )
-        })
-        .unwrap();
-        left == 0
-    });
-    assert!(forgotten.await);
+    s.nothing_waits().await;
     s.converges(&[("a.txt", "a.txt", V0)]).await;
 }
 
