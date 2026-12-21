@@ -59,6 +59,21 @@ fn follow(tx: &Transaction<'_>, id: ItemId, to: &str, now: i64) -> rusqlite::Res
     if save_over(tx, &item, to, now)? {
         return Ok(());
     }
+    // Queued before the deletion of what is replaced, which may be the folder it was in.
+    if item.remote_id.is_some() && item.trashed_at.is_none() {
+        // The first one keeps its rank, which the deletions of folders go by, and may be
+        // running with the former path. The new one brings the last path.
+        tx.execute(
+            "DELETE FROM pending_operation
+             WHERE sync_item_id = ?1 AND op = ?2 AND id > (
+                SELECT MIN(id) FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2)",
+            params![id.0, Operation::RenameRemote.as_sql()],
+        )?;
+        ops::insert(tx, id, Operation::RenameRemote, None, now)?;
+    } else if item.kind == ItemKind::Dir {
+        ops::insert(tx, id, Operation::CreateDirRemote, None, now)?;
+    }
+
     let from = &item.relative_path;
     let moved = subtree(tx, item.mapping_id, from)?;
     // The former and the new paths overlap when a folder moves into its former self.
@@ -74,19 +89,6 @@ fn follow(tx: &Transaction<'_>, id: ItemId, to: &str, now: i64) -> rusqlite::Res
         }
     }
 
-    if item.remote_id.is_some() && item.trashed_at.is_none() {
-        // The first one keeps its rank, which the deletions of folders go by, and may be
-        // running with the former path. The new one brings the last path.
-        tx.execute(
-            "DELETE FROM pending_operation
-             WHERE sync_item_id = ?1 AND op = ?2 AND id > (
-                SELECT MIN(id) FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2)",
-            params![id.0, Operation::RenameRemote.as_sql()],
-        )?;
-        ops::insert(tx, id, Operation::RenameRemote, None, now)?;
-    } else if item.kind == ItemKind::Dir {
-        ops::insert(tx, id, Operation::CreateDirRemote, None, now)?;
-    }
     if item.kind == ItemKind::File && item.state != ItemState::Skipped {
         ops::insert(tx, id, Operation::Upload, None, now)?;
     }
@@ -180,12 +182,10 @@ fn replace(tx: &Transaction<'_>, item: &SyncItem, now: i64) -> rusqlite::Result<
         params![now, item.id.0],
     )?;
     tx.execute(
-        "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op != ?2",
-        params![item.id.0, Operation::DeleteRemote.as_sql()],
+        "DELETE FROM pending_operation WHERE sync_item_id = ?1",
+        [item.id.0],
     )?;
-    if !has_op(tx, item, Operation::DeleteRemote)? {
-        ops::insert(tx, item.id, Operation::DeleteRemote, None, now)?;
-    }
+    ops::insert(tx, item.id, Operation::DeleteRemote, None, now)?;
     Ok(())
 }
 
@@ -695,6 +695,41 @@ mod tests {
         );
     }
 
+    /// What was in the folder must have left it on Drive before it is deleted there.
+    #[tokio::test]
+    async fn the_deletion_of_a_replaced_folder_waits_for_what_replaced_it() {
+        for (moved, deletion_queued) in [
+            ("d/sub", false),
+            ("d/sub", true),
+            ("d/sub/sub", false),
+            ("d/a", false),
+            ("e", false),
+        ] {
+            let s = State::new(&["d/", "d/a", "d/sub/", "d/sub/sub/", "e/"]).await;
+            if deletion_queued {
+                s.queue("d", Operation::DeleteRemote).await;
+            }
+            s.rename(moved, "d").await;
+            let conn = s.db.connection();
+            let deletion = conn
+                .call(|c| {
+                    Ok(c.query_row(
+                        "SELECT id FROM pending_operation WHERE op = 'delete_remote'",
+                        [],
+                        |r| r.get(0).map(OpId),
+                    )?)
+                })
+                .await
+                .unwrap();
+            let before = ops::remote_rename_before(conn, deletion, 10).await.unwrap();
+            assert_eq!(
+                before.map(|op| op.sync_item_id),
+                Some(s.id("d").await),
+                "{moved}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_replaced_item_is_deleted_on_drive_by_its_id() {
         let s = State::new(&["a", "b"]).await;
@@ -896,8 +931,8 @@ mod tests {
         assert_eq!(
             due,
             [
-                Operation::DeleteRemote,
                 Operation::RenameRemote,
+                Operation::DeleteRemote,
                 Operation::RenameRemote
             ]
         );

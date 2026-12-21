@@ -2818,6 +2818,20 @@ async fn us2_15_file_saved_through_a_new_one_keeps_its_drive_id() {
     s.converges(&[("a.txt", "a.txt", V1)]).await;
 }
 
+#[tokio::test]
+async fn us2_15_sub_folder_that_takes_the_place_of_its_folder_is_kept() {
+    for held in HELD {
+        let s = Synced::start_held(&["d/", "d/a.txt", "d/sub/", "d/sub/b.txt"], held).await;
+        s.rename("d/sub", "tmp");
+        std::fs::remove_dir_all(s.local("d")).unwrap();
+        s.rename("tmp", "d");
+        s.wait_queued("rename_remote", 1).await;
+        s.release(held);
+        s.converges(&[("d", "d/sub", FOLDER), ("d/b.txt", "d/sub/b.txt", V0)])
+            .await;
+    }
+}
+
 /// The queue as an earlier version left it: the row at its former path, and the new one
 /// in the operation.
 #[tokio::test]
