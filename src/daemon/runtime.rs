@@ -257,26 +257,35 @@ fn uploaded_fingerprint(remote: RemoteFile, size: i64, md5: String) -> (i64, Str
 }
 
 /// The next operation to run. A folder deleted on Drive leaves in one move, with
-/// everything in it: while its deletion is pending, it takes the place of the
-/// deletion of anything below it.
+/// everything in it:
+///
+/// - its deletion takes the place of the deletion of anything below it;
+/// - what Drive moved below it is moved first, whatever the order of the changes, or
+///   it would leave with the folder.
 async fn next_op(db: &Db, now: i64) -> Result<Option<PendingOperation>> {
-    while let Some(op) = ops::next_due(db.connection(), now).await? {
+    let conn = db.connection();
+    // The cap lets an operation go soon after the one it waits for is cancelled.
+    let wait_for = |other: &PendingOperation| other.next_attempt_at.min(now + MAX_BACKOFF_SECS);
+    while let Some(op) = ops::next_due(conn, now).await? {
         if op.op != Operation::DeleteLocal {
             return Ok(Some(op));
         }
-        let Some(item) = items::get_by_id(db.connection(), op.sync_item_id).await? else {
+        let Some(item) = items::get_by_id(conn, op.sync_item_id).await? else {
             return Ok(Some(op));
         };
-        match ops::local_delete_above(db.connection(), item.mapping_id, &item.relative_path).await?
-        {
-            None => return Ok(Some(op)),
-            Some(folder) if folder.next_attempt_at <= now => return Ok(Some(folder)),
-            // The folder waits for its next attempt. The cap lets the child go on
-            // its own soon after the folder's deletion is cancelled.
-            Some(folder) => {
-                let next = folder.next_attempt_at.min(now + MAX_BACKOFF_SECS);
-                ops::postpone(db.connection(), op.id, next).await?;
+        let above = ops::local_delete_above(conn, item.mapping_id, &item.relative_path).await?;
+        let (op, path) = match above {
+            None => (op, item.relative_path),
+            Some((folder, path)) if folder.next_attempt_at <= now => (folder, path),
+            Some((folder, _)) => {
+                ops::postpone(conn, op.id, wait_for(&folder)).await?;
+                continue;
             }
+        };
+        match ops::local_rename_below(conn, item.mapping_id, &path, MAX_ATTEMPTS).await? {
+            None => return Ok(Some(op)),
+            Some(rename) if rename.next_attempt_at <= now => return Ok(Some(rename)),
+            Some(rename) => ops::postpone(conn, op.id, wait_for(&rename)).await?,
         }
     }
     Ok(None)
@@ -869,6 +878,38 @@ mod tests {
         let sibling = q.push("d2/a.txt", Operation::DeleteLocal, 1).await;
         q.push("d", Operation::DeleteLocal, 1).await;
         assert_eq!(q.next(1).await, Some(sibling));
+    }
+
+    #[tokio::test]
+    async fn a_move_out_of_a_folder_goes_before_its_deletion() {
+        // The deletion of a sibling brings the folder's deletion forward.
+        let q = Queue::new().await;
+        q.push("d/x.txt", Operation::DeleteLocal, 1).await;
+        let rename = q.push("d/a.txt", Operation::RenameLocal, 1).await;
+        q.push("d", Operation::DeleteLocal, 1).await;
+        assert_eq!(q.next(1).await, Some(rename));
+
+        // Reported after the folder, and being retried.
+        let q = Queue::new().await;
+        let folder = q.push("d", Operation::DeleteLocal, 1).await;
+        let rename = q.push("d/sub/a.txt", Operation::RenameLocal, 5).await;
+        assert_eq!(q.next(1).await, None);
+        assert_eq!(q.next(5).await, Some(rename));
+        ops::delete(q.db.connection(), rename).await.unwrap();
+        assert_eq!(q.next(5).await, Some(folder));
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_move_does_not_hold_the_folder() {
+        let q = Queue::new().await;
+        let rename = q.push("d/a.txt", Operation::RenameLocal, 1).await;
+        for _ in 0..MAX_ATTEMPTS {
+            ops::mark_attempt(q.db.connection(), rename, None, PARKED_FOREVER)
+                .await
+                .unwrap();
+        }
+        let folder = q.push("d", Operation::DeleteLocal, 1).await;
+        assert_eq!(q.next(1).await, Some(folder));
     }
 
     #[tokio::test]

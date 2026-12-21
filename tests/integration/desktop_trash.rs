@@ -367,6 +367,54 @@ async fn a_new_folder_can_take_the_name_of_a_trashed_one() {
     daemon.shutdown().await;
 }
 
+/// Within one poll, in both orders: what Drive moved out of the folder is kept.
+#[tokio::test]
+async fn a_file_moved_out_of_a_trashed_folder_stays() {
+    let env = Env::new().await;
+    let dir = env.synced_dir(None, "d");
+    let deleted = env.synced_file(Some(&dir), "d/x.txt", b"x");
+    let before = env.synced_file(Some(&dir), "d/before.txt", b"before");
+    let after = env.synced_file(Some(&dir), "d/after.txt", b"after");
+    let daemon = env.start().await;
+
+    {
+        let mut st = env.mock.state.lock().unwrap();
+        for (id, trashed) in [
+            (&deleted, true),
+            (&before, false),
+            (&dir, true),
+            (&after, false),
+        ] {
+            let file = st.files.get_mut(id).unwrap();
+            file.trashed = trashed;
+            if !trashed {
+                file.parent_id = Some(env.root_id.clone());
+            }
+            st.change_log.push(ChangeEntry {
+                file_id: id.clone(),
+                removed: false,
+            });
+        }
+    }
+    wait_gone(&env.local("d")).await;
+    tokio::time::sleep(SETTLE).await;
+    daemon.shutdown().await;
+    for (name, content) in [("before.txt", "before"), ("after.txt", "after")] {
+        let kept = std::fs::read(env.local(name)).unwrap_or_default();
+        assert_eq!(kept, content.as_bytes(), "{name}");
+    }
+    assert_eq!(env.trash_entries(), [("d".to_owned(), env.real("d"))]);
+    assert_eq!(
+        env.rows(),
+        [
+            ("after.txt", false),
+            ("before.txt", false),
+            ("d/x.txt", true)
+        ]
+        .map(|(p, t)| (p.to_owned(), t))
+    );
+}
+
 #[tokio::test]
 async fn permanently_deleted_folder_leaves_no_row_behind() {
     let env = Env::new().await;

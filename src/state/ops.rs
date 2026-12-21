@@ -255,13 +255,13 @@ pub async fn postpone(conn: &Connection, id: OpId, next_attempt_at: i64) -> Resu
     .map_err(Into::into)
 }
 
-/// The pending `DeleteLocal` of the topmost folder above `relative_path`, if any:
-/// that folder takes everything in it along.
+/// The pending `DeleteLocal` of the topmost folder above `relative_path`, if any,
+/// with that folder's path: it takes everything in it along.
 pub async fn local_delete_above(
     conn: &Connection,
     mapping_id: MappingId,
     relative_path: &str,
-) -> Result<Option<PendingOperation>> {
+) -> Result<Option<(PendingOperation, String)>> {
     let folders: Vec<String> = relative_path
         .match_indices('/')
         .map(|(i, _)| relative_path[..i].to_owned())
@@ -269,10 +269,42 @@ pub async fn local_delete_above(
     conn.call(move |c| {
         for folder in folders {
             if let Some(op) = local_delete_of(c, mapping_id, &folder)? {
-                return Ok(Some(op));
+                return Ok(Some((op, folder)));
             }
         }
         Ok(None)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// The first pending `RenameLocal` of something below `folder` that was tried fewer
+/// than `max_attempts` times.
+pub async fn local_rename_below(
+    conn: &Connection,
+    mapping_id: MappingId,
+    folder: &str,
+    max_attempts: i64,
+) -> Result<Option<PendingOperation>> {
+    let below = format!("{folder}/");
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT o.id, o.sync_item_id, o.op, o.payload, o.attempts, o.next_attempt_at,
+                    o.last_error, o.enqueued_at
+             FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+             WHERE i.mapping_id = ?1 AND substr(i.relative_path, 1, length(?2)) = ?2
+               AND o.op = ?3 AND o.attempts < ?4
+             ORDER BY o.next_attempt_at ASC, o.id ASC
+             LIMIT 1",
+            params![
+                mapping_id.0,
+                below,
+                Operation::RenameLocal.as_sql(),
+                max_attempts
+            ],
+            row_to_pending,
+        )
+        .optional()?)
     })
     .await
     .map_err(Into::into)

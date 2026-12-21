@@ -146,7 +146,8 @@ the trash.
 - **Its children** may be reported too, before or after it. The reconciler applies a
   whole batch of changes before the dispatcher picks an operation, and the pending
   deletion of a folder takes the place of those below it (`runtime::next_op`), so the
-  trash holds one entry for the folder.
+  trash holds one entry for the folder. What Drive moved out of the folder is moved
+  first, whatever the order of the changes.
 - **The echo** of the removal is dropped when the row is a tombstone or is gone, and
   while a `delete_local` is pending for the item or a folder above it.
 - **When the trash cannot be used**, the item stays in place and the operation follows
