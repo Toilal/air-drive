@@ -68,6 +68,9 @@ cargo test --test rclone_drive -- --ignored  # e2e (needs real credentials)
 - Engine integration coverage must include at minimum: a nominal bisync cycle, a
   simple conflict, remote connection loss, and a daemon restart that resumes from
   persisted SQLite state (constitution quality gate #5).
+- The test harnesses set `XDG_DATA_HOME` to a folder of the fixture, so that the
+  daemon under test never writes to your own desktop trash. Keep it that way in a new
+  harness. `tests/integration/desktop_trash.rs` covers deletions coming from Drive.
 - `tests/integration/sync_matrix.rs` exercises each sync scenario across the four
   cells `{local-origin, remote-origin} × {live, startup}` — *live* = the change
   happens while the daemon runs; *startup* = it happens while stopped and must be

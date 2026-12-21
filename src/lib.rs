@@ -18,6 +18,7 @@ pub mod error;
 pub mod observability;
 pub mod reconcile;
 pub mod state;
+pub mod trash;
 pub mod watch;
 
 pub use error::{Error, Result};

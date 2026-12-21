@@ -339,6 +339,45 @@ pub async fn rename_subtree(
     .map_err(Into::into)
 }
 
+/// Settle the rows of a folder whose local copy is gone, and of everything below
+/// it, in a single transaction: the filesystem reports nothing for the children of
+/// a folder moved away, and a row left behind would later be taken for a local
+/// deletion.
+///
+/// With `trashed_at` set, files known to Drive become tombstones, so that a restore
+/// re-links them; everything else is dropped.
+pub async fn settle_deleted_subtree(
+    conn: &Connection,
+    mapping_id: MappingId,
+    folder: &str,
+    trashed_at: Option<i64>,
+) -> Result<()> {
+    let folder = folder.to_owned();
+    conn.call(move |c| {
+        let tx = c.transaction()?;
+        let below = format!("{folder}/");
+        if let Some(at) = trashed_at {
+            tx.execute(
+                "UPDATE sync_item SET trashed_at = ?1
+                 WHERE mapping_id = ?2 AND substr(relative_path, 1, length(?3)) = ?3
+                   AND kind = 'file' AND remote_id IS NOT NULL AND trashed_at IS NULL",
+                params![at, mapping_id.0, below],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM sync_item
+             WHERE mapping_id = ?1
+               AND (relative_path = ?2 OR substr(relative_path, 1, length(?3)) = ?3)
+               AND NOT (?4 AND trashed_at IS NOT NULL)",
+            params![mapping_id.0, folder, below, trashed_at.is_some()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Escape `%`, `_` and `\` for use inside a SQL `LIKE` pattern with `ESCAPE '\'`.
 fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\")
@@ -710,6 +749,64 @@ mod tests {
                 .unwrap()
                 .trashed_at
                 .is_none()
+        );
+    }
+
+    /// Rows of a folder `d`, and of siblings that must never be touched.
+    async fn deleted_subtree(trashed_at: Option<i64>) -> Vec<(String, Option<i64>)> {
+        let (_tmp, db, mapping_id) = open_temp_with_mapping().await;
+        let conn = db.connection();
+        for (path, kind, remote_id) in [
+            ("d", ItemKind::Dir, Some("r")),
+            ("d/a.txt", ItemKind::File, Some("r")),
+            ("d/new.txt", ItemKind::File, None),
+            ("d/sub", ItemKind::Dir, Some("r")),
+            ("d/sub/b.txt", ItemKind::File, Some("r")),
+            ("D/a.txt", ItemKind::File, Some("r")),
+            ("d2/a.txt", ItemKind::File, Some("r")),
+            ("d.txt", ItemKind::File, Some("r")),
+        ] {
+            let row = NewSyncItem {
+                kind,
+                remote_id: remote_id.map(str::to_owned),
+                ..sample(mapping_id, path)
+            };
+            insert(conn, &row).await.unwrap();
+        }
+        settle_deleted_subtree(conn, mapping_id, "d", trashed_at)
+            .await
+            .unwrap();
+        let mut rows: Vec<_> = list_for_mapping(conn, mapping_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.relative_path, i.trashed_at))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    #[tokio::test]
+    async fn settle_deleted_subtree_keeps_tombstones_for_a_trashed_folder() {
+        let expected = [
+            ("D/a.txt", None),
+            ("d.txt", None),
+            ("d/a.txt", Some(7)),
+            ("d/sub/b.txt", Some(7)),
+            ("d2/a.txt", None),
+        ];
+        assert_eq!(
+            deleted_subtree(Some(7)).await,
+            expected.map(|(p, t)| (p.to_owned(), t))
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_deleted_subtree_drops_everything_for_a_deleted_folder() {
+        let expected = [("D/a.txt", None), ("d.txt", None), ("d2/a.txt", None)];
+        assert_eq!(
+            deleted_subtree(None).await,
+            expected.map(|(p, t)| (p.to_owned(), t))
         );
     }
 

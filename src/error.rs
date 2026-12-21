@@ -65,6 +65,15 @@ pub enum Error {
     #[error("mapping error: {0}")]
     Mapping(String),
 
+    /// An item could not be moved to the desktop trash. It is still in place.
+    #[error("could not move {path} to the desktop trash: {source}")]
+    Trash {
+        /// Item that stayed in place.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        source: std::io::Error,
+    },
+
     /// TOML (de)serialisation error coming from the `toml` crate.
     #[error("TOML error: {0}")]
     Toml(String),

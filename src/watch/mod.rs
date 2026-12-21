@@ -191,6 +191,7 @@ impl Watcher {
 ///
 /// - paths rejected by the `symlinks` policy / special files ([`classify_local`])
 /// - paths under `<root>/.air-drive-partial/` — those are our own staging artefacts
+/// - paths in a desktop trash that sits inside the root ([`crate::trash::is_in_trash`])
 ///
 /// ## Rename correlation
 ///
@@ -203,7 +204,8 @@ impl Watcher {
 ///
 /// - `From` (tracker T) → buffer T, emit nothing.
 /// - `To` (tracker T) → if T was buffered, emit `Renamed{from, to}`; else it is a
-///   move into the tree, emit `Created(to)`.
+///   move into the tree, emit `Created(to)`. When `to` is in a desktop trash inside
+///   the root, the item left the synced tree: emit `Deleted(from)`.
 /// - `Both` → on Linux the `To` already emitted the rename and cleared T, so this
 ///   is dropped; if T is still buffered (a backend that skips the separate `To`),
 ///   resolve it here.
@@ -225,7 +227,7 @@ fn convert_event(
     let kept: Vec<&PathBuf> = ev
         .paths
         .iter()
-        .filter(|p| !p.starts_with(&stage_dir))
+        .filter(|p| !p.starts_with(&stage_dir) && !crate::trash::is_in_trash(p, root))
         .filter(|p| accept_local_file(p, ignore, root, symlinks))
         .collect();
     let tracker = ev.attrs.tracker();
@@ -265,6 +267,13 @@ fn convert_event(
                     // No buffered source: this is a move *into* the watched tree.
                     None => out.push(WatchEvent::Created((*to).clone())),
                 }
+            } else if let Some(from) = from
+                && ev
+                    .paths
+                    .iter()
+                    .any(|to| crate::trash::is_in_trash(to, root))
+            {
+                out.push(WatchEvent::Deleted(from));
             }
         }
         EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if ev.paths.len() == 2 => {
@@ -275,9 +284,11 @@ fn convert_event(
             if let Some(t) = tracker
                 && pending_renames.remove(&t).is_some()
             {
-                out.push(WatchEvent::Renamed {
-                    from: ev.paths[0].clone(),
-                    to: ev.paths[1].clone(),
+                let (from, to) = (ev.paths[0].clone(), ev.paths[1].clone());
+                out.push(if crate::trash::is_in_trash(&to, root) {
+                    WatchEvent::Deleted(from)
+                } else {
+                    WatchEvent::Renamed { from, to }
                 });
             }
         }
@@ -730,6 +741,41 @@ mod tests {
         assert_eq!(out, vec![WatchEvent::Deleted(gone)]);
         assert!(pending.contains_key(&1), "the fresh From is now buffered");
         assert!(!pending.contains_key(&99), "the expired From was drained");
+    }
+
+    #[test]
+    fn convert_move_into_a_trash_inside_the_root_is_a_deletion() {
+        let m = default_matcher();
+        let root = Path::new("/x");
+        let file = root.join("a.txt");
+        let trashed = root.join(".Trash-1000/files/a.txt");
+        let rename = |mode, tracker, paths: &[&Path]| {
+            name_event(
+                EventKind::Modify(ModifyKind::Name(mode)),
+                Some(tracker),
+                paths,
+            )
+        };
+        let mut pending = HashMap::new();
+        let mut convert =
+            |ev: &notify::Event| convert_event(ev, root, &m, SymlinkPolicy::Skip, &mut pending);
+
+        assert_eq!(convert(&rename(RenameMode::From, 1, &[&file])), vec![]);
+        assert_eq!(
+            convert(&rename(RenameMode::To, 1, &[&trashed])),
+            vec![WatchEvent::Deleted(file.clone())]
+        );
+        assert_eq!(
+            convert(&rename(RenameMode::Both, 1, &[&file, &trashed])),
+            vec![]
+        );
+
+        // Restored from there: a plain creation.
+        assert_eq!(convert(&rename(RenameMode::From, 2, &[&trashed])), vec![]);
+        assert_eq!(
+            convert(&rename(RenameMode::To, 2, &[&file])),
+            vec![WatchEvent::Created(file)]
+        );
     }
 
     /// On a quiet tree (no further fs events), the reaper task times an

@@ -242,6 +242,19 @@ pub enum RemoteDeleteMode {
     Permanent,
 }
 
+/// What happens to the local copy of something deleted on Drive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalDeleteMode {
+    /// Move it to the desktop trash, from which the user can restore it (the
+    /// default).
+    #[default]
+    Trash,
+    /// Erase it. Not recoverable. Opt-in for users who do not want the trash to
+    /// use disk space.
+    Permanent,
+}
+
 /// `[sync]` — synchronisation policy.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -250,6 +263,9 @@ pub struct SyncConfig {
     /// recoverable) or `permanent`. Applies to both files and folders, and to
     /// both the `rclone` and native HTTP engines.
     pub remote_deletes: RemoteDeleteMode,
+    /// What happens to the local copy of a file or folder deleted on Drive:
+    /// `trash` (default, recoverable from the desktop trash) or `permanent`.
+    pub local_deletes: LocalDeleteMode,
 }
 
 /// Explicit `rclone` binary override.
@@ -419,6 +435,38 @@ mod tests {
         let toml = r#"
             [sync]
             remote_deletes = "shred"
+        "#;
+        let res: std::result::Result<Config, _> = toml::from_str(toml);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn local_deletes_defaults_to_trash_when_not_set() {
+        let toml = r#"
+            [sync]
+            remote_deletes = "permanent"
+        "#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.sync.local_deletes, LocalDeleteMode::Trash);
+    }
+
+    #[test]
+    fn local_deletes_round_trips_permanent() {
+        let toml = r#"
+            [sync]
+            local_deletes = "permanent"
+        "#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.sync.local_deletes, LocalDeleteMode::Permanent);
+        let back: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.sync.local_deletes, LocalDeleteMode::Permanent);
+    }
+
+    #[test]
+    fn unknown_local_delete_mode_rejected() {
+        let toml = r#"
+            [sync]
+            local_deletes = "shred"
         "#;
         let res: std::result::Result<Config, _> = toml::from_str(toml);
         assert!(res.is_err());

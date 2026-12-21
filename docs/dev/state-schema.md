@@ -79,7 +79,7 @@ One row per known file or folder under the mapped subtree.
 | `local_inode`    | INTEGER | For rename detection (nullable).                                                 |
 | `last_synced_at` | INTEGER | Unix epoch.                                                                      |
 | `state`          | TEXT    | `synced` \| `pending_local` \| `pending_remote` \| `conflict` \| `skipped`.      |
-| `trashed_at`     | INTEGER | (v4) Tombstone marker, nullable. Non-null = the file was trashed on Drive and removed locally, but the row is kept for restore de-duplication (#8). |
+| `trashed_at`     | INTEGER | (v4) Tombstone marker, nullable. Non-null = the file, or a folder above it, was trashed on Drive and its local copy removed, but the row is kept for restore de-duplication (#8). |
 
 Unique index on `(mapping_id, relative_path)`.
 

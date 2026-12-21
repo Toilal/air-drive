@@ -68,14 +68,33 @@ pub async fn apply_local(
             // Conflict cleanup: if the deleted path is one side of an open
             // conflict_record, the user just resolved it — drop the row.
             crate::reconcile::conflict::cleanup_on_local_delete(db, &rel).await?;
-            if let Some(item) =
-                items::get_by_relative_path(db.connection(), mapping_id, &rel).await?
+            let item = items::get_by_relative_path(db.connection(), mapping_id, &rel).await?;
+            // A move out of the tree is reported about a second late: the path may
+            // hold a new item by now, whose own event the debouncer may have merged
+            // into this one.
+            if let Some(found) = classify_local(&p, local_root, symlinks)
+                && item.as_ref().is_none_or(|i| same_kind(i.kind, found))
             {
+                return Box::pin(apply_local(
+                    WatchEvent::Modified(p),
+                    db,
+                    mapping_id,
+                    local_root,
+                    symlinks,
+                ))
+                .await;
+            }
+            if let Some(item) = item {
                 if item.trashed_at.is_some() {
                     // The row is a tombstone: this Deleted event is the echo of our
                     // own local removal after a remote trash. Keep the tombstone
                     // (it anchors a future restore) and do NOT propagate a delete
                     // back to Drive — that would be a feedback loop (#8).
+                    return Ok(());
+                }
+                if ops::is_local_delete_pending(db.connection(), mapping_id, &rel).await? {
+                    // Echo of a removal still being carried out, of this item or of
+                    // a folder above it: its rows are not settled yet.
                     return Ok(());
                 }
                 if item.remote_id.is_some() {
@@ -143,6 +162,13 @@ pub async fn apply_local(
         }
     }
     Ok(())
+}
+
+fn same_kind(kind: ItemKind, found: LocalKind) -> bool {
+    matches!(
+        (kind, found),
+        (ItemKind::File, LocalKind::File) | (ItemKind::Dir, LocalKind::Dir)
+    )
 }
 
 /// Persist a local directory as a `kind='dir'` item and enqueue its remote
@@ -220,8 +246,8 @@ async fn enqueue_local_file(db: &Db, mapping_id: MappingId, rel: &str) -> Result
 
 /// Walk every descendant of `dir` (a path under `local_root`), returning
 /// `(relative_path, is_dir)` sorted parent-first so a directory is always
-/// enqueued before its children. Skips the staging directory; symlinks are
-/// handled per `symlinks` ([`classify_local`]), mirroring the watcher.
+/// enqueued before its children. Skips the staging directory and a desktop trash;
+/// symlinks are handled per `symlinks` ([`classify_local`]), mirroring the watcher.
 fn walk_subtree(
     dir: &Path,
     local_root: &Path,
@@ -248,10 +274,12 @@ fn collect_subtree(
     };
     for entry in entries {
         let entry = entry.map_err(Error::Io)?;
-        if entry.file_name().to_str() == Some(crate::engine::staging::PARTIAL_DIR) {
+        let path = entry.path();
+        if entry.file_name().to_str() == Some(crate::engine::staging::PARTIAL_DIR)
+            || crate::trash::is_in_trash(&path, local_root)
+        {
             continue;
         }
-        let path = entry.path();
         let rel = strip_root(&path, local_root)?;
         match classify_local(&path, local_root, symlinks) {
             Some(LocalKind::Dir) => {
@@ -300,15 +328,7 @@ pub async fn apply_remote(
         // good, so remove the local copy and drop the row — no tombstone, since
         // there's nothing to restore.
         if let Some(item) = items::get_by_remote_id(db.connection(), &change.file_id).await? {
-            let payload = ops::encode_payload(&ops::DeleteLocalPayload { tombstone: false });
-            ops::enqueue(
-                db.connection(),
-                item.id,
-                Operation::DeleteLocal,
-                Some(&payload),
-                unix_now(),
-            )
-            .await?;
+            enqueue_local_delete(db, item.id, false).await?;
         }
         return Ok(());
     }
@@ -319,25 +339,22 @@ pub async fn apply_remote(
 
     if file.trashed {
         // A trash surfaces as a normal change with the file still present. Treat
-        // it as a removal of the local copy. For a file we keep the row as a
-        // tombstone so a later restore (an untrash → non-trashed change) re-links
-        // to it; a directory is dropped outright (it just re-creates on restore).
+        // it as a removal of the local copy. The rows of files, including those in
+        // a trashed folder, are kept as tombstones so a later restore (an untrash →
+        // non-trashed change) re-links to them.
         if let Some(item) = items::get_by_remote_id(db.connection(), &change.file_id).await? {
             if item.trashed_at.is_none() {
-                let tombstone = matches!(item.kind, ItemKind::File);
-                let payload = ops::encode_payload(&ops::DeleteLocalPayload { tombstone });
-                ops::enqueue(
-                    db.connection(),
-                    item.id,
-                    Operation::DeleteLocal,
-                    Some(&payload),
-                    unix_now(),
-                )
-                .await?;
+                enqueue_local_delete(db, item.id, true).await?;
             }
             // else: already tombstoned — echo of our own trash handling.
         }
         return Ok(());
+    }
+
+    // The item is live on Drive: a removal still queued, such as one retried while
+    // the desktop trash is full, must not run after a restore.
+    if let Some(item) = items::get_by_remote_id(db.connection(), &change.file_id).await? {
+        ops::cancel_local_delete(db.connection(), item.id).await?;
     }
 
     if file.is_folder() {
@@ -684,6 +701,22 @@ pub async fn apply_remote(
     Ok(())
 }
 
+/// Enqueue the removal of an item's local copy, in place of one already pending:
+/// Drive may report the same item again while its removal is being retried.
+async fn enqueue_local_delete(db: &Db, item_id: ItemId, tombstone: bool) -> Result<()> {
+    ops::cancel_local_delete(db.connection(), item_id).await?;
+    let payload = ops::encode_payload(&ops::DeleteLocalPayload { tombstone });
+    ops::enqueue(
+        db.connection(),
+        item_id,
+        Operation::DeleteLocal,
+        Some(&payload),
+        unix_now(),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Enqueue a [`Operation::WriteShortcut`] for a native Google Doc, rendering the
 /// pointer body into the op payload so the dispatcher only has to write bytes.
 async fn enqueue_write_shortcut(db: &Db, item_id: ItemId, mime: &str, id: &str) -> Result<()> {
@@ -759,6 +792,99 @@ mod tests {
             }),
             relative_path: Some(rel.to_owned()),
         }
+    }
+
+    async fn insert_synced(db: &Db, mapping_id: MappingId, rel: &str, kind: ItemKind) -> ItemId {
+        items::insert(
+            db.connection(),
+            &NewSyncItem {
+                mapping_id,
+                relative_path: rel.to_owned(),
+                kind,
+                remote_id: Some(rel.to_owned()),
+                size: Some(1),
+                md5: Some("m".to_owned()),
+                local_inode: None,
+                last_synced_at: 1,
+                state: ItemState::Synced,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn local_event(event: WatchEvent, db: &Db, mapping_id: MappingId, root: &Path) {
+        apply_local(event, db, mapping_id, root, SymlinkPolicy::Skip)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deletion_events_below_a_folder_being_removed_are_not_sent_to_drive() {
+        let (_tmp, db, mapping_id) = setup().await;
+        let root = Path::new("/nonexistent");
+        let folder = insert_synced(&db, mapping_id, "d", ItemKind::Dir).await;
+        insert_synced(&db, mapping_id, "d/sub/a.txt", ItemKind::File).await;
+        enqueue_local_delete(&db, folder, true).await.unwrap();
+
+        for rel in ["d/sub/a.txt", "d"] {
+            local_event(WatchEvent::Deleted(root.join(rel)), &db, mapping_id, root).await;
+        }
+        let counts = ops::count_by_op(db.connection()).await.unwrap();
+        assert_eq!(counts.get(&Operation::DeleteRemote), None);
+
+        ops::cancel_local_delete(db.connection(), folder)
+            .await
+            .unwrap();
+        local_event(
+            WatchEvent::Deleted(root.join("d/sub/a.txt")),
+            &db,
+            mapping_id,
+            root,
+        )
+        .await;
+        let counts = ops::count_by_op(db.connection()).await.unwrap();
+        assert_eq!(counts.get(&Operation::DeleteRemote), Some(&1));
+    }
+
+    /// The debouncer may merge the creation into the late deletion, so the file
+    /// must be uploaded, not only kept.
+    #[tokio::test]
+    async fn deletion_event_for_a_path_that_exists_again_is_an_edit() {
+        let (tmp, db, mapping_id) = setup().await;
+        insert_synced(&db, mapping_id, "a.txt", ItemKind::File).await;
+        let file = tmp.path().join("a.txt");
+        std::fs::write(&file, b"new").unwrap();
+
+        local_event(WatchEvent::Deleted(file), &db, mapping_id, tmp.path()).await;
+
+        let counts = ops::count_by_op(db.connection()).await.unwrap();
+        assert_eq!(counts.get(&Operation::DeleteRemote), None);
+        assert_eq!(counts.get(&Operation::Upload), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn deletion_event_for_a_file_replaced_by_a_folder_is_a_deletion() {
+        let (tmp, db, mapping_id) = setup().await;
+        insert_synced(&db, mapping_id, "a", ItemKind::File).await;
+        let path = tmp.path().join("a");
+        std::fs::create_dir(&path).unwrap();
+
+        local_event(WatchEvent::Deleted(path), &db, mapping_id, tmp.path()).await;
+
+        let counts = ops::count_by_op(db.connection()).await.unwrap();
+        assert_eq!(counts.get(&Operation::DeleteRemote), Some(&1));
+    }
+
+    #[test]
+    fn walk_subtree_skips_a_trash_at_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in [".Trash-1000/files", "d/.Trash-1000"] {
+            std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
+        }
+        let found = walk_subtree(tmp.path(), tmp.path(), SymlinkPolicy::Skip).unwrap();
+        let expected = ["d", "d/.Trash-1000"].map(|p| (p.to_owned(), true));
+        assert_eq!(found, expected);
     }
 
     #[tokio::test]

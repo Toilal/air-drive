@@ -525,7 +525,7 @@ async fn remote_matches_synced(http: &DriveHttp, item: &SyncItem) -> bool {
 }
 
 /// Walk the local tree, returning every file and directory beneath `root` (excluding
-/// the root itself and any `.air-drive-partial/` staging artefacts). `policy`
+/// the root itself, any `.air-drive-partial/` staging artefacts and a desktop trash). `policy`
 /// decides how symlinks are treated ([`classify_local`]).
 fn walk_local(root: &Path, policy: SymlinkPolicy) -> Result<Vec<LocalEntry>> {
     let mut out = Vec::new();
@@ -546,7 +546,7 @@ fn collect_local(
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == crate::engine::staging::PARTIAL_DIR {
+        if name == crate::engine::staging::PARTIAL_DIR || crate::trash::is_in_trash(&path, root) {
             continue;
         }
         let rel = path
@@ -788,6 +788,18 @@ mod tests {
                 .any(|n| n.contains(crate::engine::staging::PARTIAL_DIR)),
             "partial entries should be filtered out: {names:?}"
         );
+    }
+
+    #[test]
+    fn walk_local_skips_a_trash_at_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("real.txt"), b"r").unwrap();
+        let trash = tmp.path().join(".Trash-1000/files");
+        std::fs::create_dir_all(&trash).unwrap();
+        std::fs::write(trash.join("a.txt"), b"a").unwrap();
+        let entries = walk_local(tmp.path(), SymlinkPolicy::Skip).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.relative_path.as_str()).collect();
+        assert_eq!(names, ["real.txt"]);
     }
 
     #[test]

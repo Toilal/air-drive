@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 
-use rusqlite::params;
 use rusqlite::types::Type as SqlType;
+use rusqlite::{OptionalExtension, params};
 use tokio_rusqlite::Connection;
 
 use crate::error::Result;
 use crate::state::items::ItemId;
+use crate::state::mapping::MappingId;
 
 /// Strongly-typed primary key for a [`PendingOperation`] row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +235,89 @@ pub async fn mark_attempt(
                  next_attempt_at = ?2
              WHERE id = ?3",
             params![last_error, next_attempt_at, id.0],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Move an operation's next attempt to `next_attempt_at` without counting one.
+pub async fn postpone(conn: &Connection, id: OpId, next_attempt_at: i64) -> Result<()> {
+    conn.call(move |c| {
+        c.execute(
+            "UPDATE pending_operation SET next_attempt_at = ?1 WHERE id = ?2",
+            params![next_attempt_at, id.0],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// The pending `DeleteLocal` of the topmost folder above `relative_path`, if any:
+/// that folder takes everything in it along.
+pub async fn local_delete_above(
+    conn: &Connection,
+    mapping_id: MappingId,
+    relative_path: &str,
+) -> Result<Option<PendingOperation>> {
+    let folders: Vec<String> = relative_path
+        .match_indices('/')
+        .map(|(i, _)| relative_path[..i].to_owned())
+        .collect();
+    conn.call(move |c| {
+        for folder in folders {
+            if let Some(op) = local_delete_of(c, mapping_id, &folder)? {
+                return Ok(Some(op));
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Whether `relative_path`, or a folder above it, has a pending `DeleteLocal`.
+pub async fn is_local_delete_pending(
+    conn: &Connection,
+    mapping_id: MappingId,
+    relative_path: &str,
+) -> Result<bool> {
+    let path = relative_path.to_owned();
+    let own = conn
+        .call(move |c| Ok(local_delete_of(c, mapping_id, &path)?))
+        .await?;
+    Ok(own.is_some()
+        || local_delete_above(conn, mapping_id, relative_path)
+            .await?
+            .is_some())
+}
+
+fn local_delete_of(
+    conn: &rusqlite::Connection,
+    mapping_id: MappingId,
+    relative_path: &str,
+) -> rusqlite::Result<Option<PendingOperation>> {
+    conn.query_row(
+        "SELECT o.id, o.sync_item_id, o.op, o.payload, o.attempts, o.next_attempt_at,
+                o.last_error, o.enqueued_at
+         FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+         WHERE i.mapping_id = ?1 AND i.relative_path = ?2 AND o.op = ?3
+         ORDER BY o.id ASC
+         LIMIT 1",
+        params![mapping_id.0, relative_path, Operation::DeleteLocal.as_sql()],
+        row_to_pending,
+    )
+    .optional()
+}
+
+/// Drop the pending `DeleteLocal` of an item, if any.
+pub async fn cancel_local_delete(conn: &Connection, sync_item_id: ItemId) -> Result<()> {
+    conn.call(move |c| {
+        c.execute(
+            "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2",
+            params![sync_item_id.0, Operation::DeleteLocal.as_sql()],
         )?;
         Ok(())
     })

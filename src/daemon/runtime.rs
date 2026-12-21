@@ -17,9 +17,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rand::Rng;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Mutex, Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
+use crate::config::LocalDeleteMode;
 use crate::daemon::in_flight::InFlightOps;
 use crate::daemon::pause::PauseState;
 use crate::drive::http::DriveHttp;
@@ -54,7 +55,7 @@ const PARKED_FOREVER: i64 = 32_503_680_000;
 ///
 /// `wake` is signalled by the reconciler whenever it enqueues a new op so the
 /// dispatcher doesn't wait the full `POLL_INTERVAL` to react.
-#[allow(clippy::too_many_arguments)] // wiring 9 collaborators by name is clearer than a struct
+#[allow(clippy::too_many_arguments)] // wiring collaborators by name is clearer than a struct
 pub async fn run(
     db: Db,
     engine: Arc<dyn SyncEngine>,
@@ -69,6 +70,10 @@ pub async fn run(
     // overlay can refresh emblems live (see `daemon::file_status`). Best-effort:
     // `send` errors (no subscribers) are ignored.
     activity: broadcast::Sender<()>,
+    local_deletes: LocalDeleteMode,
+    // Held by the reconciler while it applies a batch of remote changes: the
+    // changes of a folder and of its children must all be queued before any runs.
+    batch_gate: Arc<Mutex<()>>,
 ) -> Result<()> {
     loop {
         // Block cooperatively while paused. `wait_for_resume` returns instantly
@@ -99,7 +104,11 @@ pub async fn run(
         // Drain everything that's due before sleeping.
         let mut did_work = false;
         loop {
-            let Some(op) = ops::next_due(db.connection(), unix_now()).await? else {
+            let next = {
+                let _no_batch = batch_gate.lock().await;
+                next_op(&db, unix_now()).await?
+            };
+            let Some(op) = next else {
                 break;
             };
             if op.attempts >= MAX_ATTEMPTS {
@@ -132,6 +141,7 @@ pub async fn run(
                 &local_root,
                 &remote_root_id,
                 &in_flight,
+                local_deletes,
                 &op,
             )
             .await
@@ -246,6 +256,56 @@ fn uploaded_fingerprint(remote: RemoteFile, size: i64, md5: String) -> (i64, Str
     }
 }
 
+/// The next operation to run. A folder deleted on Drive leaves in one move, with
+/// everything in it: while its deletion is pending, it takes the place of the
+/// deletion of anything below it.
+async fn next_op(db: &Db, now: i64) -> Result<Option<PendingOperation>> {
+    while let Some(op) = ops::next_due(db.connection(), now).await? {
+        if op.op != Operation::DeleteLocal {
+            return Ok(Some(op));
+        }
+        let Some(item) = items::get_by_id(db.connection(), op.sync_item_id).await? else {
+            return Ok(Some(op));
+        };
+        match ops::local_delete_above(db.connection(), item.mapping_id, &item.relative_path).await?
+        {
+            None => return Ok(Some(op)),
+            Some(folder) if folder.next_attempt_at <= now => return Ok(Some(folder)),
+            // The folder waits for its next attempt. The cap lets the child go on
+            // its own soon after the folder's deletion is cancelled.
+            Some(folder) => {
+                let next = folder.next_attempt_at.min(now + MAX_BACKOFF_SECS);
+                ops::postpone(db.connection(), op.id, next).await?;
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Remove the local copy of an item deleted on Drive. One that is already gone is
+/// a success.
+async fn remove_local(path: PathBuf, kind: items::ItemKind, mode: LocalDeleteMode) -> Result<()> {
+    let removed = match (mode, kind) {
+        (LocalDeleteMode::Trash, _) => {
+            let target = path.clone();
+            tokio::task::spawn_blocking(move || crate::trash::move_to_trash(&target))
+                .await
+                .map_err(|e| Error::Mapping(format!("move_to_trash join: {e}")))?
+        }
+        (LocalDeleteMode::Permanent, items::ItemKind::Dir) => {
+            tokio::fs::remove_dir_all(&path).await
+        }
+        (LocalDeleteMode::Permanent, items::ItemKind::File) => tokio::fs::remove_file(&path).await,
+    };
+    match removed {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) if mode == LocalDeleteMode::Trash => Err(Error::Trash { path, source }),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute(
     db: &Db,
     engine: &Arc<dyn SyncEngine>,
@@ -253,6 +313,7 @@ async fn execute(
     local_root: &std::path::Path,
     remote_root_id: &str,
     in_flight: &InFlightOps,
+    local_deletes: LocalDeleteMode,
     op: &PendingOperation,
 ) -> Result<()> {
     let mut item = items::get_by_id(db.connection(), op.sync_item_id)
@@ -363,6 +424,10 @@ async fn execute(
             items::mark_synced_if_pending(db.connection(), item.id).await?;
         }
 
+        // The item was trashed on Drive meanwhile and its local copy is already
+        // gone. A restore clears the tombstone before it queues anything.
+        Operation::Download | Operation::DeleteLocal if item.trashed_at.is_some() => {}
+
         Operation::Download => {
             let dl: ops::DownloadPayload = ops::decode_payload(&op.payload)?;
             let remote_id = dl.remote_id.as_str();
@@ -445,28 +510,28 @@ async fn execute(
         }
 
         Operation::DeleteLocal => {
-            let local = local_root.join(&item.relative_path);
-            // A directory is removed recursively; its children's sync_items are
-            // dropped by their own delete events / the start-up reconcile.
-            let res = match item.kind {
-                items::ItemKind::Dir => tokio::fs::remove_dir_all(&local).await,
-                items::ItemKind::File => tokio::fs::remove_file(&local).await,
-            };
-            match res {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::Io(e)),
-            }
             // `tombstone` is set by the reconciler: true for a trash (keep the
-            // file row + remote_id so a restore re-links and re-downloads to the
+            // file rows + remote_id so a restore re-links and re-downloads to the
             // original path, avoiding a duplicate — #8), false for a permanent
-            // delete / loss of access (drop the row). Directories are never
-            // tombstoned regardless.
+            // delete / loss of access (drop the rows). A directory's own row is
+            // never a tombstone.
             let tombstone = ops::decode_payload::<ops::DeleteLocalPayload>(&op.payload)?.tombstone;
-            if tombstone && matches!(item.kind, items::ItemKind::File) {
-                items::mark_trashed(db.connection(), item.id, unix_now()).await?;
-            } else {
-                items::delete(db.connection(), item.id).await?;
+            let local = local_root.join(&item.relative_path);
+            remove_local(local, item.kind, local_deletes).await?;
+            match item.kind {
+                items::ItemKind::Dir => {
+                    items::settle_deleted_subtree(
+                        db.connection(),
+                        item.mapping_id,
+                        &item.relative_path,
+                        tombstone.then(unix_now),
+                    )
+                    .await?;
+                }
+                items::ItemKind::File if tombstone => {
+                    items::mark_trashed(db.connection(), item.id, unix_now()).await?;
+                }
+                items::ItemKind::File => items::delete(db.connection(), item.id).await?,
             }
         }
 
@@ -723,6 +788,110 @@ mod tests {
             let b = backoff_seconds(n);
             assert!((48..=72).contains(&b), "attempt {n}: {b}");
         }
+    }
+
+    struct Queue {
+        _tmp: tempfile::TempDir,
+        db: Db,
+        mapping_id: MappingId,
+    }
+
+    impl Queue {
+        async fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+            let account = crate::state::accounts::upsert(db.connection(), "a@example.com", 1)
+                .await
+                .unwrap();
+            let mapping_id = crate::state::mapping::upsert(
+                db.connection(),
+                account,
+                "/home/alice",
+                "rid",
+                None,
+                None,
+                1,
+            )
+            .await
+            .unwrap();
+            Self {
+                _tmp: tmp,
+                db,
+                mapping_id,
+            }
+        }
+
+        /// Queue `op` for a new item, due at `at`.
+        async fn push(&self, path: &str, op: Operation, at: i64) -> ops::OpId {
+            let id = items::insert(
+                self.db.connection(),
+                &items::NewSyncItem {
+                    mapping_id: self.mapping_id,
+                    relative_path: path.to_owned(),
+                    kind: items::ItemKind::File,
+                    remote_id: Some(path.to_owned()),
+                    size: None,
+                    md5: None,
+                    local_inode: None,
+                    last_synced_at: 0,
+                    state: items::ItemState::Synced,
+                },
+            )
+            .await
+            .unwrap();
+            ops::enqueue(self.db.connection(), id, op, None, at)
+                .await
+                .unwrap()
+        }
+
+        async fn next(&self, now: i64) -> Option<ops::OpId> {
+            next_op(&self.db, now).await.unwrap().map(|op| op.id)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_is_deleted_before_what_it_contains() {
+        let q = Queue::new().await;
+        q.push("d/sub/a.txt", Operation::DeleteLocal, 1).await;
+        q.push("d/sub", Operation::DeleteLocal, 1).await;
+        let top = q.push("d", Operation::DeleteLocal, 1).await;
+        assert_eq!(q.next(1).await, Some(top));
+    }
+
+    #[tokio::test]
+    async fn only_deletions_below_the_folder_wait_for_it() {
+        let q = Queue::new().await;
+        let upload = q.push("d/a.txt", Operation::Upload, 1).await;
+        q.push("d", Operation::DeleteLocal, 1).await;
+        assert_eq!(q.next(1).await, Some(upload));
+
+        let q = Queue::new().await;
+        let sibling = q.push("d2/a.txt", Operation::DeleteLocal, 1).await;
+        q.push("d", Operation::DeleteLocal, 1).await;
+        assert_eq!(q.next(1).await, Some(sibling));
+    }
+
+    #[tokio::test]
+    async fn a_child_waits_while_its_folder_is_retried() {
+        let q = Queue::new().await;
+        let child = q.push("d/a.txt", Operation::DeleteLocal, 1).await;
+        let folder = q.push("d", Operation::DeleteLocal, 20).await;
+        assert_eq!(q.next(1).await, None);
+        assert_eq!(q.next(20).await, Some(folder));
+
+        ops::delete(q.db.connection(), folder).await.unwrap();
+        assert_eq!(q.next(20).await, Some(child));
+    }
+
+    #[tokio::test]
+    async fn a_child_is_not_stuck_behind_an_abandoned_folder() {
+        let q = Queue::new().await;
+        let child = q.push("d/a.txt", Operation::DeleteLocal, 1).await;
+        let folder = q.push("d", Operation::DeleteLocal, PARKED_FOREVER).await;
+        assert_eq!(q.next(1).await, None);
+
+        ops::delete(q.db.connection(), folder).await.unwrap();
+        assert_eq!(q.next(1 + MAX_BACKOFF_SECS).await, Some(child));
     }
 
     #[test]
