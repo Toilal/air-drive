@@ -380,6 +380,7 @@ impl SyncEngine for RcloneEngine {
             local_root
         };
         let staging_path = staging::stage_path(staging_root, &op_id)?;
+        let replaces = staging::is_there(local);
 
         // Look up name + parent so we can address the file the way rclone wants
         // it (`<remote>:<path>` with `--drive-root-folder-id <folder>`). One
@@ -420,8 +421,7 @@ impl SyncEngine for RcloneEngine {
             staging::discard(&staging_path)?;
             return Err(e);
         }
-        staging::promote(&staging_path, local)?;
-        Ok(())
+        staging::promote(&staging_path, local, replaces)
     }
 
     async fn move_remote(

@@ -106,9 +106,8 @@ pub struct DeleteLocalPayload {
     pub tombstone: bool,
 }
 
-/// Payload for `Download`: where to fetch from and write to, plus the fingerprint
-/// to record. The dispatcher reads `remote_id` + `relative_path`; `size`/`md5` are
-/// carried for the post-download fingerprint refresh.
+/// Payload for `Download`: what to fetch. It is written where the row of the item is when
+/// the operation runs.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DownloadPayload {
     /// Drive file id to download.
@@ -117,8 +116,6 @@ pub struct DownloadPayload {
     pub size: i64,
     /// Expected hex md5.
     pub md5: String,
-    /// Destination path under the local root.
-    pub relative_path: String,
 }
 
 /// Payload for `WriteShortcut`: the rendered native-Google-Doc pointer body.

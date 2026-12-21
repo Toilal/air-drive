@@ -95,6 +95,18 @@ pub struct DriveState {
     /// Stable sequence of "changes" — each remote mutation appends a fileId here so
     /// `changes.list` can replay them. The cursor (page token) indexes into this list.
     pub change_log: Vec<ChangeEntry>,
+    pub downloads: Downloads,
+}
+
+/// How the mock answers the downloads of file contents.
+#[derive(Debug, Default)]
+pub struct Downloads {
+    /// How many were asked for so far.
+    pub started: usize,
+    /// They fail, in a way the HTTP layer does not retry.
+    pub failing: bool,
+    /// How long the content takes to arrive.
+    pub delay: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +123,7 @@ impl DriveState {
             next_id: 1,
             next_token: 1,
             change_log: Vec::new(),
+            downloads: Downloads::default(),
         }
     }
 
@@ -613,9 +626,14 @@ struct FileMediaResponder(Arc<Mutex<DriveState>>);
 impl Respond for FileMediaResponder {
     fn respond(&self, req: &Request) -> ResponseTemplate {
         let id = last_path_segment(req.url.path());
-        let st = self.0.lock().unwrap();
+        let mut st = self.0.lock().unwrap();
+        st.downloads.started += 1;
+        if st.downloads.failing {
+            return ResponseTemplate::new(400);
+        }
         match st.files.get(&id) {
             Some(f) => ResponseTemplate::new(200)
+                .set_delay(st.downloads.delay)
                 .insert_header("content-type", f.mime_type.as_str())
                 .set_body_bytes(f.content.clone()),
             None => ResponseTemplate::new(404),

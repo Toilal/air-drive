@@ -152,6 +152,22 @@ changed in between is compared against what Drive actually holds.
 An `upload` whose file is missing is retried: the file was just deleted, which drops the
 row and its operations, or renamed, which gives the row its new path.
 
+**Downloading.** Like an `upload`, a `download` holds no path: it is written where the row
+is when it runs. The file may have been renamed since it was queued, while the operation
+waited for a retry, or be about to be moved by a `rename_local` that failed. The disk can
+be ahead of the row, so two checks keep the new content from landing at a former path, and
+a renamed folder from being created again:
+
+- **Before**: when the file, or a folder above it, is not where its row says, the
+  dispatcher gives the row one second to follow a rename
+  (`runtime::once_rename_is_seen`). Past that the file was deleted, and it is written
+  again.
+- **After**: the bytes are staged, then put in place by `staging::promote`. It writes
+  nothing when the file was there at the start and is gone, or when its folder is gone,
+  and the operation is retried. A file that is gone is retried at once: it may have been
+  deleted, and its `delete_remote` would take the new version along. The new version is
+  written again, and stays on both sides.
+
 `delete_remote` (and the directory variant) is addressed **by Drive id**, not by
 path: the engine PATCHes `trashed=true` or issues a `files.delete`, depending on
 [`[sync].remote_deletes`](../user/configuration.md#sync--synchronisation-policy)
@@ -222,9 +238,12 @@ does not look at the content: edits not uploaded yet leave with the file, and ar
 the trash.
 
 - **The rows.** A *trashed* file keeps its `sync_item` as a tombstone (`trashed_at`),
-  so that a restore on Drive downloads it back to where Drive has it now. After a permanent
-  deletion or a loss of access, the row is dropped. A tombstone holds the path for its
-  own file only: another Drive item that lands there takes it.
+  so that a restore on Drive downloads it back to where Drive has it now. Until then the
+  row is `pending_local`, like that of a new Drive file: its absence from the disk is not a
+  deletion. It stops being a tombstone only once the download is queued, so that a restore
+  cut short is done when Drive reports it again. After a permanent deletion or a loss of
+  access, the row is dropped. A tombstone holds the path for its own file only: another
+  Drive item that lands there takes it.
 - **A folder** leaves in one move, and the filesystem reports nothing for what it
   contains. The dispatcher settles the rows of the whole subtree at once
   (`items::settle_deleted_subtree`): tombstones for its files, or no row at all. A row
@@ -265,7 +284,7 @@ md5, but a different resolved path) would otherwise be indistinguishable from an
 echo and dropped. So `apply_remote` checks the resolved path *before* the md5
 echo test: a path change on a known file enqueues a `rename_local` (mirroring the
 folder and gdoc rename branches) rather than a re-download, and a combined
-rename-plus-edit also queues a `download` onto the new path. After our own local
+rename-plus-edit also queues a `download`, in either order. After our own local
 rename, the row already has the new path, so the returning echo resolves to the
 same path and is correctly suppressed.
 
