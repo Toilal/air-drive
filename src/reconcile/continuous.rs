@@ -97,6 +97,11 @@ pub async fn apply_local(
                     // a folder above it: its rows are not settled yet.
                     return Ok(());
                 }
+                if item.state == ItemState::PendingLocal && item.remote_id.is_some() {
+                    // New on Drive and not downloaded yet: what was removed is
+                    // something else, which was at this path before.
+                    return Ok(());
+                }
                 if item.remote_id.is_some() {
                     ops::enqueue(
                         db.connection(),
@@ -1079,6 +1084,25 @@ mod tests {
         assert_eq!(replaced, ["delete_remote"]);
         let taken = back_before_its_deletion(ItemKind::File, LocalKind::File, true).await;
         assert_eq!(taken, ["delete_remote", "upload"]);
+    }
+
+    #[tokio::test]
+    async fn a_late_deletion_spares_a_new_file_not_downloaded_yet() {
+        let (tmp, db, mapping_id) = setup().await;
+        let mut change = native_change("new", "a.txt", "a.txt");
+        let file = change.file.as_mut().unwrap();
+        file.mime_type = "text/plain".to_owned();
+        file.size = Some(3);
+        file.md5 = Some("md5".to_owned());
+        apply_remote(change, &db, mapping_id, tmp.path(), &InFlightOps::new())
+            .await
+            .unwrap();
+
+        let gone = WatchEvent::Deleted(tmp.path().join("a.txt"));
+        local_event(gone, &db, mapping_id, tmp.path()).await;
+        let counts = ops::count_by_op(db.connection()).await.unwrap();
+        assert_eq!(counts.get(&Operation::Download), Some(&1));
+        assert_eq!(counts.get(&Operation::DeleteRemote), None);
     }
 
     #[test]
