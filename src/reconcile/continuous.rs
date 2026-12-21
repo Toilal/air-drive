@@ -116,15 +116,17 @@ pub async fn apply_local(
         WatchEvent::DeletedIfDir(p) => {
             let rel = strip_root(&p, local_root)?;
             let item = items::get_by_relative_path(db.connection(), mapping_id, &rel).await?;
-            if item.is_some_and(|i| i.kind == ItemKind::Dir) {
-                return Box::pin(apply_local(
-                    WatchEvent::Deleted(p),
-                    db,
-                    mapping_id,
-                    local_root,
-                    symlinks,
-                ))
-                .await;
+            let event = if classify_local(&p, local_root, symlinks) == Some(LocalKind::Dir) {
+                // A new folder, whose own event the debouncer may have merged into
+                // this one.
+                Some(WatchEvent::Modified(p))
+            } else if item.is_some_and(|i| i.kind == ItemKind::Dir) {
+                Some(WatchEvent::Deleted(p))
+            } else {
+                None
+            };
+            if let Some(event) = event {
+                return Box::pin(apply_local(event, db, mapping_id, local_root, symlinks)).await;
             }
         }
 
@@ -981,6 +983,46 @@ mod tests {
                 assert_eq!(left.len(), conflicts_left, "{deleted}, exists: {exists}");
             }
         }
+    }
+
+    /// The operations queued by a `DeletedIfDir`, given what is synced and what is on
+    /// disk at its path.
+    async fn deleted_if_dir(synced: Option<ItemKind>, disk: Option<LocalKind>) -> Vec<Operation> {
+        let (tmp, db, mapping_id) = setup().await;
+        if let Some(kind) = synced {
+            insert_synced(&db, mapping_id, "x~", kind).await;
+        }
+        let path = tmp.path().join("x~");
+        match disk {
+            Some(LocalKind::Dir) => std::fs::create_dir(&path).unwrap(),
+            Some(LocalKind::File) => std::fs::write(&path, b"new").unwrap(),
+            None => {}
+        }
+        local_event(WatchEvent::DeletedIfDir(path), &db, mapping_id, tmp.path()).await;
+        let counts = ops::count_by_op(db.connection()).await.unwrap();
+        counts.into_keys().collect()
+    }
+
+    #[tokio::test]
+    async fn removing_an_ignored_name_deletes_only_a_folder_that_is_gone() {
+        use ItemKind::{Dir, File};
+        let gone = [Operation::DeleteRemote];
+        assert_eq!(deleted_if_dir(Some(Dir), None).await, gone);
+        assert_eq!(deleted_if_dir(Some(Dir), Some(LocalKind::File)).await, gone);
+        for disk in [None, Some(LocalKind::File), Some(LocalKind::Dir)] {
+            assert_eq!(deleted_if_dir(Some(File), disk).await, []);
+        }
+        assert_eq!(deleted_if_dir(Some(Dir), Some(LocalKind::Dir)).await, []);
+        assert_eq!(deleted_if_dir(None, None).await, []);
+        assert_eq!(deleted_if_dir(None, Some(LocalKind::File)).await, []);
+    }
+
+    #[tokio::test]
+    async fn removing_an_ignored_name_does_not_hide_a_new_folder() {
+        assert_eq!(
+            deleted_if_dir(None, Some(LocalKind::Dir)).await,
+            [Operation::CreateDirRemote]
+        );
     }
 
     #[test]
