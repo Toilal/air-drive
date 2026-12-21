@@ -1141,6 +1141,155 @@ async fn us2_7_remote_dir_rename_propagates_locally() {
 }
 
 // ---------------------------------------------------------------------------
+// `Docs` and `docs` are two folders on Linux: renaming one leaves the other
+// alone, in the database as on Drive once the daemon has restarted
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod case_twin {
+    use super::common::ChangeEntry;
+    use super::*;
+
+    enum RenamedFrom {
+        Local,
+        Drive,
+    }
+
+    /// `(relative_path, remote_id)` of every row, sorted by path.
+    fn linked_rows(fx: &FsFixture) -> Vec<(String, String)> {
+        with_state_db(fx, |conn| {
+            conn.prepare("SELECT relative_path, remote_id FROM sync_item ORDER BY relative_path")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        })
+    }
+
+    fn has_pending_operations(fx: &FsFixture) -> bool {
+        with_state_db(fx, |conn| {
+            conn.query_row("SELECT EXISTS (SELECT 1 FROM pending_operation)", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        })
+    }
+
+    async fn renaming_a_folder_leaves_its_case_twin_alone(from: RenamedFrom) {
+        let mock = DriveMock::start().await;
+        let root_id = mock.insert_folder(None, "Sync");
+        let upper = mock.insert_folder(Some(&root_id), "Docs");
+        let upper_a = mock.insert_file(Some(&upper), "a.txt", b"upper a");
+        let lower = mock.insert_folder(Some(&root_id), "docs");
+        let lower_a = mock.insert_file(Some(&lower), "a.txt", b"lower a");
+        let lower_b = mock.insert_file(Some(&lower), "b.txt", b"lower b");
+
+        let fx = fs_fixture();
+        fx.populate_local(&[
+            ("Docs/a.txt", b"upper a" as &[u8]),
+            ("docs/a.txt", b"lower a"),
+            ("docs/b.txt", b"lower b"),
+        ]);
+        fx.write_default_config();
+        fx.write_token_file();
+        seed_synced_state_with_dirs(
+            &fx,
+            &mock,
+            &root_id,
+            &[("Docs", upper.as_str()), ("docs", lower.as_str())],
+            &[
+                SyncedItem {
+                    relative_path: "Docs/a.txt",
+                    remote_id: &upper_a,
+                    content: b"upper a",
+                },
+                SyncedItem {
+                    relative_path: "docs/a.txt",
+                    remote_id: &lower_a,
+                    content: b"lower a",
+                },
+                SyncedItem {
+                    relative_path: "docs/b.txt",
+                    remote_id: &lower_b,
+                    content: b"lower b",
+                },
+            ],
+        );
+        let expected: Vec<(String, String)> = [
+            ("Archive", &upper),
+            ("Archive/a.txt", &upper_a),
+            ("docs", &lower),
+            ("docs/a.txt", &lower_a),
+            ("docs/b.txt", &lower_b),
+        ]
+        .map(|(path, id)| (path.to_owned(), id.clone()))
+        .to_vec();
+
+        let daemon = DaemonProcess::spawn(&fx, &mock, &["--remote-poll-interval", "10"]).await;
+        match from {
+            RenamedFrom::Local => {
+                std::fs::rename(fx.local_dir.join("Docs"), fx.local_dir.join("Archive")).unwrap();
+            }
+            RenamedFrom::Drive => {
+                let mut st = mock.state.lock().unwrap();
+                st.files.get_mut(&upper).unwrap().name = "Archive".to_owned();
+                st.change_log.push(ChangeEntry {
+                    file_id: upper.clone(),
+                    removed: false,
+                });
+            }
+        }
+        let renamed = wait_until(T_REMOTE_TO_LOCAL, || async {
+            linked_rows(&fx).iter().any(|(path, _)| path == "Archive")
+        })
+        .await;
+        assert!(renamed, "the folder should be renamed in the database");
+        daemon.shutdown().await;
+        assert_eq!(linked_rows(&fx), expected);
+
+        let daemon = DaemonProcess::spawn(&fx, &mock, &["--remote-poll-interval", "10"]).await;
+        // The start-up scan is over and has queued everything it found to replay.
+        let drained = wait_until(T_RECOVERY, || async { !has_pending_operations(&fx) }).await;
+        assert!(drained, "the queue should be empty after the restart");
+        daemon.shutdown().await;
+
+        assert_eq!(mock.upload_count().await, 0, "nothing is uploaded again");
+        {
+            let st = mock.state.lock().unwrap();
+            assert!(st.files.values().all(|f| !f.trashed), "nothing is trashed");
+            assert_eq!(
+                st.files.len(),
+                expected.len() + 1,
+                "the root and what it held"
+            );
+            let files: Vec<(String, String)> = st
+                .descendants(&root_id)
+                .into_iter()
+                .map(|(path, file)| (path, file.id))
+                .collect();
+            let expected_files: Vec<_> = expected
+                .iter()
+                .filter(|(path, _)| path.ends_with(".txt"))
+                .cloned()
+                .collect();
+            assert_eq!(files, expected_files);
+        }
+        assert_eq!(linked_rows(&fx), expected);
+    }
+
+    #[tokio::test]
+    async fn us2_7_local_dir_rename_leaves_its_case_twin_alone() {
+        renaming_a_folder_leaves_its_case_twin_alone(RenamedFrom::Local).await;
+    }
+
+    #[tokio::test]
+    async fn us2_7_remote_dir_rename_leaves_its_case_twin_alone() {
+        renaming_a_folder_leaves_its_case_twin_alone(RenamedFrom::Drive).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // A remote folder rename can surface ONLY as a descendant path-change (Drive
 // delays or omits the folder's own change). The child's parent id is unchanged,
 // so the daemon must recognise the *folder* was renamed and move the whole
