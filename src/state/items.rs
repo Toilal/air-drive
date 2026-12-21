@@ -344,14 +344,14 @@ pub async fn rename_subtree(
     .map_err(Into::into)
 }
 
-/// Settle the rows of a folder whose local copy is gone, and of everything below
-/// it, in a single transaction: the filesystem reports nothing for the children of
-/// a folder moved away, and a row left behind would later be taken for a local
-/// deletion.
+/// Settle the rows of a folder deleted on either side, and of everything below it, in a
+/// single transaction. Nothing is reported for the children, and a row left behind would
+/// tell that a file is still synced: gone from the disk, it would later be taken for a
+/// local deletion; back on disk, it would not be uploaded.
 ///
 /// With `trashed_at` set, files known to Drive become tombstones, so that a restore
-/// re-links them; everything else is dropped. Conflicts below the folder are closed:
-/// neither copy is there any more.
+/// re-links them; everything else is dropped, the pending operations included. Conflicts
+/// below the folder are closed.
 pub async fn settle_deleted_subtree(
     conn: &Connection,
     mapping_id: MappingId,
