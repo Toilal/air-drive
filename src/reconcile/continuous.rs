@@ -718,7 +718,7 @@ pub async fn apply_remote(
 ///
 /// It is where Drive has the item, unless a local rename has not reached Drive yet. The
 /// local rename wins: an item waiting to be renamed keeps the path of its row, and what is
-/// in a folder that waits, or below one, is found from the row of the closest folder known.
+/// in a folder that waits, or below one, is found from the row of the closest such folder.
 async fn local_path_of(
     db: &Db,
     mapping_id: MappingId,
@@ -751,8 +751,8 @@ async fn local_path_of(
                 .chain([file.name.as_str()])
                 .collect::<Vec<_>>()
                 .join("/");
+            break;
         }
-        break;
     }
     Ok(Some(if shortcut::is_native(&file.mime_type) {
         shortcut::relative_path(&path, &file.mime_type)

@@ -2763,6 +2763,27 @@ async fn us2_15_changes_on_drive_go_to_the_folder_waiting_to_be_renamed() {
     .await;
 }
 
+#[tokio::test]
+async fn us2_15_folder_moved_on_drive_into_the_one_waiting_to_be_renamed() {
+    let s = Synced::start_held(&["d/", "f/", "f/a.txt"], Held::Paused).await;
+    s.rename_seen("d", "e").await;
+    {
+        let mut st = s.mock.state.lock().unwrap();
+        st.files.get_mut(&s.ids["f"]).unwrap().parent_id = Some(s.ids["d"].clone());
+        s.report(&mut st, &s.ids["f"]);
+    }
+    s.mock.insert_file(Some(&s.ids["f"]), "new.txt", b"v0");
+    s.wait_queued("download", 1).await;
+    s.release(Held::Paused);
+    s.converges(&[
+        ("e", "d", FOLDER),
+        ("e/f", "f", FOLDER),
+        ("e/f/a.txt", "f/a.txt", V0),
+        ("e/f/new.txt", "new", V0),
+    ])
+    .await;
+}
+
 /// The poller already knows the folder under its former name, and Drive reports the file
 /// before the folder.
 #[tokio::test]

@@ -191,7 +191,7 @@ former name. Its row and Drive are matched by Drive id, never by name:
 - **What Drive reports** carries the former path (`continuous::local_path_of`). A waiting
   item keeps the path of its row, so the local rename wins over one made on Drive
   meanwhile. Anything in a folder that waits, or below one, is placed under the row of the
-  closest folder known, found by the ids the poller gives with the change.
+  closest such folder, found by the ids the poller gives with the change.
 - **A renamed file** is also queued for `upload`, which does nothing when its content is
   the one last synced.
 
