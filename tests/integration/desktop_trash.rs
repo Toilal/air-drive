@@ -80,7 +80,9 @@ impl Env {
         id
     }
 
+    /// Both sides already agree on the item, so Drive has nothing to report on it.
     fn insert_row(&self, rel: &str, kind: &str, id: &str, content: Option<&[u8]>) {
+        self.mock.state.lock().unwrap().change_log.clear();
         rusqlite::Connection::open(self.fx.state_db_path())
             .unwrap()
             .execute(
@@ -337,6 +339,32 @@ async fn trashed_folder_is_one_entry_and_comes_back_on_restore() {
         ["docs", "docs/sub", "docs/sub/a.txt", "docs/unreported.txt"]
             .map(|p| (p.to_owned(), false))
     );
+}
+
+/// A tombstone holds a path for its own Drive file only.
+#[tokio::test]
+async fn a_new_folder_can_take_the_name_of_a_trashed_one() {
+    let env = Env::new().await;
+    let old = env.synced_dir(None, "docs");
+    env.synced_file(Some(&old), "docs/a.txt", b"old");
+    env.synced_file(Some(&old), "docs/b", b"a file, then a folder");
+    let daemon = env.start().await;
+    env.set_trashed(&[&old], true);
+    wait_gone(&env.local("docs")).await;
+
+    let new = env.mock.insert_folder(Some(&env.root_id), "docs");
+    let new_a = env.mock.insert_file(Some(&new), "a.txt", b"new");
+    env.mock.insert_folder(Some(&new), "b");
+    wait_content(&env.local("docs/a.txt"), b"new").await;
+    assert!(wait_until(TIMEOUT, || async { env.local("docs/b").is_dir() }).await);
+    tokio::time::sleep(SETTLE).await;
+
+    std::fs::write(env.local("docs/a.txt"), b"edited").unwrap();
+    let reached = wait_until(TIMEOUT, || async {
+        env.mock.state.lock().unwrap().files[&new_a].content == b"edited"
+    });
+    assert!(reached.await, "the row should be linked to the new file");
+    daemon.shutdown().await;
 }
 
 #[tokio::test]

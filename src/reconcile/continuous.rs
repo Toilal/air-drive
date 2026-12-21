@@ -353,8 +353,17 @@ pub async fn apply_remote(
 
     // The item is live on Drive: a removal still queued, such as one retried while
     // the desktop trash is full, must not run after a restore.
-    if let Some(item) = items::get_by_remote_id(db.connection(), &change.file_id).await? {
-        ops::cancel_local_delete(db.connection(), item.id).await?;
+    match items::get_by_remote_id(db.connection(), &change.file_id).await? {
+        Some(item) => ops::cancel_local_delete(db.connection(), item.id).await?,
+        None => {
+            let path = change.relative_path.as_deref().unwrap_or(&file.name);
+            let path = if shortcut::is_native(&file.mime_type) {
+                shortcut::relative_path(path, &file.mime_type)
+            } else {
+                path.to_owned()
+            };
+            release_tombstoned_path(db, mapping_id, local_root, &path).await?;
+        }
     }
 
     if file.is_folder() {
@@ -701,6 +710,29 @@ pub async fn apply_remote(
     Ok(())
 }
 
+/// Make room at `rel` for a live Drive item when only a tombstone is there: it holds
+/// the path for its own file. A file recreated locally keeps the path, as it is about
+/// to be uploaded on that row.
+async fn release_tombstoned_path(
+    db: &Db,
+    mapping_id: MappingId,
+    local_root: &Path,
+    rel: &str,
+) -> Result<()> {
+    if let Some(item) = items::get_by_relative_path(db.connection(), mapping_id, rel).await?
+        && item.trashed_at.is_some()
+        && !exists(&local_root.join(rel))
+    {
+        items::delete(db.connection(), item.id).await?;
+    }
+    Ok(())
+}
+
+/// Whether something is at `path`, a dangling symlink included.
+fn exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 /// Enqueue the removal of an item's local copy, in place of one already pending:
 /// Drive may report the same item again while its removal is being retried.
 async fn enqueue_local_delete(db: &Db, item_id: ItemId, tombstone: bool) -> Result<()> {
@@ -885,6 +917,41 @@ mod tests {
         let found = walk_subtree(tmp.path(), tmp.path(), SymlinkPolicy::Skip).unwrap();
         let expected = ["d", "d/.Trash-1000"].map(|p| (p.to_owned(), true));
         assert_eq!(found, expected);
+    }
+
+    /// The Drive id holding `a.txt`, a tombstone, after another file landed there.
+    async fn file_landing_on_a_tombstone(recreated_locally: bool) -> Option<String> {
+        let (tmp, db, mapping_id) = setup().await;
+        let id = insert_synced(&db, mapping_id, "a.txt", ItemKind::File).await;
+        items::mark_trashed(db.connection(), id, 5).await.unwrap();
+        if recreated_locally {
+            std::fs::write(tmp.path().join("a.txt"), b"mine").unwrap();
+        }
+        let mut change = native_change("other", "a.txt", "a.txt");
+        let file = change.file.as_mut().unwrap();
+        file.mime_type = "text/plain".to_owned();
+        file.size = Some(3);
+        file.md5 = Some("md5-of-other".to_owned());
+        apply_remote(change, &db, mapping_id, tmp.path(), &InFlightOps::new())
+            .await
+            .unwrap();
+        items::get_by_relative_path(db.connection(), mapping_id, "a.txt")
+            .await
+            .unwrap()
+            .unwrap()
+            .remote_id
+    }
+
+    #[tokio::test]
+    async fn a_new_item_takes_the_path_of_a_tombstone() {
+        let holder = file_landing_on_a_tombstone(false).await;
+        assert_eq!(holder.as_deref(), Some("other"));
+    }
+
+    #[tokio::test]
+    async fn a_file_recreated_at_a_tombstoned_path_keeps_it() {
+        let holder = file_landing_on_a_tombstone(true).await;
+        assert_eq!(holder.as_deref(), Some("a.txt"));
     }
 
     #[tokio::test]
