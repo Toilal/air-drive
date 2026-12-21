@@ -15,13 +15,15 @@
 //! The client is `Clone` (everything inside is `Arc`-shared) — pass it down by value.
 
 use std::collections::HashMap;
+use std::io::SeekFrom;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rand::Rng;
 use reqwest::Client;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, HeaderValue, LOCATION, RANGE};
 use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::drive::auth::TokenProvider;
 use crate::error::{Error, Result};
@@ -34,6 +36,14 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Hard cap on a single backoff delay before jitter.
 const MAX_BACKOFF: Duration = Duration::from_secs(16);
+
+/// Bytes sent per request of a resumable upload. Drive requires a multiple of
+/// 256 KiB; one chunk is held in memory at a time.
+const RESUMABLE_CHUNK: u64 = 8 * 1024 * 1024;
+
+/// Per-chunk timeout, overriding the client-wide one so a slow uplink can still
+/// push a full [`RESUMABLE_CHUNK`].
+const RESUMABLE_CHUNK_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Default REST base URL when `AIR_DRIVE_DRIVE_BASE_URL` is unset.
 pub const DEFAULT_DRIVE_BASE: &str = "https://www.googleapis.com/drive/v3";
@@ -280,6 +290,157 @@ impl DriveHttp {
         .await
     }
 
+    /// `PATCH <upload_base>/files/<file_id>?uploadType=resumable` — overwrites the
+    /// content of an existing remote file, keeping its Drive ID, by streaming
+    /// `source` in chunks. `metadata` is applied along with the content; `fields`
+    /// selects what the returned file resource carries.
+    ///
+    /// Drive swaps the content only once every byte has arrived: a failed or
+    /// interrupted upload leaves the remote file untouched.
+    pub async fn patch_upload_resumable(
+        &self,
+        file_id: &str,
+        metadata: &Value,
+        fields: &str,
+        source: &mut tokio::fs::File,
+    ) -> Result<Value> {
+        self.patch_upload_resumable_chunked(file_id, metadata, fields, source, RESUMABLE_CHUNK)
+            .await
+    }
+
+    async fn patch_upload_resumable_chunked(
+        &self,
+        file_id: &str,
+        metadata: &Value,
+        fields: &str,
+        source: &mut tokio::fs::File,
+        chunk_size: u64,
+    ) -> Result<Value> {
+        let len = source.metadata().await?.len();
+        let session = self.open_resumable(file_id, metadata, fields, len).await?;
+
+        let mut offset = 0u64;
+        // After a failed chunk Drive may hold any prefix of it, so ask how far it
+        // got instead of resending blindly.
+        let mut query_offset = false;
+        let mut failures = 0u32;
+        let mut delay = INITIAL_BACKOFF;
+        loop {
+            self.inner.limiter.acquire().await;
+            let step = if query_offset {
+                self.put_resumable(&session, Some(format!("bytes */{len}")), Vec::new())
+                    .await
+            } else {
+                let size = chunk_size.min(len - offset);
+                let mut chunk = vec![0u8; size as usize];
+                source.seek(SeekFrom::Start(offset)).await?;
+                source.read_exact(&mut chunk).await?;
+                // An empty file has no valid byte range; Drive takes a bare PUT.
+                let range =
+                    (len > 0).then(|| format!("bytes {offset}-{}/{len}", offset + size - 1));
+                self.put_resumable(&session, range, chunk).await
+            };
+            match step {
+                Ok(ResumableStep::Done(file)) => return Ok(file),
+                Ok(ResumableStep::Continue(next)) => {
+                    let all_sent = len > 0 && next >= len;
+                    if next > offset {
+                        failures = 0;
+                        delay = INITIAL_BACKOFF;
+                    } else if !query_offset || all_sent {
+                        failures += 1;
+                        if failures >= MAX_ATTEMPTS {
+                            return Err(Error::Drive(format!(
+                                "resumable upload of {file_id} stalled at byte {offset}/{len}"
+                            )));
+                        }
+                    }
+                    offset = next;
+                    query_offset = all_sent;
+                }
+                Err(e) if is_transient(&e) && failures + 1 < MAX_ATTEMPTS => {
+                    failures += 1;
+                    tokio::time::sleep(jittered(delay)).await;
+                    delay = (delay * 2).min(MAX_BACKOFF);
+                    query_offset = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Open a resumable session and return its URI.
+    async fn open_resumable(
+        &self,
+        file_id: &str,
+        metadata: &Value,
+        fields: &str,
+        len: u64,
+    ) -> Result<String> {
+        let url = format!("{}/files/{file_id}", self.inner.upload_base_url);
+        self.with_retry(|| async {
+            let req = self
+                .inner
+                .client
+                .patch(&url)
+                .query(&[("uploadType", "resumable"), ("fields", fields)])
+                .header("X-Upload-Content-Length", len)
+                .json(metadata);
+            let resp = self
+                .with_bearer(req)
+                .await?
+                .send()
+                .await
+                .map_err(map_reqwest)?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(http_error(status, resp.text().await.unwrap_or_default()));
+            }
+            resp.headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+                .ok_or_else(|| Error::Drive("resumable session has no `Location`".into()))
+        })
+        .await
+    }
+
+    async fn put_resumable(
+        &self,
+        session: &str,
+        range: Option<String>,
+        body: Vec<u8>,
+    ) -> Result<ResumableStep> {
+        let mut req = self
+            .inner
+            .client
+            .put(session)
+            .timeout(RESUMABLE_CHUNK_TIMEOUT)
+            .body(body);
+        if let Some(range) = range {
+            req = req.header(CONTENT_RANGE, range);
+        }
+        let resp = self
+            .with_bearer(req)
+            .await?
+            .send()
+            .await
+            .map_err(map_reqwest)?;
+        if resp.status() == reqwest::StatusCode::PERMANENT_REDIRECT {
+            // 308 is "resume incomplete"; `Range: bytes=0-N` is what Drive holds,
+            // absent when it holds nothing.
+            let next = resp
+                .headers()
+                .get(RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit('-').next())
+                .and_then(|last| last.parse::<u64>().ok())
+                .map_or(0, |last| last + 1);
+            return Ok(ResumableStep::Continue(next));
+        }
+        json_or_err(resp).await.map(ResumableStep::Done)
+    }
+
     /// `POST <upload_base>/files?uploadType=multipart` with a Drive-style
     /// multipart/related body: one JSON metadata part, one binary content part.
     /// Returns the parsed file resource (id, name, size, md5Checksum…).
@@ -363,6 +524,14 @@ impl DriveHttp {
         // Unreachable: the loop above either returns Ok or hits the last-attempt branch.
         Err(Error::Drive("retry loop exhausted (unreachable)".into()))
     }
+}
+
+/// Drive's answer to one request of a resumable upload.
+enum ResumableStep {
+    /// Every byte arrived; carries the updated file resource.
+    Done(Value),
+    /// More bytes expected, starting at this offset.
+    Continue(u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -585,5 +754,119 @@ mod tests {
             assert!(j >= Duration::from_millis(800));
             assert!(j <= Duration::from_millis(1200));
         }
+    }
+
+    /// Drive's side of a resumable session: stores what it receives, can drop a
+    /// connection's worth of bytes, and keeps the `Content-Range` of each request.
+    #[derive(Clone, Default)]
+    struct Session(Arc<std::sync::Mutex<SessionState>>);
+
+    #[derive(Default)]
+    struct SessionState {
+        stored: Vec<u8>,
+        ranges: Vec<Option<String>>,
+        /// 0-based request index answered with a 503 after storing this many bytes.
+        fail_at: Option<(usize, usize)>,
+    }
+
+    impl wiremock::Respond for Session {
+        fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            use wiremock::ResponseTemplate;
+            let mut st = self.0.lock().unwrap();
+            let range = req
+                .headers
+                .get("content-range")
+                .map(|v| v.to_str().unwrap().to_owned());
+            let index = st.ranges.len();
+            st.ranges.push(range.clone());
+            if let Some((at, keep)) = st.fail_at
+                && at == index
+            {
+                st.stored.extend_from_slice(&req.body[..keep]);
+                return ResponseTemplate::new(503);
+            }
+            st.stored.extend_from_slice(&req.body);
+            let total: usize = range
+                .as_deref()
+                .and_then(|r| r.rsplit('/').next())
+                .map_or(0, |t| t.parse().unwrap());
+            if st.stored.len() == total {
+                return ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": "f1" }));
+            }
+            let resp = ResponseTemplate::new(308);
+            match st.stored.len() {
+                0 => resp,
+                n => resp.insert_header("range", format!("bytes=0-{}", n - 1)),
+            }
+        }
+    }
+
+    async fn resumable(
+        content: &[u8],
+        fail_at: Option<(usize, usize)>,
+    ) -> (Result<Value>, Vec<u8>, Vec<Option<String>>) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let session = Session::default();
+        session.0.lock().unwrap().fail_at = fail_at;
+        Mock::given(method("PATCH"))
+            .and(path("/files/f1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("location", format!("{}/session", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/session"))
+            .respond_with(session.clone())
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, content).unwrap();
+        let mut source = tokio::fs::File::open(&file).await.unwrap();
+        let http =
+            DriveHttp::with_bases(Arc::new(StaticToken::new("t")), server.uri(), server.uri())
+                .unwrap();
+        let out = http
+            .patch_upload_resumable_chunked("f1", &serde_json::json!({}), "id", &mut source, 4)
+            .await;
+        let st = session.0.lock().unwrap();
+        (out, st.stored.clone(), st.ranges.clone())
+    }
+
+    #[tokio::test]
+    async fn resumable_upload_sends_every_chunk_in_order() {
+        let (out, stored, ranges) = resumable(b"0123456789", None).await;
+        assert_eq!(out.unwrap()["id"], "f1");
+        assert_eq!(stored, b"0123456789");
+        assert_eq!(
+            ranges,
+            ["bytes 0-3/10", "bytes 4-7/10", "bytes 8-9/10"].map(|r| Some(r.to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn resumable_upload_resumes_from_the_offset_drive_reports() {
+        let (out, stored, ranges) = resumable(b"0123456789", Some((1, 2))).await;
+        assert_eq!(out.unwrap()["id"], "f1");
+        assert_eq!(stored, b"0123456789");
+        assert_eq!(
+            ranges,
+            ["bytes 0-3/10", "bytes 4-7/10", "bytes */10", "bytes 6-9/10",]
+                .map(|r| Some(r.to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn resumable_upload_of_an_empty_file_sends_no_range() {
+        let (out, stored, ranges) = resumable(b"", None).await;
+        assert_eq!(out.unwrap()["id"], "f1");
+        assert!(stored.is_empty());
+        assert_eq!(ranges, [None]);
     }
 }

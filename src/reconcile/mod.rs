@@ -425,6 +425,19 @@ pub async fn startup_local_scan(
         match existing {
             // Shortcut pointer for a native Google Doc — never re-upload it.
             Some(item) if item.state == ItemState::Skipped => {}
+            // A file at a tombstoned path was recreated while the daemon was down.
+            // Its remote is in the trash, so there is nothing to compare against.
+            Some(item) if item.trashed_at.is_some() => {
+                continuous::apply_local(
+                    WatchEvent::Created(abs),
+                    db,
+                    mapping_id,
+                    local_root,
+                    symlinks,
+                )
+                .await?;
+                replayed += 1;
+            }
             // Tracked file: replay only if its content actually drifted from the
             // last-synced fingerprint, AND the remote hasn't drifted too (else
             // it's a both-sides conflict — leave it to the poller).

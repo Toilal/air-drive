@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::daemon::in_flight::InFlightOps;
 use crate::daemon::pause::PauseState;
 use crate::drive::http::DriveHttp;
-use crate::engine::SyncEngine;
+use crate::engine::{RemoteFile, SyncEngine};
 use crate::error::{Error, Result};
 use crate::reconcile::fingerprint;
 use crate::state::Db;
@@ -236,6 +236,16 @@ pub async fn run(
     }
 }
 
+/// Fingerprint to record after an upload: what Drive reports it stored, since the
+/// local file may have changed after it was hashed. Falls back to the local hash
+/// when the engine reports no md5.
+fn uploaded_fingerprint(remote: RemoteFile, size: i64, md5: String) -> (i64, String) {
+    match remote.md5 {
+        Some(remote_md5) => (remote.size, remote_md5),
+        None => (size, md5),
+    }
+}
+
 async fn execute(
     db: &Db,
     engine: &Arc<dyn SyncEngine>,
@@ -245,7 +255,7 @@ async fn execute(
     in_flight: &InFlightOps,
     op: &PendingOperation,
 ) -> Result<()> {
-    let item = items::get_by_id(db.connection(), op.sync_item_id)
+    let mut item = items::get_by_id(db.connection(), op.sync_item_id)
         .await?
         .ok_or_else(|| Error::Mapping(format!("sync_item {} vanished", op.sync_item_id.0)))?;
 
@@ -276,6 +286,16 @@ async fn execute(
                 Err(e) => return Err(e),
             };
 
+            // A file at a tombstoned path is a new file: updating the old id would
+            // write into Drive's trash.
+            if item.trashed_at.is_some() {
+                items::detach_remote(db.connection(), item.id).await?;
+                item.remote_id = None;
+                item.size = None;
+                item.md5 = None;
+                item.trashed_at = None;
+            }
+
             // Echo suppression: the reconciler enqueues an Upload for every local
             // Modified/Created event without computing the fingerprint first
             // (cf. `reconcile::continuous::apply_local`). If the file's current
@@ -296,7 +316,8 @@ async fn execute(
                     // this update. Guard drops at function return → set cleared
                     // automatically, even on the error path.
                     let _guard = in_flight.mark(rid);
-                    engine.update(rid, &local).await?;
+                    let rf = engine.update(rid, &local).await?;
+                    let (size, md5) = uploaded_fingerprint(rf, size, md5);
                     items::update_fingerprint(
                         db.connection(),
                         item.id,
@@ -328,6 +349,7 @@ async fn execute(
                     // skip the echo cleanly.
                     let _guard = in_flight.mark(&rf.id);
                     items::set_remote_id(db.connection(), item.id, &rf.id).await?;
+                    let (size, md5) = uploaded_fingerprint(rf, size, md5);
                     items::update_fingerprint(
                         db.connection(),
                         item.id,

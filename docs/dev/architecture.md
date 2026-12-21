@@ -78,7 +78,9 @@ event-driven loops above are.
 <a id="sync-engine"></a>
 Application code never touches `rclone`'s CLI directly; it depends on the
 `SyncEngine` trait in `engine/mod.rs`. `RcloneEngine` drives the `rclone` binary
-via `tokio::process::Command`. A native Rust engine (`NativeEngine`) is the
+via `tokio::process::Command` for creations, downloads and bulk transfers;
+operations on an existing Drive id (`update`, `move_remote`, `delete_remote`) go
+through the Drive API, since rclone addresses by path. A native Rust engine (`NativeEngine`) is the
 long-term goal and must be substitutable without touching the rest of the
 daemon. See [`../../CLAUDE.md`](../../CLAUDE.md) §IV.
 

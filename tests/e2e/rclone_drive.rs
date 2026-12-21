@@ -31,6 +31,8 @@
 //!   duplicate (#8), exercised against the continuous daemon.
 //! - **native Google Doc** — a Doc created on Drive is materialised locally as a
 //!   `.gdoc` shortcut file (JSON pointer) and is never uploaded back (#3).
+//! - **rapid saves** — a file replaced several times while it uploads keeps its Drive
+//!   id and its local copy.
 //!
 //! See `tests/e2e/README.md` for the setup procedure (GCP project, OAuth Desktop
 //! credentials, token acquisition).
@@ -1038,6 +1040,85 @@ fn seed_account_and_mapping(fx: &common::E2eFixture) {
         rusqlite::params![fx.local_dir.to_string_lossy(), fx.run_folder_id.as_str(),],
     )
     .expect("seed mapping");
+}
+
+// ---------------------------------------------------------------------------
+// E15 — saving a file several times in a row keeps its Drive id and local copy
+// ---------------------------------------------------------------------------
+
+/// Each save atomically replaces the file while the previous version is still
+/// uploading. The edits must land in the tracked Drive file: were it trashed and
+/// recreated, the trash would come back as a deletion of the local copy.
+#[tokio::test]
+#[ignore = "e2e: requires real Drive credentials"]
+async fn e15_rapid_saves_keep_the_drive_id_and_the_local_file() {
+    use std::time::Duration;
+    skip_unless_configured!(cfg);
+    let fx = common::E2eFixture::new(cfg).await;
+
+    let local = fx.local_dir.join("vault.kdbx");
+    let version = |n: u8| vec![n; 6 * 1024 * 1024 + usize::from(n)];
+    std::fs::write(&local, version(0)).expect("write vault.kdbx");
+
+    seed_account_and_mapping(&fx);
+    let mut daemon = common::DaemonProcess::spawn(&fx, &["--remote-poll-interval", "10"]).await;
+
+    let remote_copies = || async {
+        metadata::list_children(&fx.drive, &fx.run_folder_id)
+            .await
+            .map(|cs| {
+                cs.into_iter()
+                    .filter(|c| c.name == "vault.kdbx")
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let control_sock = fx.config_dir.join("runtime/control.sock");
+    let ready = common::wait_until(Duration::from_secs(120), || async {
+        control_sock.exists() && remote_copies().await.len() == 1
+    })
+    .await;
+    assert!(
+        ready,
+        "vault.kdbx should upload and the watcher attach; alive? {:?}",
+        daemon.poll_alive()
+    );
+    let id = remote_copies().await.remove(0).id;
+
+    const SAVES: u8 = 6;
+    let tmp = fx.config_dir.join("vault.tmp");
+    for n in 1..=SAVES {
+        std::fs::write(&tmp, version(n)).expect("write new version");
+        std::fs::rename(&tmp, &local).expect("replace vault.kdbx");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+    }
+
+    let expected = hex_md5(&version(SAVES));
+    let converged = common::wait_until(Duration::from_secs(120), || async {
+        remote_copies()
+            .await
+            .iter()
+            .any(|c| c.md5.as_deref() == Some(expected.as_str()))
+    })
+    .await;
+    assert!(
+        converged,
+        "the last version should reach Drive; alive? {:?}",
+        daemon.poll_alive()
+    );
+
+    // Leave the poller time to deliver whatever the uploads produced.
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert_eq!(
+        std::fs::read(&local).ok().map(|b| hex_md5(&b)),
+        Some(expected),
+        "the local file must survive with the last version"
+    );
+    let ids: Vec<String> = remote_copies().await.into_iter().map(|c| c.id).collect();
+    assert_eq!(ids, [id], "the edits must land in the tracked Drive file");
+
+    daemon.shutdown().await;
+    fx.cleanup().await;
 }
 
 /// Hex-encoded lowercase MD5 — mirrors what Drive returns in `md5Checksum`.
