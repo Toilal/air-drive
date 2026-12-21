@@ -35,6 +35,7 @@ use crate::state::Db;
 use crate::state::cursor;
 use crate::state::items::{self, ItemKind, ItemState, NewSyncItem, SyncItem};
 use crate::state::mapping::MappingId;
+use crate::state::ops;
 use crate::state::unix_now;
 use crate::watch::{LocalKind, WatchEvent, classify_local};
 
@@ -408,8 +409,13 @@ pub async fn startup_local_scan(
 
         if entry.is_dir {
             // A directory we don't track yet → propagate its creation (empty
-            // dirs included). A known dir needs nothing.
-            if existing.is_none() {
+            // dirs included). A known dir needs nothing, unless its deletion is
+            // still queued.
+            if let Some(item) = existing {
+                if item.kind == ItemKind::Dir {
+                    ops::cancel_remote_delete(db.connection(), &item).await?;
+                }
+            } else {
                 continuous::apply_local(
                     WatchEvent::Created(abs),
                     db,
@@ -461,6 +467,9 @@ pub async fn startup_local_scan(
                         relative_path = %item.relative_path,
                         "startup scan: local edit + remote drift — deferring to conflict handler"
                     );
+                } else if item.kind == ItemKind::File {
+                    // Back as it was while its deletion is still queued.
+                    ops::cancel_remote_delete(db.connection(), &item).await?;
                 }
             }
             // Brand-new local file created while the daemon was down.

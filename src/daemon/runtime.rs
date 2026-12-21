@@ -503,6 +503,13 @@ async fn execute(
                     items::ItemKind::File => engine.delete_remote(rid).await,
                 };
                 match res {
+                    // Cancelled too late, the file being back: it is uploaded again.
+                    Ok(())
+                        if item.kind == items::ItemKind::File
+                            && !ops::exists(db.connection(), op.id).await? =>
+                    {
+                        items::detach_remote(db.connection(), item.id).await?;
+                    }
                     Ok(()) => items::delete(db.connection(), item.id).await?,
                     // The user deleted locally a file they don't own, so Drive
                     // refuses to trash it. Fall back to "Remove from My Drive":

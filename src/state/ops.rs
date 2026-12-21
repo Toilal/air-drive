@@ -7,7 +7,7 @@ use rusqlite::{OptionalExtension, params};
 use tokio_rusqlite::Connection;
 
 use crate::error::Result;
-use crate::state::items::ItemId;
+use crate::state::items::{ItemId, SyncItem};
 use crate::state::mapping::MappingId;
 
 /// Strongly-typed primary key for a [`PendingOperation`] row.
@@ -352,6 +352,45 @@ pub async fn cancel_local_delete(conn: &Connection, sync_item_id: ItemId) -> Res
             params![sync_item_id.0, Operation::DeleteLocal.as_sql()],
         )?;
         Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Drop the pending `DeleteRemote` of an item that is back on disk, if any. It is kept
+/// when a rename to the same path is pending: what is on disk is then another item, and
+/// this one is gone.
+pub async fn cancel_remote_delete(conn: &Connection, item: &SyncItem) -> Result<()> {
+    let (id, mapping_id, path) = (item.id, item.mapping_id, item.relative_path.clone());
+    conn.call(move |c| {
+        c.execute(
+            "DELETE FROM pending_operation
+             WHERE sync_item_id = ?1 AND op = ?2 AND NOT EXISTS (
+                SELECT 1 FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+                WHERE i.mapping_id = ?3 AND o.op = ?4
+                  AND json_extract(o.payload, '$.new_relative_path') = ?5)",
+            params![
+                id.0,
+                Operation::DeleteRemote.as_sql(),
+                mapping_id.0,
+                Operation::RenameRemote.as_sql(),
+                path
+            ],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Whether an operation is still queued.
+pub async fn exists(conn: &Connection, id: OpId) -> Result<bool> {
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pending_operation WHERE id = ?1)",
+            params![id.0],
+            |r| r.get(0),
+        )?)
     })
     .await
     .map_err(Into::into)

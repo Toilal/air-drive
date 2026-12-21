@@ -189,12 +189,15 @@ fn same_kind(kind: ItemKind, found: LocalKind) -> bool {
 }
 
 /// Persist a local directory as a `kind='dir'` item and enqueue its remote
-/// creation. Idempotent: a directory we already track is left untouched.
+/// creation. Idempotent: of a directory we already track, only a pending deletion is
+/// cancelled.
 async fn enqueue_local_dir(db: &Db, mapping_id: MappingId, rel: &str) -> Result<()> {
-    if items::get_by_relative_path(db.connection(), mapping_id, rel)
-        .await?
-        .is_none()
-    {
+    let existing = items::get_by_relative_path(db.connection(), mapping_id, rel).await?;
+    if let Some(item) = existing {
+        if item.kind == ItemKind::Dir {
+            ops::cancel_remote_delete(db.connection(), &item).await?;
+        }
+    } else {
         let new_id = items::insert(
             db.connection(),
             &NewSyncItem {
@@ -230,6 +233,9 @@ async fn enqueue_local_file(db: &Db, mapping_id: MappingId, rel: &str) -> Result
     match items::get_by_relative_path(db.connection(), mapping_id, rel).await? {
         Some(item) if item.state == ItemState::Skipped => {}
         Some(item) => {
+            if item.kind == ItemKind::File {
+                ops::cancel_remote_delete(db.connection(), &item).await?;
+            }
             ops::enqueue(
                 db.connection(),
                 item.id,
@@ -1023,6 +1029,56 @@ mod tests {
             deleted_if_dir(None, Some(LocalKind::Dir)).await,
             [Operation::CreateDirRemote]
         );
+    }
+
+    /// The operations left on an item whose deletion is still queued when `path` is
+    /// created again as `now`, after a rename of another item there or not.
+    async fn back_before_its_deletion(
+        kind: ItemKind,
+        now: LocalKind,
+        renamed_there: bool,
+    ) -> Vec<String> {
+        let (tmp, db, mapping_id) = setup().await;
+        let conn = db.connection();
+        let path = tmp.path().join("x");
+        let id = insert_synced(&db, mapping_id, "x", kind).await;
+        let gone = WatchEvent::Deleted(path.clone());
+        local_event(gone, &db, mapping_id, tmp.path()).await;
+        if renamed_there {
+            insert_synced(&db, mapping_id, "y", kind).await;
+            let renamed = WatchEvent::Renamed {
+                from: tmp.path().join("y"),
+                to: path.clone(),
+            };
+            local_event(renamed, &db, mapping_id, tmp.path()).await;
+        }
+        match now {
+            LocalKind::Dir => std::fs::create_dir(&path).unwrap(),
+            LocalKind::File => std::fs::write(&path, b"new").unwrap(),
+        }
+        local_event(WatchEvent::Created(path), &db, mapping_id, tmp.path()).await;
+        conn.call(move |c| {
+            Ok(
+                c.prepare("SELECT op FROM pending_operation WHERE sync_item_id = ?1 ORDER BY id")?
+                    .query_map([id.0], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            )
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_item_back_before_its_deletion_ran_is_not_deleted() {
+        let file = back_before_its_deletion(ItemKind::File, LocalKind::File, false).await;
+        assert_eq!(file, ["upload"]);
+        let folder = back_before_its_deletion(ItemKind::Dir, LocalKind::Dir, false).await;
+        assert!(folder.is_empty());
+
+        let replaced = back_before_its_deletion(ItemKind::File, LocalKind::Dir, false).await;
+        assert_eq!(replaced, ["delete_remote"]);
+        let taken = back_before_its_deletion(ItemKind::File, LocalKind::File, true).await;
+        assert_eq!(taken, ["delete_remote", "upload"]);
     }
 
     #[test]

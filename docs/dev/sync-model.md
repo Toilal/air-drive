@@ -60,6 +60,11 @@ When something with an ignored name is removed or moved out of the tree, nothing
 tells what it was. The watcher emits a `DeletedIfDir`, which `apply_local` handles as a
 `Deleted` when a folder is synced at that path, and drops otherwise.
 
+A `delete_remote` can wait, while the sync is paused or Drive is unreachable. When the
+item is back at its path before it runs, live or at start-up, it is cancelled
+(`ops::cancel_remote_delete`). A file whose deletion was already running is uploaded
+again as a new one.
+
 A desktop trash can sit **inside** the synced folder: `.Trash` or `.Trash-<uid>` when
 that folder, or a folder below it, is the top of a filesystem, or the home trash when it
 contains `$XDG_DATA_HOME`. The watcher and the local tree walks skip it
