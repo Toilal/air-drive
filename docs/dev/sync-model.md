@@ -374,6 +374,11 @@ reconciler enqueues `mark_conflict` and records a row in `conflict_record` with
 the original path and a derived `conflict_relative_path` (a renamed sibling), so
 neither edit is lost. Conflicts are surfaced via `air-drive status`.
 
+The two paths **follow the renames** of either file, or of a folder above it, made locally
+or on Drive, in the transaction that moves the rows (`conflicts::follow`). The user settles
+a conflict by leaving a single file: it is closed when one of them is deleted, with its
+folder or not, or renamed over the other.
+
 Detection compares three fingerprints: the local file's **current** md5, the
 **last-synced** md5 (`sync_item`), and the **remote** md5. A conflict is opened
 only when local differs from last-synced *and* from remote. If local already

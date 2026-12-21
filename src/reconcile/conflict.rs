@@ -16,10 +16,10 @@
 //! ## Resolution
 //!
 //! The user resolves a conflict by deleting one of the two files (or by
-//! merging into one and deleting the other). [`apply_local_cleanup`] is
+//! merging into one and deleting the other). [`cleanup_on_local_delete`] is
 //! called from the watcher path on `Deleted` events: if the deleted path
-//! matches either side of an open `conflict_record`, the row is removed
-//! and the file's sync proceeds normally.
+//! is either side of an open `conflict_record`, or a folder above it, the row is
+//! removed and the file's sync proceeds normally.
 
 use std::path::{Path, PathBuf};
 
@@ -107,14 +107,16 @@ pub async fn set_aside(db: &Db, from: &str, to: &str) -> Result<bool> {
 }
 
 /// Watcher-driven cleanup: when either side of a `conflict_record` is deleted
-/// locally, remove the record. Called from `apply_local` on Deleted events.
+/// locally, by itself or with a folder above it, remove the record. Called from `apply_local` on Deleted events.
 /// Silent no-op when the path isn't part of any open conflict.
 pub async fn cleanup_on_local_delete(db: &Db, relative_path: &str) -> Result<()> {
+    let is_gone = |path: &str| {
+        path.strip_prefix(relative_path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
     let rows = conflicts::list_unresolved(db.connection()).await?;
     for row in rows {
-        if row.original_relative_path == relative_path
-            || row.conflict_relative_path == relative_path
-        {
+        if is_gone(&row.original_relative_path) || is_gone(&row.conflict_relative_path) {
             conflicts::delete(db.connection(), row.id).await?;
             tracing::info!(
                 cleared = relative_path,

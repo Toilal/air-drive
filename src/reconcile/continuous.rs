@@ -989,15 +989,18 @@ mod tests {
     #[tokio::test]
     async fn a_conflict_is_resolved_only_when_one_of_its_files_is_gone() {
         for (exists, conflicts_left) in [(true, 1), (false, 0)] {
-            for deleted in ["a.txt", "a.conflict.txt"] {
+            for deleted in ["a.txt", "k/copy.txt", "k"] {
                 let (tmp, db, mapping_id) = setup().await;
                 let id = insert_synced(&db, mapping_id, "a.txt", ItemKind::File).await;
                 let conn = db.connection();
-                crate::state::conflicts::insert(conn, id, "a.txt", "a.conflict.txt", 1)
+                crate::state::conflicts::insert(conn, id, "a.txt", "k/copy.txt", 1)
                     .await
                     .unwrap();
                 let file = tmp.path().join(deleted);
                 if exists {
+                    std::fs::create_dir(tmp.path().join("k")).unwrap();
+                }
+                if exists && deleted != "k" {
                     std::fs::write(&file, b"new").unwrap();
                 }
 

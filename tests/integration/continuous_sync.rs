@@ -3224,6 +3224,120 @@ async fn us2_16_download_queued_by_an_earlier_version_is_carried_out() {
 }
 
 // ---------------------------------------------------------------------------
+// what a renamed folder contained: open conflicts, renames made on Drive
+// ---------------------------------------------------------------------------
+
+/// Where a folder is renamed.
+#[derive(Debug, Clone, Copy)]
+enum Side {
+    Local,
+    Drive,
+}
+
+impl Synced {
+    /// Have another client move a Drive item into `folder` (`""` for the root) as `name`.
+    fn move_on_drive(&self, was: &str, folder: &str, name: &str) {
+        let mut st = self.mock.state.lock().unwrap();
+        let parent = self.ids.get(folder).unwrap_or(&self.root_id).clone();
+        let file = st.files.get_mut(&self.ids[was]).unwrap();
+        file.name = name.to_owned();
+        file.parent_id = Some(parent);
+        self.report(&mut st, &self.ids[was]);
+    }
+
+    /// The open conflicts `air-drive status` shows, as `(original, copy)`.
+    fn conflicts(&self) -> Vec<(String, String)> {
+        let out = common::air_drive_cmd(&self.fx, &self.mock)
+            .args(["status", "--json"])
+            .output()
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let path = |c: &serde_json::Value, key: &str| c[key].as_str().unwrap().to_owned();
+        status["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (path(c, "original_path"), path(c, "conflict_path")))
+            .collect()
+    }
+
+    async fn wait_conflicts(&self, expected: &[(&str, &str)]) {
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(original, copy)| ((*original).to_owned(), (*copy).to_owned()))
+            .collect();
+        let reached = wait_until(T_REMOTE_TO_LOCAL, || async { self.conflicts() == expected });
+        assert!(reached.await, "{:?} != {expected:?}", self.conflicts());
+    }
+
+    /// Edit a file on both sides while the sync is paused. Returns the name of the copy,
+    /// once the daemon knows it.
+    async fn open_conflict(&self, path: &str) -> String {
+        self.write(path, b"mine");
+        self.edit_on_drive(path, b"theirs");
+        let opened = wait_until(T_REMOTE_TO_LOCAL, || async { !self.conflicts().is_empty() });
+        assert!(opened.await, "a conflict should be open");
+        let (original, copy) = self.conflicts().remove(0);
+        assert_eq!(original, path);
+        self.wait_row(&copy).await;
+        copy.rsplit('/').next().unwrap().to_owned()
+    }
+}
+
+async fn conflict_follows_its_folder(renamed: Side, deleted: impl Fn(&str) -> String) {
+    let mut s = Synced::start_held(&["d/", "d/a.txt"], Held::Paused).await;
+    let copy = s.open_conflict("d/a.txt").await;
+    s.release(Held::Paused);
+    s.nothing_waits().await;
+    match renamed {
+        Side::Local => s.rename("d", "e"),
+        Side::Drive => s.move_on_drive("d", "", "e"),
+    }
+    s.wait_conflicts(&[("e/a.txt", &format!("e/{copy}"))]).await;
+    s.nothing_waits().await;
+    std::fs::remove_file(s.local(&deleted(&copy))).unwrap();
+    s.wait_conflicts(&[]).await;
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn us2_17_conflict_follows_its_folder_renamed_locally() {
+    conflict_follows_its_folder(Side::Local, |copy| format!("e/{copy}")).await;
+}
+
+#[tokio::test]
+async fn us2_17_conflict_follows_its_folder_renamed_on_drive() {
+    conflict_follows_its_folder(Side::Drive, |_| "e/a.txt".to_owned()).await;
+}
+
+#[tokio::test]
+async fn us2_17_conflict_follows_each_of_its_files() {
+    let mut s = Synced::start_held(&["a.txt", "k/"], Held::Paused).await;
+    let copy = s.open_conflict("a.txt").await;
+    s.release(Held::Paused);
+    s.nothing_waits().await;
+    s.rename("a.txt", "b.txt");
+    s.wait_conflicts(&[("b.txt", &copy)]).await;
+    s.rename(&copy, "k/mine.txt");
+    s.wait_conflicts(&[("b.txt", "k/mine.txt")]).await;
+    std::fs::remove_file(s.local("k/mine.txt")).unwrap();
+    s.wait_conflicts(&[]).await;
+    s.stop().await;
+}
+
+/// The user settles the conflict by putting their version back.
+#[tokio::test]
+async fn us2_17_conflict_is_closed_when_the_copy_replaces_the_original() {
+    let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    let copy = s.open_conflict("a.txt").await;
+    s.release(Held::Paused);
+    s.nothing_waits().await;
+    s.rename(&copy, "a.txt");
+    s.wait_conflicts(&[]).await;
+    s.stop().await;
+}
+
+// ---------------------------------------------------------------------------
 // Seeding helpers — applied via sync rusqlite using the production schema.
 // ---------------------------------------------------------------------------
 

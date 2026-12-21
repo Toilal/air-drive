@@ -12,6 +12,7 @@ use tokio_rusqlite::Connection;
 
 use crate::engine::staging::PARTIAL_DIR;
 use crate::error::Result;
+use crate::state::conflicts;
 use crate::state::items::{ItemId, ItemKind, ItemState, SyncItem, row_to_item};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, OpId, Operation};
@@ -32,7 +33,8 @@ pub fn is_replaced(item: &SyncItem) -> bool {
         .is_some_and(|rest| rest.starts_with("/replaced/"))
 }
 
-/// Move the row of an item renamed locally to `to`, with the rows below it, and queue
+/// Move the row of an item renamed locally to `to`, with the rows below it and the open
+/// conflicts, and queue
 /// what tells Drive: a [`Operation::RenameRemote`], or its creation when it is not there.
 /// A file is also queued for upload, as its content may have changed around the rename.
 ///
@@ -56,6 +58,7 @@ fn follow(tx: &Transaction<'_>, id: ItemId, to: &str, now: i64) -> rusqlite::Res
     else {
         return Ok(());
     };
+    conflicts::follow(tx, item.mapping_id, &item.relative_path, to)?;
     if save_over(tx, &item, to, now)? {
         return Ok(());
     }
