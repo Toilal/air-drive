@@ -2175,13 +2175,13 @@ impl Synced {
         std::fs::rename(self.fx.config_dir.join("moved"), self.local(rel)).unwrap();
     }
 
-    /// The renames queued so far failed once, and are tried again in a few seconds.
-    fn retry_renames_later(&self) {
+    /// The operations of this kind failed once, and are tried again in a few seconds.
+    fn retry_later(&self, op: &str) {
         with_state_db(&self.fx, |c| {
             c.execute(
                 "UPDATE pending_operation SET attempts = 1, next_attempt_at = next_attempt_at + 5
-                 WHERE op = 'rename_remote'",
-                [],
+                 WHERE op = ?1",
+                [op],
             )
         })
         .unwrap();
@@ -2283,7 +2283,7 @@ async fn us2_14_folder_that_takes_the_place_of_a_deleted_one_is_synced() {
         s.move_out("d");
         s.wait_queued("delete_remote", 1).await;
         if retried {
-            s.retry_renames_later();
+            s.retry_later("rename_remote");
         }
         s.rename("r", "d");
         s.wait_queued("rename_remote", 2).await;
@@ -2336,7 +2336,7 @@ async fn us2_14_file_moved_out_of_a_deleted_folder_keeps_its_drive_id() {
         s.move_out("d");
         s.wait_queued("delete_remote", 1).await;
         if retried {
-            s.retry_renames_later();
+            s.retry_later("rename_remote");
         }
         s.cli("resume");
         let kept = [
@@ -2387,7 +2387,7 @@ impl Synced {
             Held::Paused => self.cli("resume"),
             Held::Unreachable => self.mock.lift_failures(),
             Held::Late => {
-                self.retry_renames_later();
+                self.retry_later("rename_remote");
                 self.cli("resume");
             }
         }
@@ -2583,7 +2583,7 @@ async fn us2_15_restart_keeps_what_waits_to_be_renamed() {
         match held {
             Held::Paused => {}
             Held::Unreachable => s.mock.lift_failures(),
-            Held::Late => s.retry_renames_later(),
+            Held::Late => s.retry_later("rename_remote"),
         }
         s.run().await;
         s.converges(&[
@@ -3010,6 +3010,150 @@ async fn us2_15_rename_given_up_is_tried_again_at_start_up() {
         .await;
 }
 
+// ---------------------------------------------------------------------------
+// what is downloaded goes where the file is
+// ---------------------------------------------------------------------------
+
+impl Synced {
+    fn downloads(&self, set: impl FnOnce(&mut common::Downloads)) {
+        set(&mut self.mock.state.lock().unwrap().downloads);
+    }
+
+    /// Wait until the downloads of `files` files are queued and were tried `attempts` times.
+    async fn wait_downloads(&self, files: usize, attempts: i64) {
+        let tried = wait_until(T_REMOTE_TO_LOCAL, || async {
+            with_state_db(&self.fx, |c| {
+                c.query_row(
+                    "SELECT COUNT(DISTINCT sync_item_id) FROM pending_operation
+                     WHERE op = 'download' AND attempts >= ?1",
+                    [attempts],
+                    |r| r.get::<_, usize>(0),
+                )
+            })
+            .unwrap()
+                == files
+        });
+        assert!(
+            tried.await,
+            "the downloads of {files} files should be queued"
+        );
+    }
+
+    async fn wait_download_started(&self) {
+        let started = wait_until(T_REMOTE_TO_LOCAL, || async {
+            self.mock.state.lock().unwrap().downloads.started > 0
+        });
+        assert!(started.await);
+    }
+}
+
+#[tokio::test]
+async fn us2_16_download_tried_again_goes_where_the_file_was_renamed() {
+    let mut s = Synced::start(&["d/", "d/a.txt", "x.txt"]).await;
+    s.downloads(|d| d.failing = true);
+    s.edit_on_drive("d/a.txt", b"v1");
+    s.edit_on_drive("x.txt", b"v1");
+    s.wait_downloads(2, 1).await;
+    s.rename_seen("d", "e").await;
+    s.rename_seen("x.txt", "y.txt").await;
+    s.downloads(|d| d.failing = false);
+    s.nothing_waits().await;
+    let v1 = |path: &str| (path.to_owned(), b"v1".to_vec());
+    assert_eq!(s.fx.walk_local(), [v1("e/a.txt"), v1("y.txt")]);
+
+    s.stop().await;
+    s.run().await;
+    s.converges(&[
+        ("e", "d", FOLDER),
+        ("e/a.txt", "d/a.txt", V1),
+        ("y.txt", "x.txt", V1),
+    ])
+    .await;
+}
+
+/// The download runs once the folder is renamed on disk, and before the daemon sees it.
+#[tokio::test]
+async fn us2_16_download_right_after_a_rename_goes_to_the_new_path() {
+    let s = Synced::start_held(&["d/", "d/a.txt", "f/", "x.txt"], Held::Paused).await;
+    s.edit_on_drive("d/a.txt", b"v1");
+    s.edit_on_drive("x.txt", b"v1");
+    s.mock.insert_file(Some(&s.ids["f"]), "new.txt", b"v0");
+    s.wait_downloads(3, 0).await;
+    s.rename("d", "e");
+    s.rename("f", "g");
+    s.rename("x.txt", "y.txt");
+    s.release(Held::Paused);
+    s.converges(&[
+        ("e", "d", FOLDER),
+        ("e/a.txt", "d/a.txt", V1),
+        ("g", "f", FOLDER),
+        ("g/new.txt", "new", V0),
+        ("y.txt", "x.txt", V1),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn us2_16_file_renamed_and_changed_on_drive_is_at_its_new_path_only() {
+    for download_first in [false, true] {
+        let s = Synced::start_held(&["a.txt", "k/"], Held::Paused).await;
+        {
+            let mut st = s.mock.state.lock().unwrap();
+            let file = st.files.get_mut(&s.ids["a.txt"]).unwrap();
+            file.name = "b.txt".to_owned();
+            file.parent_id = Some(s.ids["k"].clone());
+        }
+        s.edit_on_drive("a.txt", b"v1");
+        s.wait_downloads(1, 0).await;
+        if download_first {
+            s.retry_later("rename_local");
+        }
+        s.release(Held::Paused);
+        s.converges(&[("k", "k", FOLDER), ("k/b.txt", "a.txt", V1)])
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn us2_16_file_renamed_while_it_is_downloaded_is_at_its_new_path_only() {
+    for (from, to) in [("d", "e"), ("d/a.txt", "d/b.txt")] {
+        let s = Synced::start(&["d/", "d/a.txt"]).await;
+        s.downloads(|d| d.delay = Duration::from_secs(2));
+        s.edit_on_drive("d/a.txt", b"v1");
+        s.wait_download_started().await;
+        s.rename(from, to);
+        s.downloads(|d| d.delay = Duration::ZERO);
+        let (folder, file) = if from == "d" {
+            ("e", "e/a.txt")
+        } else {
+            ("d", "d/b.txt")
+        };
+        s.converges(&[(folder, "d", FOLDER), (file, "d/a.txt", V1)])
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn us2_16_folder_renamed_while_a_new_file_is_downloaded_is_not_created_again() {
+    let s = Synced::start(&["d/"]).await;
+    s.downloads(|d| d.delay = Duration::from_secs(2));
+    s.mock.insert_file(Some(&s.ids["d"]), "new.txt", b"v0");
+    s.wait_download_started().await;
+    s.rename("d", "e");
+    s.downloads(|d| d.delay = Duration::ZERO);
+    s.converges(&[("e", "d", FOLDER), ("e/new.txt", "new", V0)])
+        .await;
+}
+
+/// The watcher tells nothing about a file with an ignored name.
+#[tokio::test]
+async fn us2_16_file_removed_unseen_is_written_again_when_it_changes_on_drive() {
+    let s = Synced::start(&["a.txt~"]).await;
+    std::fs::remove_file(s.local("a.txt~")).unwrap();
+    s.edit_on_drive("a.txt~", b"v1");
+    s.converges(&[("a.txt~", "a.txt~", V1)]).await;
+}
+
 /// The daemon stops before a file restored on Drive is back on disk.
 #[tokio::test]
 async fn us2_16_file_being_restored_when_the_daemon_stops_is_not_deleted_on_drive() {
@@ -3028,6 +3172,36 @@ async fn us2_16_file_being_restored_when_the_daemon_stops_is_not_deleted_on_driv
     s.stop().await;
     s.run().await;
     s.converges(&[("a.txt", "a.txt", V0)]).await;
+}
+
+/// The path in the operation is the one an earlier version gave it.
+#[tokio::test]
+async fn us2_16_download_queued_by_an_earlier_version_is_carried_out() {
+    let mut s = Synced::start(&["d/", "d/a.txt"]).await;
+    s.rename_seen("d", "e").await;
+    s.nothing_waits().await;
+    s.stop().await;
+    {
+        let mut st = s.mock.state.lock().unwrap();
+        let file = st.files.get_mut(&s.ids["d/a.txt"]).unwrap();
+        file.content = b"v1".to_vec();
+        file.md5 = common::hex_md5(b"v1");
+    }
+    with_state_db(&s.fx, |c| {
+        c.execute(
+            "INSERT INTO pending_operation
+                (sync_item_id, op, payload, attempts, next_attempt_at, enqueued_at)
+             SELECT id, 'download', json_object(
+                    'remote_id', remote_id, 'size', 2, 'md5', ?1, 'relative_path', 'd/a.txt'),
+                 1, 0, 0
+             FROM sync_item WHERE relative_path = 'e/a.txt'",
+            [common::hex_md5(b"v1")],
+        )
+    })
+    .unwrap();
+    s.run().await;
+    s.converges(&[("e", "d", FOLDER), ("e/a.txt", "d/a.txt", V1)])
+        .await;
 }
 
 // ---------------------------------------------------------------------------

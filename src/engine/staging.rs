@@ -6,6 +6,9 @@
 //! filesystem (POSIX guarantee), which means a crash mid-download never leaves a
 //! truncated file at the destination path.
 //!
+//! The destination can be renamed or deleted while the bytes arrive: [`promote`] then
+//! writes nothing, rather than bring back a path that holds nothing any more.
+//!
 //! On daemon startup, [`cleanup_orphans`] sweeps any leftovers under
 //! `.air-drive-partial/` from a previous crash.
 
@@ -24,15 +27,26 @@ pub fn stage_path(local_root: &Path, op_id: &str) -> Result<PathBuf> {
     Ok(dir.join(op_id))
 }
 
-/// Atomically promote `staging` → `final_path`. Creates `final_path`'s parent directory
-/// if missing. If the destination already exists, it is overwritten by `rename`'s
-/// standard POSIX semantics.
-pub fn promote(staging: &Path, final_path: &Path) -> Result<()> {
-    if let Some(parent) = final_path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// Whether something is at `path`, a dangling symlink included.
+pub fn is_there(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Atomically promote `staging` → `final_path`, over what is there. `replaces` tells
+/// whether something [was there](is_there) when the download started.
+///
+/// Fails, and discards `staging`, when the parent directory is missing, or when what was
+/// to be replaced is gone.
+pub fn promote(staging: &Path, final_path: &Path, replaces: bool) -> Result<()> {
+    let promoted = if replaces && !is_there(final_path) {
+        Err(Error::Mapping(format!("{} is gone", final_path.display())))
+    } else {
+        std::fs::rename(staging, final_path).map_err(Error::Io)
+    };
+    if promoted.is_err() {
+        discard(staging)?;
     }
-    std::fs::rename(staging, final_path)?;
-    Ok(())
+    promoted
 }
 
 /// Delete the staging file if it exists. Used to clean up on download failure so we
@@ -87,10 +101,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let staging = stage_path(tmp.path(), "op-2").unwrap();
         std::fs::write(&staging, b"hello").unwrap();
-        let dest = tmp.path().join("sub/dir/out.bin");
-        promote(&staging, &dest).unwrap();
+        let dest = tmp.path().join("out.bin");
+        promote(&staging, &dest, false).unwrap();
         assert!(!staging.exists());
         assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn promote_writes_nothing_where_the_destination_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (dest, replaces) in [("out.bin", true), ("gone/out.bin", false)] {
+            let staging = stage_path(tmp.path(), "op").unwrap();
+            std::fs::write(&staging, b"hello").unwrap();
+            promote(&staging, &tmp.path().join(dest), replaces).unwrap_err();
+            assert!(!staging.exists());
+            assert!(!tmp.path().join(dest).exists());
+        }
+        assert!(!tmp.path().join("gone").exists());
     }
 
     #[test]

@@ -93,6 +93,10 @@ pub trait SyncEngine: Send + Sync + 'static {
     /// nested files (`dir/sub/file.txt`) still land in the single root-level
     /// `.air-drive-partial/` rather than scattered through the tree where the
     /// orphan-sweep can't find them on the next start-up.
+    ///
+    /// The caller creates the parent directory. When it is gone once the bytes are
+    /// there, or when `local` was there at the start and is gone, the implementation
+    /// MUST write nothing and fail: they were renamed or deleted meanwhile.
     async fn download(&self, remote_id: &str, local: &Path, local_root: &Path) -> Result<()>;
 
     /// Move and/or rename a remote file (no re-upload on rename).

@@ -18,12 +18,14 @@ use std::time::Duration;
 
 use rand::Rng;
 use tokio::sync::{Mutex, Notify, broadcast};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{LocalDeleteMode, SymlinkPolicy};
 use crate::daemon::in_flight::InFlightOps;
 use crate::daemon::pause::PauseState;
 use crate::drive::http::DriveHttp;
+use crate::engine::staging::is_there;
 use crate::engine::{RemoteFile, SyncEngine};
 use crate::error::{Error, Result};
 use crate::reconcile::{continuous, fingerprint};
@@ -34,7 +36,7 @@ use crate::state::meta::{self, BlockedKind};
 use crate::state::ops::{self, Operation, PendingOperation};
 use crate::state::renames;
 use crate::state::unix_now;
-use crate::watch::WatchEvent;
+use crate::watch::{WatchEvent, debounce};
 
 /// Maximum number of attempts before the dispatcher abandons an op.
 pub const MAX_ATTEMPTS: i64 = 10;
@@ -52,6 +54,9 @@ const MAX_BACKOFF_SECS: i64 = 60;
 /// enough in the future (year ~3000) that `next_due` never reselects it, so it
 /// stops churning the queue while staying inspectable in `pending_operation`.
 const PARKED_FOREVER: i64 = 32_503_680_000;
+
+/// How long a local rename may take to reach the rows, with a wide margin.
+const RENAME_SEEN_WITHIN: Duration = debounce::DEFAULT_WINDOW.saturating_mul(5);
 
 /// Daemon dispatcher loop.
 ///
@@ -529,8 +534,11 @@ async fn execute(
         Operation::Download => {
             let dl: ops::DownloadPayload = ops::decode_payload(&op.payload)?;
             let remote_id = dl.remote_id.as_str();
-            let rel = dl.relative_path.as_str();
-            let local = local_root.join(rel);
+            let item = once_rename_is_seen(db, local_root, item).await?;
+            if item.trashed_at.is_some() {
+                return Ok(());
+            }
+            let local = local_root.join(&item.relative_path);
             if let Some(parent) = local.parent() {
                 tokio::fs::create_dir_all(parent).await.map_err(|e| {
                     if e.kind() == std::io::ErrorKind::StorageFull {
@@ -749,6 +757,49 @@ async fn execute(
         }
     }
     Ok(())
+}
+
+/// The row of a file about to be written, matching the disk. When the file, or a folder
+/// above it, is not where its row says, it may just have been renamed: the row is about to
+/// follow. It stays where it is when the file was deleted, which may not be reported.
+async fn once_rename_is_seen(
+    db: &Db,
+    local_root: &Path,
+    mut item: items::SyncItem,
+) -> Result<items::SyncItem> {
+    let deadline = Instant::now() + RENAME_SEEN_WITHIN;
+    while item.trashed_at.is_none()
+        && is_missing(db, local_root, &item).await?
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(RENAME_SEEN_WITHIN / 20).await;
+        item = items::get_by_id(db.connection(), item.id)
+            .await?
+            .ok_or_else(|| Error::Mapping(format!("{} is gone", item.relative_path)))?;
+    }
+    Ok(item)
+}
+
+/// Whether a file, or a folder above it, should be on disk by its row and is not.
+async fn is_missing(db: &Db, local_root: &Path, item: &items::SyncItem) -> Result<bool> {
+    let path = &item.relative_path;
+    if is_there(&local_root.join(path)) {
+        return Ok(false);
+    }
+    if !item.is_import_pending() {
+        return Ok(true);
+    }
+    for (end, _) in path.match_indices('/') {
+        let folder = &path[..end];
+        if !is_there(&local_root.join(folder))
+            && items::get_by_relative_path(db.connection(), item.mapping_id, folder)
+                .await?
+                .is_some_and(|row| !row.is_import_pending())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Walk `parent_rel` segment by segment under `root_id`, creating missing Drive

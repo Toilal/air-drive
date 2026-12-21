@@ -125,6 +125,7 @@ impl SyncEngine for HttpEngine {
             local.file_name().and_then(|s| s.to_str()).unwrap_or("dest")
         );
         let staging_path = staging::stage_path(local_root, &op_id)?;
+        let replaces = staging::is_there(local);
 
         let path = format!("files/{remote_id}");
         let body = match self.http.get_bytes(&path, &[("alt", "media")]).await {
@@ -135,8 +136,7 @@ impl SyncEngine for HttpEngine {
             }
         };
         tokio::fs::write(&staging_path, &body).await?;
-        staging::promote(&staging_path, local)?;
-        Ok(())
+        staging::promote(&staging_path, local, replaces)
     }
 
     async fn move_remote(
@@ -203,6 +203,9 @@ impl SyncEngine for HttpEngine {
         // engine only backs the (small, deterministic) integration fixtures.
         for item in items {
             let dest = local_root.join(&item.rel_path);
+            if let Some(parent) = dest.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
             self.download(&item.remote_id, &dest, local_root).await?;
         }
         Ok(())

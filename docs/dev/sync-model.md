@@ -152,6 +152,20 @@ changed in between is compared against what Drive actually holds.
 An `upload` whose file is missing is retried: the file was just deleted, which drops the
 row and its operations, or renamed, which gives the row its new path.
 
+**Downloading.** Like an `upload`, a `download` holds no path: it is written where the row
+is when it runs. The file may have been renamed since it was queued, while the operation
+waited for a retry, or be about to be moved by a `rename_local` that failed. The disk can
+be ahead of the row, so two checks keep the new content from landing at a former path, and
+a renamed folder from being created again:
+
+- **Before**: when the file, or a folder above it, is not where its row says, the
+  dispatcher gives the row one second to follow a rename
+  (`runtime::once_rename_is_seen`). Past that the file was deleted, and it is written
+  again.
+- **After**: the bytes are staged, then put in place by `staging::promote`. It writes
+  nothing when the file was there at the start and is gone, or when its folder is gone,
+  and the operation is retried.
+
 `delete_remote` (and the directory variant) is addressed **by Drive id**, not by
 path: the engine PATCHes `trashed=true` or issues a `files.delete`, depending on
 [`[sync].remote_deletes`](../user/configuration.md#sync--synchronisation-policy)
@@ -266,7 +280,7 @@ md5, but a different resolved path) would otherwise be indistinguishable from an
 echo and dropped. So `apply_remote` checks the resolved path *before* the md5
 echo test: a path change on a known file enqueues a `rename_local` (mirroring the
 folder and gdoc rename branches) rather than a re-download, and a combined
-rename-plus-edit also queues a `download` onto the new path. After our own local
+rename-plus-edit also queues a `download`, in either order. After our own local
 rename, the row already has the new path, so the returning echo resolves to the
 same path and is correctly suppressed.
 

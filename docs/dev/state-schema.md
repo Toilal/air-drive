@@ -92,7 +92,7 @@ Queued atomic operations awaiting the dispatcher.
 | `id`              | INTEGER | PK (autoincrement).                                                   |
 | `sync_item_id`    | INTEGER | FK → `sync_item(id)` `ON DELETE CASCADE`.                             |
 | `op`              | TEXT    | `upload`, `download`, `delete_local`, `delete_remote`, `rename_local`, `rename_remote`, `create_dir_local`, `create_dir_remote`, `write_shortcut`, `mark_conflict`. |
-| `payload`         | TEXT    | Op-specific JSON (nullable). None for `rename_remote`: the item is moved to the path of its row. |
+| `payload`         | TEXT    | Op-specific JSON (nullable). None for `rename_remote`, and no path for `download`: both go by the path of the row. |
 | `attempts`        | INTEGER | Retry counter (default 0).                                            |
 | `next_attempt_at` | INTEGER | Unix epoch; indexed for due-row scans.                               |
 | `last_error`      | TEXT    | Last failure message (nullable).                                     |

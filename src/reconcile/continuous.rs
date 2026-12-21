@@ -513,7 +513,6 @@ pub async fn apply_remote(
                     remote_id: file.id.clone(),
                     size: remote_size,
                     md5: remote_md5.clone(),
-                    relative_path: rel,
                 });
                 ops::enqueue(
                     db.connection(),
@@ -577,9 +576,8 @@ pub async fn apply_remote(
                     unix_now(),
                 )
                 .await?;
-                // Rename + content edit: also pull the new bytes to the new path
-                // (RenameLocal updates the row's path first, so the Download lands
-                // there). A pure rename (unchanged md5) skips the Download.
+                // Rename + content edit: also pull the new bytes. A pure rename
+                // (unchanged md5) skips the Download.
                 if item.md5.as_deref() != Some(remote_md5.as_str())
                     || item.size != Some(remote_size)
                 {
@@ -587,7 +585,6 @@ pub async fn apply_remote(
                         remote_id: file.id.clone(),
                         size: remote_size,
                         md5: remote_md5.clone(),
-                        relative_path: rel,
                     });
                     ops::enqueue(
                         db.connection(),
@@ -649,7 +646,6 @@ pub async fn apply_remote(
                 remote_id: file.id.clone(),
                 size: remote_size,
                 md5: remote_md5.clone(),
-                relative_path: item.relative_path.to_string(),
             });
             ops::enqueue(
                 db.connection(),
@@ -699,7 +695,6 @@ pub async fn apply_remote(
                 remote_id: file.id.clone(),
                 size: remote_size,
                 md5: remote_md5.clone(),
-                relative_path: rel.to_string(),
             });
             ops::enqueue(
                 db.connection(),
