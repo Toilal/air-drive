@@ -103,13 +103,10 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     // live. Bounded; a lagging subscriber just gets a coalesced refresh.
     let (activity_tx, _) = tokio::sync::broadcast::channel::<()>(64);
 
-    // Held while a batch of remote changes is applied, so that the dispatcher sees
-    // all the operations of a batch or none.
-    let batch_gate = Arc::new(tokio::sync::Mutex::new(()));
-
-    // Held while a local event is applied, so that the dispatcher does not settle the
+    // Held while a local event or a batch of remote changes is applied, so that the
+    // dispatcher sees all the operations of a batch or none, and does not settle the
     // deletion of a folder halfway through the queuing of what is back in it.
-    let local_gate = Arc::new(tokio::sync::Mutex::new(()));
+    let batch_gate = Arc::new(tokio::sync::Mutex::new(()));
 
     let (raw_tx, raw_rx) = mpsc::channel::<WatchEvent>(1024);
     let (debounced_tx, mut debounced_rx) = mpsc::channel::<WatchEvent>(1024);
@@ -127,6 +124,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     //     separately by the change poller from the persisted cursor. Skipped on
     //     the first sync, where the initial reconciliation already converged
     //     everything (running it there would just race that fresh state).
+    crate::reconcile::resume_local_renames(&ctx.db, ctx.mapping_id, &ctx.local_root).await?;
     if ctx.catch_up_offline_local {
         match crate::reconcile::startup_local_scan(
             &ctx.http,
@@ -160,7 +158,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
         let wake_local = wake.clone();
         let cancel_local = cancel.clone();
         let activity_local = activity_tx.clone();
-        let local_gate = local_gate.clone();
+        let batch_gate_local = batch_gate.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -168,7 +166,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                     _ = cancel_local.cancelled() => return,
                     maybe = debounced_rx.recv() => {
                         let Some(ev) = maybe else { return; };
-                        let applying = local_gate.lock().await;
+                        let applying = batch_gate_local.lock().await;
                         let applied = continuous::apply_local(ev, &db, mapping_id, &local_root, symlinks).await;
                         drop(applying);
                         if let Err(e) = applied {
@@ -282,7 +280,6 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                 local_deletes,
                 symlinks,
                 batch_gate_dispatch,
-                local_gate,
             )
             .await
             {

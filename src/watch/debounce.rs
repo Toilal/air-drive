@@ -33,7 +33,7 @@ pub async fn run(
     tx: mpsc::Sender<WatchEvent>,
     window: Duration,
 ) {
-    let mut pending: HashMap<PathBuf, (WatchEvent, Instant)> = HashMap::new();
+    let mut pending = Pending::new();
     loop {
         let next_deadline = pending.values().map(|(_, d)| *d).min();
         let sleep_target =
@@ -45,11 +45,12 @@ pub async fn run(
                 match maybe_event {
                     Some(ev) => {
                         let deadline = Instant::now() + window;
-                        let ev = follow_rename(ev, &mut pending);
-                        if let WatchEvent::Renamed { from, .. } = &ev {
-                            hold_deletion_above(from, deadline, &mut pending);
+                        if let Some(ev) = combine(ev, &mut pending, deadline) {
+                            if let WatchEvent::Renamed { from, .. } = &ev {
+                                hold_deletion_above(from, deadline, &mut pending);
+                            }
+                            pending.insert(key_of(&ev), (ev, deadline));
                         }
-                        pending.insert(key_of(&ev), (ev, deadline));
                     }
                     None => break,
                 }
@@ -74,16 +75,46 @@ pub async fn run(
     }
 }
 
+type Pending = HashMap<PathBuf, (WatchEvent, Instant)>;
+
+/// Combine `ev` with the renames still in `pending`, which must all reach the reconciler:
+/// they are what tells which item is at a new path. `None` when `ev` adds nothing.
+fn combine(ev: WatchEvent, pending: &mut Pending, deadline: Instant) -> Option<WatchEvent> {
+    let source = match pending.get(ev.path()) {
+        Some((WatchEvent::Renamed { from, .. }, _)) => Some(from.clone()),
+        _ => None,
+    };
+    match (&ev, source) {
+        (WatchEvent::Renamed { from, to }, source) => {
+            carry_along(from, to, pending, deadline);
+            // Something else was renamed there just before, and is gone.
+            if let Some(replaced) = source {
+                pending
+                    .entry(replaced.clone())
+                    .or_insert((WatchEvent::Deleted(replaced), deadline));
+            }
+            Some(follow_rename(ev, pending))
+        }
+        (_, None) => Some(ev),
+        // The reconciler checks the content of a renamed file.
+        (WatchEvent::Created(_) | WatchEvent::Modified(_), Some(_)) => None,
+        // Both are gone: what was renamed, and what it may have replaced. An event at the
+        // source is about what took its place, and wins.
+        (WatchEvent::Deleted(_) | WatchEvent::DeletedIfDir(_), Some(source)) => {
+            pending
+                .entry(source.clone())
+                .or_insert((WatchEvent::Deleted(source), deadline));
+            Some(ev)
+        }
+    }
+}
+
 fn is_deletion(ev: &WatchEvent) -> bool {
     matches!(ev, WatchEvent::Deleted(_) | WatchEvent::DeletedIfDir(_))
 }
 
 /// Make the pending deletion of a folder above `path`, if any, wait until `deadline`.
-fn hold_deletion_above(
-    path: &Path,
-    deadline: Instant,
-    pending: &mut HashMap<PathBuf, (WatchEvent, Instant)>,
-) {
+fn hold_deletion_above(path: &Path, deadline: Instant, pending: &mut Pending) {
     for folder in path.ancestors().skip(1) {
         if let Some((ev, due)) = pending.get_mut(folder)
             && is_deletion(ev)
@@ -93,13 +124,47 @@ fn hold_deletion_above(
     }
 }
 
+/// Give what just happened in a folder its paths in the renamed one, to be reported after
+/// the rename.
+fn carry_along(from: &Path, to: &Path, pending: &mut Pending, deadline: Instant) {
+    let is_inside = |path: &Path| path != from && path.starts_with(from);
+    let moved = |path: PathBuf| match path.strip_prefix(from) {
+        Ok(rest) if !rest.as_os_str().is_empty() => to.join(rest),
+        _ => path,
+    };
+    let keys: Vec<PathBuf> = pending
+        .iter()
+        .filter(|(key, (ev, _))| {
+            is_inside(key) || matches!(ev, WatchEvent::Renamed { from, .. } if is_inside(from))
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    let mut inside: Vec<_> = keys.iter().filter_map(|key| pending.remove(key)).collect();
+    inside.sort_by_key(|(_, deadline)| *deadline);
+    let mut deadline = deadline;
+    for (ev, _) in inside {
+        let ev = match ev {
+            WatchEvent::Created(path) => WatchEvent::Created(moved(path)),
+            WatchEvent::Modified(path) => WatchEvent::Modified(moved(path)),
+            WatchEvent::Deleted(path) => WatchEvent::Deleted(moved(path)),
+            WatchEvent::DeletedIfDir(path) => WatchEvent::DeletedIfDir(moved(path)),
+            WatchEvent::Renamed { from, to } => WatchEvent::Renamed {
+                from: moved(from),
+                to: moved(to),
+            },
+        };
+        deadline += Duration::from_nanos(1);
+        if let WatchEvent::Renamed { from, .. } = &ev {
+            hold_deletion_above(from, deadline, pending);
+        }
+        pending.insert(key_of(&ev), (ev, deadline));
+    }
+}
+
 /// Make a single event of two renames in a row, `a` to `b` then `b` to `c`: the second
 /// one would be looked up at a path that nothing recorded yet. They stay apart when
 /// something else happened at `a` since.
-fn follow_rename(
-    ev: WatchEvent,
-    pending: &mut HashMap<PathBuf, (WatchEvent, Instant)>,
-) -> WatchEvent {
+fn follow_rename(ev: WatchEvent, pending: &mut Pending) -> WatchEvent {
     let WatchEvent::Renamed { from: middle, to } = &ev else {
         return ev;
     };
@@ -162,7 +227,7 @@ mod tests {
         let _ = task.await;
     }
 
-    /// What comes out for these events in a burst, in any order.
+    /// What comes out for these events in a burst, in order.
     async fn debounced(events: &[WatchEvent]) -> Vec<WatchEvent> {
         let (raw_tx, raw_rx) = mpsc::channel::<WatchEvent>(32);
         let (out_tx, mut out_rx) = mpsc::channel::<WatchEvent>(32);
@@ -178,16 +243,88 @@ mod tests {
         }
         drop(raw_tx);
         let _ = task.await;
-        out.sort_by(|a, b| a.path().cmp(b.path()));
         out
+    }
+
+    fn renamed(from: &str, to: &str) -> WatchEvent {
+        WatchEvent::Renamed {
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rename_is_not_lost_to_what_happens_next_at_its_destination() {
+        use WatchEvent::{Created, Deleted, Modified};
+        let edited = [renamed("a", "b"), Modified("b".into())];
+        assert_eq!(debounced(&edited).await, [renamed("a", "b")]);
+        let deleted = [renamed("a", "b"), Deleted("b".into())];
+        assert_eq!(
+            debounced(&deleted).await,
+            [Deleted("a".into()), Deleted("b".into())]
+        );
+        let replaced = [renamed("a", "c"), renamed("b", "c")];
+        assert_eq!(
+            debounced(&replaced).await,
+            [renamed("b", "c"), Deleted("a".into())]
+        );
+        let recreated = [renamed("a", "b"), Created("a".into()), Deleted("b".into())];
+        assert_eq!(
+            debounced(&recreated).await,
+            [Created("a".into()), Deleted("b".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn what_happened_in_a_folder_is_reported_after_its_rename() {
+        use WatchEvent::{Created, Deleted, Modified};
+        let burst = [
+            Modified("d/a".into()),
+            Deleted("d/b".into()),
+            renamed("d/c", "d/sub/c"),
+            renamed("d/out", "out"),
+            Created("d2".into()),
+            renamed("d", "e"),
+            Created("e/new".into()),
+        ];
+        assert_eq!(
+            debounced(&burst).await,
+            [
+                Created("d2".into()),
+                renamed("d", "e"),
+                Modified("e/a".into()),
+                Deleted("e/b".into()),
+                renamed("e/c", "e/sub/c"),
+                renamed("e/out", "out"),
+                Created("e/new".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_that_leaves_a_deleted_folder_for_a_renamed_one_comes_out_before() {
+        use WatchEvent::Deleted;
+        for from in ["p/x", "p/sub/x"] {
+            let burst = [
+                renamed(from, "d/x"),
+                Deleted("p".into()),
+                Deleted("other".into()),
+                renamed("d", "e"),
+            ];
+            assert_eq!(
+                debounced(&burst).await,
+                [
+                    Deleted("other".into()),
+                    renamed("d", "e"),
+                    renamed(from, "e/x"),
+                    Deleted("p".into()),
+                ]
+            );
+        }
     }
 
     #[tokio::test]
     async fn renames_in_a_row_are_one() {
-        let renamed = |from: &str, to: &str| WatchEvent::Renamed {
-            from: from.into(),
-            to: to.into(),
-        };
         let chain = [renamed("a", "b"), renamed("b", "c"), renamed("c", "d")];
         assert_eq!(debounced(&chain).await, [renamed("a", "d")]);
         let undone = [renamed("a", "b"), renamed("b", "a")];
@@ -199,7 +336,7 @@ mod tests {
         let replaced = [renamed("a", "b"), created.clone(), renamed("b", "c")];
         assert_eq!(
             debounced(&replaced).await,
-            [created, renamed("a", "b"), renamed("b", "c")]
+            [renamed("a", "b"), created, renamed("b", "c")]
         );
     }
 

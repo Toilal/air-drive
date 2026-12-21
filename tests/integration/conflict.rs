@@ -72,6 +72,22 @@ async fn us3_2_offline_double_edit_creates_conflict_pair() {
         daemon.poll_alive()
     );
 
+    // On Drive, the remote version keeps its file and the local one is a new file.
+    let on_drive = wait_until(T_CONVERGE, || async {
+        let st = mock.state.lock().unwrap();
+        let sibling = st
+            .files
+            .values()
+            .find(|f| f.name.starts_with("doc.conflict-"));
+        sibling.is_some_and(|f| f.id != remote_id && f.content == local_v2)
+    });
+    assert!(on_drive.await, "{:?}", mock.state.lock().unwrap().files);
+    let kept = mock.state.lock().unwrap().files[&remote_id].clone();
+    assert_eq!(
+        (kept.name.as_str(), kept.content.as_slice()),
+        ("doc.txt", remote_v2.as_slice())
+    );
+
     // status --json must list the conflict.
     daemon.shutdown().await;
     let mut cmd = common::air_drive_cmd(&fx, &mock);

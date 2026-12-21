@@ -12,7 +12,7 @@
 //! enqueued via the wake channel (the reconciler signals on enqueue to skip
 //! the polling delay for the common no-op-in-flight case).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +32,7 @@ use crate::state::items;
 use crate::state::mapping::MappingId;
 use crate::state::meta::{self, BlockedKind};
 use crate::state::ops::{self, Operation, PendingOperation};
+use crate::state::renames;
 use crate::state::unix_now;
 use crate::watch::WatchEvent;
 
@@ -73,11 +74,10 @@ pub async fn run(
     activity: broadcast::Sender<()>,
     local_deletes: LocalDeleteMode,
     symlinks: SymlinkPolicy,
-    // Held by the reconciler while it applies a batch of remote changes: the
-    // changes of a folder and of its children must all be queued before any runs.
+    // Held by the reconciler while it applies a local event or a batch of remote
+    // changes: the changes of a folder and of its children must all be queued before any
+    // runs.
     batch_gate: Arc<Mutex<()>>,
-    // Held by the reconciler while it applies a local event.
-    local_gate: Arc<Mutex<()>>,
 ) -> Result<()> {
     loop {
         // Block cooperatively while paused. `wait_for_resume` returns instantly
@@ -112,9 +112,12 @@ pub async fn run(
             let Some(op) = next_op(&db, unix_now()).await? else {
                 break;
             };
-            // Kept while a local copy is removed: a restore reported meanwhile has to
-            // find either a deletion it can cancel or a tombstone.
-            let _removing = (op.op == Operation::DeleteLocal).then_some(no_batch);
+            // Kept while a local copy is removed or renamed: a restore reported meanwhile
+            // has to find either a deletion it can cancel or a tombstone, and a local
+            // rename rows that match the disk.
+            let _changing_the_disk =
+                matches!(op.op, Operation::DeleteLocal | Operation::RenameLocal)
+                    .then_some(no_batch);
             if op.attempts >= MAX_ATTEMPTS {
                 tracing::error!(
                     op_id = op.id.0,
@@ -147,7 +150,7 @@ pub async fn run(
                 &in_flight,
                 local_deletes,
                 symlinks,
-                &local_gate,
+                &batch_gate,
                 &op,
             )
             .await
@@ -268,19 +271,19 @@ fn uploaded_fingerprint(remote: RemoteFile, size: i64, md5: String) -> (i64, Str
 ///
 /// - Deleted on Drive: its deletion takes the place of the deletion of anything below
 ///   it, and waits for the moves of what is below, whatever the order of the changes.
-/// - Deleted locally: its deletion and the renames run in the order they were queued, and
-///   what lands at its path since goes after it ([`ops::remote_op_before`]).
+/// - Deleted locally: its deletion waits for the renames queued before it.
 async fn next_op(db: &Db, now: i64) -> Result<Option<PendingOperation>> {
     let conn = db.connection();
     // The cap lets an operation go soon after the one it waits for is cancelled.
     let wait_for = |other: &PendingOperation| other.next_attempt_at.min(now + MAX_BACKOFF_SECS);
-    'due: while let Some(mut op) = ops::next_due(conn, now).await? {
-        while let Some(before) = ops::remote_op_before(conn, op.id, MAX_ATTEMPTS).await? {
-            if before.next_attempt_at > now {
-                ops::postpone(conn, op.id, wait_for(&before)).await?;
-                continue 'due;
+    while let Some(op) = ops::next_due(conn, now).await? {
+        match ops::remote_rename_before(conn, op.id, MAX_ATTEMPTS).await? {
+            None => {}
+            Some(rename) if rename.next_attempt_at <= now => return Ok(Some(rename)),
+            Some(rename) => {
+                ops::postpone(conn, op.id, wait_for(&rename)).await?;
+                continue;
             }
-            op = before;
         }
         if op.op != Operation::DeleteLocal {
             return Ok(Some(op));
@@ -333,7 +336,7 @@ async fn remove_local(path: PathBuf, kind: items::ItemKind, mode: LocalDeleteMod
 /// half way, so that they come back if the folder is restored before the next attempt.
 async fn settle_erased_below(
     db: &Db,
-    local_root: &std::path::Path,
+    local_root: &Path,
     folder: &items::SyncItem,
     tombstone: bool,
 ) -> Result<()> {
@@ -355,33 +358,22 @@ async fn settle_erased_below(
     Ok(())
 }
 
-/// Drop the rows of an item that has just left Drive, with those of what a folder
-/// contained, and queue as new what these rows and their operations stood for and is on
-/// disk: the item itself when it came back too late to cancel its deletion `op`, what was
-/// renamed since, and what was added below its path.
+/// Forget an item that has just left Drive with what it contained there (`left`, see
+/// [`renames::on_drive_in`]), and queue as new what is on disk: the item itself when it
+/// came back too late to cancel its deletion, and what was renamed out of it since.
 async fn settle_remote_deletion(
     db: &Db,
-    local_root: &std::path::Path,
+    local_root: &Path,
     symlinks: SymlinkPolicy,
     item: &items::SyncItem,
-    op: &PendingOperation,
+    left: Vec<items::ItemId>,
 ) -> Result<()> {
     let conn = db.connection();
-    let (mapping_id, path) = (item.mapping_id, item.relative_path.as_str());
-    let mut on_disk = ops::paths_unknown_to_drive(conn, mapping_id, path).await?;
-    if !ops::exists(conn, op.id).await? {
-        on_disk.insert(0, path.to_owned());
-    }
-    match item.kind {
-        items::ItemKind::File => items::delete(conn, item.id).await?,
-        items::ItemKind::Dir => {
-            items::settle_deleted_subtree(conn, mapping_id, path, None).await?;
-        }
-    }
-    for path in on_disk {
+    for path in renames::forget(conn, left).await? {
         // Nothing happens for a path that holds nothing.
         let created = WatchEvent::Created(local_root.join(&path));
-        if let Err(e) = continuous::apply_local(created, db, mapping_id, local_root, symlinks).await
+        if let Err(e) =
+            continuous::apply_local(created, db, item.mapping_id, local_root, symlinks).await
         {
             tracing::warn!(
                 relative_path = %path,
@@ -389,6 +381,12 @@ async fn settle_remote_deletion(
                 "back on disk after its deletion on Drive, but could not be queued — it is \
                  uploaded at the next start or change"
             );
+        }
+    }
+    let on_disk = |rel: &str| std::fs::symlink_metadata(local_root.join(rel)).is_ok();
+    for row in renames::never_sent_in(conn, item.mapping_id, &item.relative_path).await? {
+        if !on_disk(&row.relative_path) {
+            items::delete(conn, row.id).await?;
         }
     }
     Ok(())
@@ -399,12 +397,12 @@ async fn execute(
     db: &Db,
     engine: &Arc<dyn SyncEngine>,
     http: &DriveHttp,
-    local_root: &std::path::Path,
+    local_root: &Path,
     remote_root_id: &str,
     in_flight: &InFlightOps,
     local_deletes: LocalDeleteMode,
     symlinks: SymlinkPolicy,
-    local_gate: &Mutex<()>,
+    batch_gate: &Mutex<()>,
     op: &PendingOperation,
 ) -> Result<()> {
     let mut item = items::get_by_id(db.connection(), op.sync_item_id)
@@ -423,9 +421,9 @@ async fn execute(
         Operation::Upload => {
             let local = local_root.join(&item.relative_path);
             if !local.is_file() {
-                // The file was deleted between enqueue and execution — abandon
-                // this op without erroring; the delete event will arrive too.
-                return Ok(());
+                // Its deletion or its rename is about to be reported. The first drops
+                // this op with the row, the second gives the row its new path.
+                return Err(Error::Mapping(format!("{} is gone", local.display())));
             }
             let (size, md5) = match fingerprint::compute_local(&local).await {
                 Ok(v) => v,
@@ -486,6 +484,7 @@ async fn execute(
                         http,
                         db,
                         item.mapping_id,
+                        local_root,
                         remote_root_id,
                         parent_rel,
                     )
@@ -500,7 +499,14 @@ async fn execute(
                     // duplicate insert. The mark guarantees subsequent ticks
                     // skip the echo cleanly.
                     let _guard = in_flight.mark(&rf.id);
-                    items::set_remote_id(db.connection(), item.id, &rf.id).await?;
+                    renames::link_remote(
+                        db.connection(),
+                        item.id,
+                        &rf.id,
+                        &item.relative_path,
+                        unix_now(),
+                    )
+                    .await?;
                     let (size, md5) = uploaded_fingerprint(rf, size, md5);
                     items::update_fingerprint(
                         db.connection(),
@@ -554,14 +560,15 @@ async fn execute(
                 // re-enqueue a `DeleteLocal` for the item we're already
                 // deleting end-to-end.
                 let _guard = in_flight.mark(rid);
+                let left = renames::on_drive_in(db.connection(), item.id).await?;
                 let res = match item.kind {
                     items::ItemKind::Dir => engine.remove_dir_remote(rid).await,
                     items::ItemKind::File => engine.delete_remote(rid).await,
                 };
                 match res {
                     Ok(()) => {
-                        let _settling = local_gate.lock().await;
-                        settle_remote_deletion(db, local_root, symlinks, &item, op).await?;
+                        let _settling = batch_gate.lock().await;
+                        settle_remote_deletion(db, local_root, symlinks, &item, left).await?;
                     }
                     // The user deleted locally a file they don't own, so Drive
                     // refuses to trash it. Fall back to "Remove from My Drive":
@@ -577,8 +584,9 @@ async fn execute(
                                     relative_path = %item.relative_path,
                                     "not the owner — removed file from My Drive instead of trashing it"
                                 );
-                                let _settling = local_gate.lock().await;
-                                settle_remote_deletion(db, local_root, symlinks, &item, op).await?;
+                                let _settling = batch_gate.lock().await;
+                                settle_remote_deletion(db, local_root, symlinks, &item, left)
+                                    .await?;
                             }
                             Err(e2) => {
                                 tracing::warn!(
@@ -647,6 +655,7 @@ async fn execute(
                 http,
                 db,
                 item.mapping_id,
+                local_root,
                 remote_root_id,
                 &item.relative_path,
             )
@@ -670,20 +679,21 @@ async fn execute(
         }
 
         Operation::RenameRemote => {
-            let payload: ops::RenamePayload = ops::decode_payload(&op.payload)?;
-            let new_rel = payload.new_relative_path.as_str();
-            let Some(rid) = &item.remote_id else {
-                // Renamed before the first upload landed — drop op, the
-                // create-with-the-new-path will be picked up on the next walk.
-                items::delete(db.connection(), item.id).await?;
+            // Detached from Drive or trashed there since: there is nothing to rename.
+            let Some(rid) = item
+                .remote_id
+                .as_ref()
+                .filter(|_| item.trashed_at.is_none())
+            else {
                 return Ok(());
             };
-            let (parent_rel, new_name) = split_parent(new_rel);
+            let (parent_rel, new_name) = split_parent(&item.relative_path);
             let new_parent_id = ensure_remote_folder(
                 engine,
                 http,
                 db,
                 item.mapping_id,
+                local_root,
                 remote_root_id,
                 parent_rel,
             )
@@ -693,23 +703,6 @@ async fn execute(
             // the round-trip saves the poller a redundant `apply_remote` walk.
             let _guard = in_flight.mark(rid);
             engine.move_remote(rid, &new_parent_id, new_name).await?;
-            match item.kind {
-                // Moving a folder on Drive relocates its whole subtree (the
-                // children keep it as parent), so only the folder needs the API
-                // call — but every descendant's relative_path must be rewritten.
-                items::ItemKind::Dir => {
-                    items::rename_subtree(
-                        db.connection(),
-                        item.mapping_id,
-                        &item.relative_path,
-                        new_rel,
-                    )
-                    .await?;
-                }
-                items::ItemKind::File => {
-                    items::set_relative_path(db.connection(), item.id, new_rel).await?;
-                }
-            }
         }
 
         Operation::RenameLocal => {
@@ -764,13 +757,20 @@ async fn execute(
 /// This is the single, idempotent folder-creation path: an existing segment is
 /// reused (no duplicate on Drive), a missing one is created through
 /// `engine.create_dir_remote`, and every segment is recorded in `sync_item` so a
-/// later rename/move (#7) or delete has a row to anchor to. For the MVP we
-/// re-walk the chain every time; the test set is small. Caching is a follow-up.
+/// later rename/move (#7) or delete has a row to anchor to.
+///
+/// Drive may still have a folder under a name it lost locally (see [`renames`]): such a
+/// folder is taken by the Drive id of its row, and never found by that name. A folder that
+/// is not on disk is not created: it was just renamed, and `parent_rel` with it.
+///
+/// For the MVP we re-walk the chain every time; the test set is small. Caching is a
+/// follow-up.
 async fn ensure_remote_folder(
     engine: &Arc<dyn SyncEngine>,
     http: &DriveHttp,
     db: &Db,
     mapping_id: MappingId,
+    local_root: &Path,
     root_id: &str,
     parent_rel: &str,
 ) -> Result<String> {
@@ -785,29 +785,52 @@ async fn ensure_remote_folder(
         } else {
             format!("{cumulative}/{seg}")
         };
+        let row = items::get_by_relative_path(db.connection(), mapping_id, &cumulative).await?;
         let children = crate::drive::metadata::list_children(http, &current).await?;
+        let misnamed = renames::misnamed_on_drive(db.connection(), mapping_id).await?;
+        if let Some(id) = row.as_ref().and_then(|r| r.remote_id.as_ref())
+            && misnamed.contains(id)
+        {
+            current = id.clone();
+            continue;
+        }
         let existing = children
             .into_iter()
-            .find(|c| c.is_folder() && c.name == seg);
+            .find(|c| c.is_folder() && c.name == seg && !misnamed.contains(&c.id));
         current = match existing {
             Some(f) => f.id,
+            None if !local_root.join(&cumulative).is_dir() => {
+                return Err(Error::Mapping(format!("folder {cumulative} is gone")));
+            }
             None => engine.create_dir_remote(&current, seg).await?.id,
         };
-        persist_dir(db, mapping_id, &cumulative, &current).await?;
+        persist_dir(db, mapping_id, &cumulative, row, &current).await?;
     }
     Ok(current)
 }
 
 /// Record a folder as a `kind='dir'` `sync_item` (insert if absent, otherwise
 /// ensure its `remote_id` is set and promote a `pending_*` row to `synced`: the
-/// folder now exists on Drive). Keyed by `(mapping_id, relative_path)`, whose
-/// UNIQUE index makes a racing insert from the poller's `apply_remote` fail
-/// rather than create a duplicate.
-async fn persist_dir(db: &Db, mapping_id: MappingId, rel: &str, remote_id: &str) -> Result<()> {
-    match items::get_by_relative_path(db.connection(), mapping_id, rel).await? {
+/// folder now exists on Drive). `row` is the one found at `rel` before the folder was
+/// looked up on Drive: it may have been renamed since. Otherwise keyed by
+/// `(mapping_id, relative_path)`, whose UNIQUE index makes a racing insert from the
+/// poller's `apply_remote` fail rather than create a duplicate.
+async fn persist_dir(
+    db: &Db,
+    mapping_id: MappingId,
+    rel: &str,
+    row: Option<items::SyncItem>,
+    remote_id: &str,
+) -> Result<()> {
+    let row = match row {
+        Some(row) => Some(row),
+        None => items::get_by_relative_path(db.connection(), mapping_id, rel).await?,
+    };
+    match row {
         Some(existing) => {
             if existing.remote_id.as_deref() != Some(remote_id) {
-                items::set_remote_id(db.connection(), existing.id, remote_id).await?;
+                renames::link_remote(db.connection(), existing.id, remote_id, rel, unix_now())
+                    .await?;
             }
             items::mark_synced_if_pending(db.connection(), existing.id).await?;
         }
@@ -849,7 +872,7 @@ fn split_parent(rel: &str) -> (&str, &str) {
 ///
 /// Synchronous (`std::fs`) so it can recurse without boxing; the caller runs it
 /// on a blocking thread.
-fn merge_move_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+fn merge_move_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -1026,46 +1049,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_lands_at_the_path_of_a_deleted_folder_goes_after_its_deletion() {
+    async fn the_deletion_of_a_folder_on_drive_does_not_wait_for_its_own_rename() {
+        let q = Queue::new().await;
+        q.push("d/", Operation::RenameRemote, 5).await;
+        let conn = q.db.connection();
+        let folder = items::get_by_relative_path(conn, q.mapping_id, "d")
+            .await
+            .unwrap()
+            .unwrap();
+        let deletion = ops::enqueue(conn, folder.id, Operation::DeleteRemote, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(q.next(1).await, Some(deletion));
+    }
+
+    #[tokio::test]
+    async fn the_deletion_of_a_folder_on_drive_holds_nothing() {
         for (path, op) in [
             ("r/", Operation::RenameRemote),
             ("d/new.txt", Operation::Upload),
             ("d/new/", Operation::CreateDirRemote),
-        ] {
-            // The deletion waits itself for a move that is being retried.
-            let q = Queue::new().await;
-            let retried = q.push("a.txt", Operation::RenameRemote, 5).await;
-            let folder = q.push("d/", Operation::DeleteRemote, 1).await;
-            let later = q.push(path, op, 1).await;
-            assert_eq!(q.next(1).await, None, "{op:?}");
-            assert_eq!(q.next(5).await, Some(retried), "{op:?}");
-            ops::delete(q.db.connection(), retried).await.unwrap();
-            assert_eq!(q.next(5).await, Some(folder), "{op:?}");
-            ops::delete(q.db.connection(), folder).await.unwrap();
-            assert_eq!(q.next(5).await, Some(later), "{op:?}");
-
-            // The deletion is being retried.
-            let q = Queue::new().await;
-            let folder = q.push("d/", Operation::DeleteRemote, 5).await;
-            let later = q.push(path, op, 1).await;
-            assert_eq!(q.next(1).await, None, "{op:?}");
-            assert_eq!(q.next(5).await, Some(folder), "{op:?}");
-
-            // The deletion was given up.
-            for _ in 0..MAX_ATTEMPTS {
-                ops::mark_attempt(q.db.connection(), folder, None, PARKED_FOREVER)
-                    .await
-                    .unwrap();
-            }
-            assert_eq!(q.next(5).await, Some(later), "{op:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn the_deletion_of_a_folder_holds_nothing_elsewhere() {
-        for (path, op) in [
-            ("d2/new.txt", Operation::Upload),
-            ("d2/", Operation::CreateDirRemote),
             ("b.txt", Operation::DeleteRemote),
         ] {
             let q = Queue::new().await;
@@ -1073,10 +1076,6 @@ mod tests {
             let later = q.push(path, op, 1).await;
             assert_eq!(q.next(1).await, Some(later), "{op:?}");
         }
-        let q = Queue::new().await;
-        q.push("a.txt", Operation::DeleteRemote, 5).await;
-        let rename = q.push("b.txt", Operation::RenameRemote, 1).await;
-        assert_eq!(q.next(1).await, Some(rename));
     }
 
     #[tokio::test]
