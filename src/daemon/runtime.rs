@@ -104,13 +104,13 @@ pub async fn run(
         // Drain everything that's due before sleeping.
         let mut did_work = false;
         loop {
-            let next = {
-                let _no_batch = batch_gate.lock().await;
-                next_op(&db, unix_now()).await?
-            };
-            let Some(op) = next else {
+            let no_batch = batch_gate.lock().await;
+            let Some(op) = next_op(&db, unix_now()).await? else {
                 break;
             };
+            // Kept while a local copy is removed: a restore reported meanwhile has to
+            // find either a deletion it can cancel or a tombstone.
+            let _removing = (op.op == Operation::DeleteLocal).then_some(no_batch);
             if op.attempts >= MAX_ATTEMPTS {
                 tracing::error!(
                     op_id = op.id.0,
