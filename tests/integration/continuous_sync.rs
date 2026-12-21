@@ -3245,6 +3245,15 @@ impl Synced {
         self.report(&mut st, &self.ids[was]);
     }
 
+    fn page_token(&self) -> String {
+        with_state_db(&self.fx, |c| {
+            c.query_row("SELECT page_token FROM drive_change_cursor", [], |r| {
+                r.get(0)
+            })
+        })
+        .unwrap()
+    }
+
     /// The open conflicts `air-drive status` shows, as `(original, copy)`.
     fn conflicts(&self) -> Vec<(String, String)> {
         let out = common::air_drive_cmd(&self.fx, &self.mock)
@@ -3407,6 +3416,32 @@ async fn us2_17_folder_renamed_on_drive_then_locally_keeps_the_local_name() {
     s.release(Held::Paused);
     s.converges(&[("local", "d", FOLDER), ("local/a.txt", "d/a.txt", V0)])
         .await;
+}
+
+/// The rename made on Drive is tried again once the local one is on Drive and known there.
+#[tokio::test]
+async fn us2_17_rename_made_on_drive_does_not_undo_a_later_local_one() {
+    let s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    s.wait_first_poll().await;
+    s.move_on_drive("a.txt", "", "drive.txt");
+    s.wait_queued("rename_local", 1).await;
+    let next_attempt = |at: i64| {
+        with_state_db(&s.fx, |c| {
+            c.execute(
+                "UPDATE pending_operation SET next_attempt_at = ?1 WHERE op = 'rename_local'",
+                [at],
+            )
+        })
+        .unwrap();
+    };
+    next_attempt(i64::MAX);
+    s.rename_seen("a.txt", "local.txt").await;
+    let polled = s.page_token();
+    s.release(Held::Paused);
+    let polled = wait_until(T_REMOTE_TO_LOCAL, || async { s.page_token() != polled });
+    assert!(polled.await);
+    next_attempt(0);
+    s.converges(&[("local.txt", "a.txt", V0)]).await;
 }
 
 #[tokio::test]

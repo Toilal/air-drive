@@ -738,9 +738,6 @@ async fn execute(
             engine.move_remote(rid, &new_parent_id, new_name).await?;
         }
 
-        // The local rename wins over the one made on Drive.
-        Operation::RenameLocal if renames::is_waiting(db.connection(), item.id).await? => {}
-
         Operation::RenameLocal => {
             let payload: ops::RenamePayload = ops::decode_payload(&op.payload)?;
             let new_rel = path_on_disk(db, payload).await?;

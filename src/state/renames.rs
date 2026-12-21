@@ -34,9 +34,9 @@ pub fn is_replaced(item: &SyncItem) -> bool {
 }
 
 /// Move the row of an item renamed locally to `to`, with the rows below it and the open
-/// conflicts, and queue
-/// what tells Drive: a [`Operation::RenameRemote`], or its creation when it is not there.
-/// A file is also queued for upload, as its content may have changed around the rename.
+/// conflicts, and queue what tells Drive: a [`Operation::RenameRemote`], or its creation
+/// when it is not there. A file is also queued for upload, as its content may have changed
+/// around the rename.
 ///
 /// A row already at a new path gives way (see [`make_room`]).
 pub async fn follow_local(conn: &Connection, id: ItemId, to: &str, now: i64) -> Result<()> {
@@ -62,6 +62,11 @@ fn follow(tx: &Transaction<'_>, id: ItemId, to: &str, now: i64) -> rusqlite::Res
     if save_over(tx, &item, to, now)? {
         return Ok(());
     }
+    // The local rename wins over those made on Drive that have not run.
+    tx.execute(
+        "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2",
+        params![id.0, Operation::RenameLocal.as_sql()],
+    )?;
     // Queued before the deletion of what is replaced, which may be the folder it was in.
     if item.remote_id.is_some() && item.trashed_at.is_none() {
         // The first one keeps its rank, which the deletions of folders go by, and may be
@@ -650,6 +655,23 @@ mod tests {
                 "f/a = d/a: ",
                 "f/sub = d/sub/: ",
                 "f/sub/b = d/sub/b: ",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_rename_drops_the_waiting_ones_made_on_drive_of_that_item_only() {
+        let s = State::new(&["d/", "d/a", "b"]).await;
+        for path in ["d", "d/a", "b"] {
+            s.queue(path, Operation::RenameLocal).await;
+        }
+        s.rename("d", "e").await;
+        assert_eq!(
+            s.rows().await,
+            [
+                "b = b: rename_local",
+                "e = d/: rename_remote",
+                "e/a = d/a: rename_local",
             ]
         );
     }
