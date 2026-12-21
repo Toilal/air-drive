@@ -2806,17 +2806,7 @@ async fn us2_15_folder_moved_on_drive_into_the_one_waiting_to_be_renamed() {
 #[tokio::test]
 async fn us2_15_change_on_drive_reported_with_the_rename_of_its_folder() {
     let s = Synced::start(&["d/", "d/a.txt"]).await;
-    let first_poll = wait_until(T_REMOTE_TO_LOCAL, || async {
-        with_state_db(&s.fx, |c| {
-            c.query_row(
-                "SELECT page_token != '0' FROM drive_change_cursor",
-                [],
-                |r| r.get(0),
-            )
-        })
-        .unwrap()
-    });
-    assert!(first_poll.await);
+    s.wait_first_poll().await;
     s.edit_on_drive("d/a.txt", b"v1");
     s.rename("d", "e");
     s.converges(&[("e", "d", FOLDER), ("e/a.txt", "d/a.txt", V1)])
@@ -3039,6 +3029,21 @@ impl Synced {
         );
     }
 
+    /// Once it is applied, a change on Drive is reported once.
+    async fn wait_first_poll(&self) {
+        let first_poll = wait_until(T_REMOTE_TO_LOCAL, || async {
+            with_state_db(&self.fx, |c| {
+                c.query_row(
+                    "SELECT page_token != '0' FROM drive_change_cursor",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap()
+        });
+        assert!(first_poll.await);
+    }
+
     async fn wait_download_started(&self) {
         let started = wait_until(T_REMOTE_TO_LOCAL, || async {
             self.mock.state.lock().unwrap().downloads.started > 0
@@ -3118,6 +3123,7 @@ async fn us2_16_file_renamed_and_changed_on_drive_is_at_its_new_path_only() {
 async fn us2_16_file_renamed_while_it_is_downloaded_is_at_its_new_path_only() {
     for (from, to) in [("d", "e"), ("d/a.txt", "d/b.txt")] {
         let s = Synced::start(&["d/", "d/a.txt"]).await;
+        s.wait_first_poll().await;
         s.downloads(|d| d.delay = Duration::from_secs(2));
         s.edit_on_drive("d/a.txt", b"v1");
         s.wait_download_started().await;
@@ -3143,6 +3149,19 @@ async fn us2_16_folder_renamed_while_a_new_file_is_downloaded_is_not_created_aga
     s.downloads(|d| d.delay = Duration::ZERO);
     s.converges(&[("e", "d", FOLDER), ("e/new.txt", "new", V0)])
         .await;
+}
+
+/// The deletion was of the former version. The new one stays on both sides.
+#[tokio::test]
+async fn us2_16_file_deleted_while_its_new_version_is_downloaded_comes_back() {
+    let s = Synced::start(&["a.txt"]).await;
+    s.wait_first_poll().await;
+    s.downloads(|d| d.delay = Duration::from_secs(2));
+    s.edit_on_drive("a.txt", b"v1");
+    s.wait_download_started().await;
+    std::fs::remove_file(s.local("a.txt")).unwrap();
+    s.downloads(|d| d.delay = Duration::ZERO);
+    s.converges(&[("a.txt", "new", V1)]).await;
 }
 
 /// The watcher tells nothing about a file with an ignored name.

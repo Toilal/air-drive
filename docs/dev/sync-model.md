@@ -164,7 +164,9 @@ a renamed folder from being created again:
   again.
 - **After**: the bytes are staged, then put in place by `staging::promote`. It writes
   nothing when the file was there at the start and is gone, or when its folder is gone,
-  and the operation is retried.
+  and the operation is retried. A file that is gone is retried at once: it may have been
+  deleted, and its `delete_remote` would take the new version along. The new version is
+  written again, and stays on both sides.
 
 `delete_remote` (and the directory variant) is addressed **by Drive id**, not by
 path: the engine PATCHes `trashed=true` or issues a `files.delete`, depending on

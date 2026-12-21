@@ -549,7 +549,28 @@ async fn execute(
                     }
                 })?;
             }
-            engine.download(remote_id, &local, local_root).await?;
+            let replaces = is_there(&local);
+            if let Err(e) = engine.download(remote_id, &local, local_root).await {
+                if !replaces || is_there(&local) {
+                    return Err(e);
+                }
+                // At once: if the file was deleted, its deletion would reach Drive before
+                // a retry, and take along the version that was never seen here.
+                tracing::info!(op_id = op.id.0, error = %e, "gone during its download; again");
+                return Box::pin(execute(
+                    db,
+                    engine,
+                    http,
+                    local_root,
+                    remote_root_id,
+                    in_flight,
+                    local_deletes,
+                    symlinks,
+                    batch_gate,
+                    op,
+                ))
+                .await;
+            }
 
             let (size, md5) = fingerprint::compute_local(&local).await?;
             items::update_fingerprint(db.connection(), item.id, Some(size), Some(&md5), unix_now())
