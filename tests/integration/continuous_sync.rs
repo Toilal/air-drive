@@ -3245,6 +3245,17 @@ impl Synced {
         self.report(&mut st, &self.ids[was]);
     }
 
+    /// The next attempt of the renames made on Drive that are queued.
+    fn run_renames_made_on_drive_at(&self, at: i64) {
+        with_state_db(&self.fx, |c| {
+            c.execute(
+                "UPDATE pending_operation SET next_attempt_at = ?1 WHERE op = 'rename_local'",
+                [at],
+            )
+        })
+        .unwrap();
+    }
+
     fn page_token(&self) -> String {
         with_state_db(&self.fx, |c| {
             c.query_row("SELECT page_token FROM drive_change_cursor", [], |r| {
@@ -3425,23 +3436,34 @@ async fn us2_17_rename_made_on_drive_does_not_undo_a_later_local_one() {
     s.wait_first_poll().await;
     s.move_on_drive("a.txt", "", "drive.txt");
     s.wait_queued("rename_local", 1).await;
-    let next_attempt = |at: i64| {
-        with_state_db(&s.fx, |c| {
-            c.execute(
-                "UPDATE pending_operation SET next_attempt_at = ?1 WHERE op = 'rename_local'",
-                [at],
-            )
-        })
-        .unwrap();
-    };
-    next_attempt(i64::MAX);
+    s.run_renames_made_on_drive_at(i64::MAX);
     s.rename_seen("a.txt", "local.txt").await;
     let polled = s.page_token();
     s.release(Held::Paused);
     let polled = wait_until(T_REMOTE_TO_LOCAL, || async { s.page_token() != polled });
     assert!(polled.await);
-    next_attempt(0);
+    s.run_renames_made_on_drive_at(0);
     s.converges(&[("local.txt", "a.txt", V0)]).await;
+}
+
+#[tokio::test]
+async fn us2_17_last_of_the_renames_made_on_drive_wins() {
+    for first_waits in [false, true] {
+        let s = Synced::start_held(&["a.txt"], Held::Paused).await;
+        s.wait_first_poll().await;
+        s.move_on_drive("a.txt", "", "b.txt");
+        s.wait_queued("rename_local", 1).await;
+        if first_waits {
+            s.run_renames_made_on_drive_at(i64::MAX);
+        }
+        s.move_on_drive("a.txt", "", "c.txt");
+        s.wait_queued("rename_local", 2).await;
+        s.release(Held::Paused);
+        let renamed = wait_until(T_REMOTE_TO_LOCAL, || async { s.local("c.txt").exists() });
+        assert!(renamed.await);
+        s.run_renames_made_on_drive_at(0);
+        s.converges(&[("c.txt", "a.txt", V0)]).await;
+    }
 }
 
 #[tokio::test]

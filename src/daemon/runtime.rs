@@ -740,6 +740,7 @@ async fn execute(
 
         Operation::RenameLocal => {
             let payload: ops::RenamePayload = ops::decode_payload(&op.payload)?;
+            ops::drop_older(db.connection(), op).await?;
             let new_rel = path_on_disk(db, payload).await?;
             let is_settling = op.attempts < SETTLING_ATTEMPTS;
             rename_on_disk(db, local_root, &item, &new_rel, is_settling).await?;

@@ -232,6 +232,8 @@ A `rename_local` can be queued before a local rename and run after it:
   renamed since, on either side, takes the renamed file along, and a new one under its
   former name does not get it. The queued path is for a folder that has no row yet.
 - **It is dropped by a local rename of its own item**, which wins (`renames::follow_local`).
+- **It drops those queued before it for its item** (`ops::drop_older`): one that waits for a
+  retry would bring back an older name.
 - **It can run before the local rename is reported.** An item or a folder that is not on
   disk where its row tells was just renamed or deleted: the operation creates nothing and
   is retried (`runtime::rename_on_disk`). After `SETTLING_ATTEMPTS` failures, it goes on

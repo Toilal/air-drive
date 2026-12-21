@@ -252,6 +252,20 @@ pub async fn mark_attempt(
     .map_err(Into::into)
 }
 
+/// Drop the operations of the same kind queued before `op` for its item.
+pub async fn drop_older(conn: &Connection, op: &PendingOperation) -> Result<()> {
+    let (id, item, kind) = (op.id, op.sync_item_id, op.op);
+    conn.call(move |c| {
+        c.execute(
+            "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2 AND id < ?3",
+            params![item.0, kind.as_sql(), id.0],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Move an operation's next attempt to `next_attempt_at` without counting one.
 pub async fn postpone(conn: &Connection, id: OpId, next_attempt_at: i64) -> Result<()> {
     conn.call(move |c| {
