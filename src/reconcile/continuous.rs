@@ -65,9 +65,6 @@ pub async fn apply_local(
 
         WatchEvent::Deleted(p) => {
             let rel = strip_root(&p, local_root)?;
-            // Conflict cleanup: if the deleted path is one side of an open
-            // conflict_record, the user just resolved it — drop the row.
-            crate::reconcile::conflict::cleanup_on_local_delete(db, &rel).await?;
             let item = items::get_by_relative_path(db.connection(), mapping_id, &rel).await?;
             // A move out of the tree is reported about a second late: the path may
             // hold a new item by now, whose own event the debouncer may have merged
@@ -84,6 +81,9 @@ pub async fn apply_local(
                 ))
                 .await;
             }
+            // Conflict cleanup: if the deleted path is one side of an open
+            // conflict_record, the user just resolved it — drop the row.
+            crate::reconcile::conflict::cleanup_on_local_delete(db, &rel).await?;
             if let Some(item) = item {
                 if item.trashed_at.is_some() {
                     // The row is a tombstone: this Deleted event is the echo of our
@@ -956,6 +956,31 @@ mod tests {
 
         let counts = ops::count_by_op(db.connection()).await.unwrap();
         assert_eq!(counts.get(&Operation::DeleteRemote), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn a_conflict_is_resolved_only_when_one_of_its_files_is_gone() {
+        for (exists, conflicts_left) in [(true, 1), (false, 0)] {
+            for deleted in ["a.txt", "a.conflict.txt"] {
+                let (tmp, db, mapping_id) = setup().await;
+                let id = insert_synced(&db, mapping_id, "a.txt", ItemKind::File).await;
+                let conn = db.connection();
+                crate::state::conflicts::insert(conn, id, "a.txt", "a.conflict.txt", 1)
+                    .await
+                    .unwrap();
+                let file = tmp.path().join(deleted);
+                if exists {
+                    std::fs::write(&file, b"new").unwrap();
+                }
+
+                local_event(WatchEvent::Deleted(file), &db, mapping_id, tmp.path()).await;
+
+                let left = crate::state::conflicts::list_unresolved(conn)
+                    .await
+                    .unwrap();
+                assert_eq!(left.len(), conflicts_left, "{deleted}, exists: {exists}");
+            }
+        }
     }
 
     #[test]
