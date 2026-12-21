@@ -7,10 +7,10 @@
 //! debouncer waits 200 ms after the *last* event for a path before forwarding
 //! its final state.
 //!
-//! Algorithm: a single tokio task owns a `HashMap<PathBuf, (event, deadline)>`.
+//! Algorithm: a single tokio task owns a `HashMap<PathBuf, Pending>`.
 //! On each incoming event, the entry's deadline is bumped to `now + window`.
 //! A `sleep_until` of the earliest deadline wakes the task to drain ready
-//! entries, in the order of their deadlines.
+//! entries, in the order they happened.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -25,6 +25,13 @@ use crate::watch::WatchEvent;
 /// of the last event in a burst.
 pub const DEFAULT_WINDOW: Duration = Duration::from_millis(200);
 
+struct Pending {
+    event: WatchEvent,
+    /// When it happened: for renames in a row, the first one.
+    at: Instant,
+    deadline: Instant,
+}
+
 /// Long-lived debounce task. Returns when the input channel closes (watcher
 /// dropped). Drops the rest of any unflushed entries on close.
 pub async fn run(
@@ -32,9 +39,9 @@ pub async fn run(
     tx: mpsc::Sender<WatchEvent>,
     window: Duration,
 ) {
-    let mut pending: HashMap<PathBuf, (WatchEvent, Instant)> = HashMap::new();
+    let mut pending: HashMap<PathBuf, Pending> = HashMap::new();
     loop {
-        let next_deadline = pending.values().map(|(_, d)| *d).min();
+        let next_deadline = pending.values().map(|p| p.deadline).min();
         let sleep_target =
             next_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
 
@@ -43,27 +50,19 @@ pub async fn run(
             maybe_event = rx.recv() => {
                 match maybe_event {
                     Some(ev) => {
-                        let ev = follow_rename(ev, &mut pending);
-                        let key = key_of(&ev);
-                        pending.insert(key, (ev, Instant::now() + window));
+                        let now = Instant::now();
+                        let (event, at) = follow_rename(ev, now, &mut pending);
+                        let deadline = now + window;
+                        pending.insert(key_of(&event), Pending { event, at, deadline });
                     }
                     None => break,
                 }
             }
             _ = tokio::time::sleep_until(sleep_target) => {
                 let now = Instant::now();
-                let mut due: Vec<(Instant, PathBuf)> = pending
-                    .iter()
-                    .filter(|(_, (_, d))| *d <= now)
-                    .map(|(k, (_, d))| (*d, k.clone()))
-                    .collect();
-                // A file moved out of a folder must be reported before the folder is.
-                due.sort();
-                for (_, k) in due {
-                    if let Some((ev, _)) = pending.remove(&k) {
-                        if tx.send(ev).await.is_err() {
-                            return;
-                        }
+                for event in take_due(&mut pending, now) {
+                    if tx.send(event).await.is_err() {
+                        return;
                     }
                 }
             }
@@ -71,28 +70,61 @@ pub async fn run(
     }
 }
 
+/// What is due, in the order it happened. A file moved out of a folder must be reported
+/// before the deletion of the folder: a rename comes out with it, due or not.
+fn take_due(pending: &mut HashMap<PathBuf, Pending>, now: Instant) -> Vec<WatchEvent> {
+    let deleted: Vec<PathBuf> = pending
+        .values()
+        .filter(|p| p.deadline <= now)
+        .filter_map(|p| match &p.event {
+            WatchEvent::Deleted(path) | WatchEvent::DeletedIfDir(path) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    let left_deleted = |event: &WatchEvent| match event {
+        WatchEvent::Renamed { from, .. } => deleted.iter().any(|folder| from.starts_with(folder)),
+        _ => false,
+    };
+    let mut due: Vec<(Instant, PathBuf)> = pending
+        .iter()
+        .filter(|(_, p)| p.deadline <= now || left_deleted(&p.event))
+        .map(|(key, p)| (p.at, key.clone()))
+        .collect();
+    due.sort();
+    due.iter()
+        .filter_map(|(_, key)| pending.remove(key))
+        .map(|p| p.event)
+        .collect()
+}
+
 /// Make a single event of two renames in a row, `a` to `b` then `b` to `c`: the second
 /// one would be looked up at a path that nothing recorded yet. They stay apart when
-/// something else happened at `a` since.
+/// something else happened at `a` since. Returned with the time it happened.
 fn follow_rename(
     ev: WatchEvent,
-    pending: &mut HashMap<PathBuf, (WatchEvent, Instant)>,
-) -> WatchEvent {
+    now: Instant,
+    pending: &mut HashMap<PathBuf, Pending>,
+) -> (WatchEvent, Instant) {
     let WatchEvent::Renamed { from: middle, to } = &ev else {
-        return ev;
+        return (ev, now);
     };
-    let Some((WatchEvent::Renamed { from, .. }, _)) = pending.get(middle) else {
-        return ev;
+    let Some(Pending {
+        event: WatchEvent::Renamed { from, .. },
+        at,
+        ..
+    }) = pending.get(middle)
+    else {
+        return (ev, now);
     };
     if pending.contains_key(from) {
-        return ev;
+        return (ev, now);
     }
-    let (from, to) = (from.clone(), to.clone());
+    let (from, to, at) = (from.clone(), to.clone(), *at);
     pending.remove(middle);
     if from == to {
-        WatchEvent::Modified(to)
+        (WatchEvent::Modified(to), at)
     } else {
-        WatchEvent::Renamed { from, to }
+        (WatchEvent::Renamed { from, to }, at)
     }
 }
 
@@ -198,6 +230,37 @@ mod tests {
             out.push(out_rx.recv().await.unwrap());
         }
         assert_eq!(out, events);
+        drop(raw_tx);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn a_file_renamed_again_after_its_folder_is_deleted_comes_out_before() {
+        let (raw_tx, raw_rx) = mpsc::channel::<WatchEvent>(32);
+        let (out_tx, mut out_rx) = mpsc::channel::<WatchEvent>(32);
+        let task = tokio::spawn(run(raw_rx, out_tx, Duration::from_millis(400)));
+        let renamed = |from: &str, to: &str| WatchEvent::Renamed {
+            from: from.into(),
+            to: to.into(),
+        };
+        let deleted = WatchEvent::Deleted("d".into());
+        for ev in [
+            renamed("d/a", "tmp"),
+            renamed("d2/a", "tmp2"),
+            deleted.clone(),
+        ] {
+            raw_tx.send(ev).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        raw_tx.send(renamed("tmp", "b")).await.unwrap();
+        raw_tx.send(renamed("tmp2", "b2")).await.unwrap();
+        for expected in [renamed("d/a", "b"), deleted] {
+            assert_eq!(out_rx.recv().await, Some(expected));
+        }
+        // Not concerned by the deletion: still open to a third rename.
+        assert!(out_rx.try_recv().is_err());
+        raw_tx.send(renamed("b2", "c2")).await.unwrap();
+        assert_eq!(out_rx.recv().await, Some(renamed("d2/a", "c2")));
         drop(raw_tx);
         let _ = task.await;
     }
