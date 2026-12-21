@@ -293,15 +293,14 @@ pub async fn rename_subtree(
     let new = new_prefix.to_owned();
     conn.call(move |c| {
         let tx = c.transaction()?;
-        // Collect the directory row plus every descendant (`old/...`). The LIKE
-        // uses an explicit ESCAPE so `%` / `_` in names are matched literally.
-        let like = format!("{}/%", escape_like(&old));
+        let below = format!("{old}/");
         let affected: Vec<(i64, String)> = {
             let mut stmt = tx.prepare(
                 "SELECT id, relative_path FROM sync_item \
-                 WHERE mapping_id = ?1 AND (relative_path = ?2 OR relative_path LIKE ?3 ESCAPE '\\')",
+                 WHERE mapping_id = ?1 \
+                   AND (relative_path = ?2 OR substr(relative_path, 1, length(?3)) = ?3)",
             )?;
-            let rows = stmt.query_map(params![mapping_id.0, old, like], |r| {
+            let rows = stmt.query_map(params![mapping_id.0, old, below], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })?;
             rows.collect::<std::result::Result<_, _>>()?
@@ -889,6 +888,70 @@ mod tests {
         assert_eq!(holder.as_deref(), Some("moved"));
         let holder = rename_onto_an_occupied_path(false).await;
         assert_eq!(holder.as_deref(), Some("occupant"));
+    }
+
+    /// The path of each row, by Drive id, after renaming `from`. Each path is its own id.
+    async fn paths_after_renaming(from: &str, to: &str, paths: &[&str]) -> Vec<(String, String)> {
+        let (_tmp, db, mapping_id) = open_temp_with_mapping().await;
+        let conn = db.connection();
+        for path in paths {
+            let row = NewSyncItem {
+                remote_id: Some((*path).to_owned()),
+                ..sample(mapping_id, path)
+            };
+            insert(conn, &row).await.unwrap();
+        }
+        rename_subtree(conn, mapping_id, from, to).await.unwrap();
+        let mut rows: Vec<_> = list_for_mapping(conn, mapping_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|item| (item.remote_id.unwrap(), item.relative_path))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(id, path)| ((*id).to_owned(), (*path).to_owned()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn rename_subtree_leaves_a_folder_whose_name_differs_by_case() {
+        let rows = paths_after_renaming(
+            "Docs",
+            "Archive",
+            &["Docs", "Docs/a.txt", "docs", "docs/a.txt", "docs/b.txt"],
+        )
+        .await;
+        let expected = pairs(&[
+            ("Docs", "Archive"),
+            ("Docs/a.txt", "Archive/a.txt"),
+            ("docs", "docs"),
+            ("docs/a.txt", "docs/a.txt"),
+            ("docs/b.txt", "docs/b.txt"),
+        ]);
+        assert_eq!(rows, expected);
+    }
+
+    #[tokio::test]
+    async fn rename_subtree_takes_wildcards_and_accents_literally() {
+        for (from, lookalike) in [("50%", "500 off"), ("a_b", "axb"), ("É_é", "Éxé")] {
+            let own = format!("{from}/a.txt");
+            let other = format!("{lookalike}/a.txt");
+            let rows = paths_after_renaming(from, "new", &[from, &own, lookalike, &other]).await;
+            let mut expected = pairs(&[
+                (from, "new"),
+                (&own, "new/a.txt"),
+                (lookalike, lookalike),
+                (&other, &other),
+            ]);
+            expected.sort();
+            assert_eq!(rows, expected);
+        }
     }
 
     #[tokio::test]
