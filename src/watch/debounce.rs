@@ -10,7 +10,7 @@
 //! Algorithm: a single tokio task owns a `HashMap<PathBuf, (event, deadline)>`.
 //! On each incoming event, the entry's deadline is bumped to `now + window`.
 //! A `sleep_until` of the earliest deadline wakes the task to drain ready
-//! entries.
+//! entries, in the order of their deadlines.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -52,11 +52,14 @@ pub async fn run(
             }
             _ = tokio::time::sleep_until(sleep_target) => {
                 let now = Instant::now();
-                let due: Vec<PathBuf> = pending
+                let mut due: Vec<(Instant, PathBuf)> = pending
                     .iter()
-                    .filter_map(|(k, (_, d))| if *d <= now { Some(k.clone()) } else { None })
+                    .filter(|(_, (_, d))| *d <= now)
+                    .map(|(k, (_, d))| (*d, k.clone()))
                     .collect();
-                for k in due {
+                // A file moved out of a folder must be reported before the folder is.
+                due.sort();
+                for (_, k) in due {
                     if let Some((ev, _)) = pending.remove(&k) {
                         if tx.send(ev).await.is_err() {
                             return;
@@ -176,6 +179,27 @@ mod tests {
             debounced(&replaced).await,
             [created, renamed("a", "b"), renamed("b", "c")]
         );
+    }
+
+    /// All due at once.
+    #[tokio::test]
+    async fn events_come_out_in_the_order_they_happened() {
+        let (raw_tx, raw_rx) = mpsc::channel::<WatchEvent>(32);
+        let (out_tx, mut out_rx) = mpsc::channel::<WatchEvent>(32);
+        let events: Vec<_> = (0..20)
+            .map(|i| WatchEvent::Deleted(format!("/tmp/{i}").into()))
+            .collect();
+        for ev in &events {
+            raw_tx.send(ev.clone()).await.unwrap();
+        }
+        let task = tokio::spawn(run(raw_rx, out_tx, Duration::from_millis(50)));
+        let mut out = Vec::new();
+        while out.len() < events.len() {
+            out.push(out_rx.recv().await.unwrap());
+        }
+        assert_eq!(out, events);
+        drop(raw_tx);
+        let _ = task.await;
     }
 
     #[tokio::test]
