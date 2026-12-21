@@ -936,6 +936,9 @@ pub struct FsFixture {
     pub config_dir: PathBuf,
     /// Path used as the watched local folder. Pre-created empty.
     pub local_dir: PathBuf,
+    /// `XDG_DATA_HOME` of the daemon: its desktop trash is `<data_home>/Trash`,
+    /// never the one of whoever runs the tests.
+    pub data_home: PathBuf,
 }
 
 impl FsFixture {
@@ -1031,6 +1034,7 @@ pub fn fs_fixture() -> FsFixture {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::create_dir_all(&local_dir).unwrap();
     FsFixture {
+        data_home: tmp.path().join("data"),
         _tmp: tmp,
         config_dir,
         local_dir,
@@ -1050,6 +1054,7 @@ pub fn fs_fixture() -> FsFixture {
 /// - `AIR_DRIVE_DRIVE_BASE_URL` + `AIR_DRIVE_DRIVE_UPLOAD_BASE_URL` point at the mock
 /// - `AIR_DRIVE_TEST_BEARER_TOKEN=fake-test-token` bypasses OAuth
 /// - `AIR_DRIVE_TEST_ENGINE=http` swaps rclone for the in-process HTTP engine
+/// - `XDG_DATA_HOME=<fx.data_home>` keeps the desktop trash inside the fixture
 /// - `RUST_LOG=info` so test output captures useful diagnostics
 pub fn air_drive_cmd(fx: &FsFixture, mock: &DriveMock) -> StdCommand {
     let mut cmd = StdCommand::cargo_bin("air-drive").expect("cargo-built binary");
@@ -1064,6 +1069,7 @@ pub fn air_drive_cmd(fx: &FsFixture, mock: &DriveMock) -> StdCommand {
         .env("AIR_DRIVE_DRIVE_UPLOAD_BASE_URL", mock.upload_base_url())
         .env("AIR_DRIVE_TEST_BEARER_TOKEN", "fake-test-token")
         .env("AIR_DRIVE_TEST_ENGINE", "http")
+        .env("XDG_DATA_HOME", &fx.data_home)
         // Default to "exit cleanly after initial-sync" so simple
         // Command::output() tests don't hang on the continuous loop. Tests that
         // DO want the loop (DaemonProcess) clear this env override.
@@ -1097,9 +1103,9 @@ pub struct DaemonProcess {
 
 impl DaemonProcess {
     /// Spawn `air-drive --config-dir <fx> ... start <extra_args...>`. Returns once
-    /// the child is up. Doesn't perform a true readiness probe — callers that need
-    /// "the daemon is now listening" should poll the side-effect they care about
-    /// (file present on Drive, etc.) via [`wait_until`].
+    /// the daemon is ready, i.e. its control socket is up: the watcher is live and
+    /// the start-up scan is over, so a local change made from then on is an event.
+    /// Also returns when the daemon exits, or never gets that far.
     pub async fn spawn(fx: &FsFixture, mock: &DriveMock, extra_args: &[&str]) -> Self {
         let mut cmd: tokio::process::Command = air_drive_cmd(fx, mock).into();
         // The daemon must enter the continuous loop for continuous-sync tests, so we
@@ -1111,11 +1117,18 @@ impl DaemonProcess {
             cmd.arg(a);
         }
         cmd.kill_on_drop(true);
-        let child = cmd.spawn().expect("spawn air-drive start");
+        let socket = fx.config_dir.join("runtime/control.sock");
+        // Left behind by a daemon that was killed.
+        let _ = std::fs::remove_file(&socket);
+        let mut child = cmd.spawn().expect("spawn air-drive start");
         let pid = child.id().expect("child pid");
-        // Give the process a beat to clear its bootstrap (Db::open + Lock::acquire).
-        // 300 ms is empirically enough on a dev laptop; CI tweaks via env var.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !socket.exists()
+            && matches!(child.try_wait(), Ok(None))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         Self { child, pid }
     }
 

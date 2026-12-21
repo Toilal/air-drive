@@ -42,6 +42,15 @@ propagates to Drive), driven either by the next event's sweep or, on an
 otherwise quiet tree, by a small reaper task. This keeps "send to trash" on the
 prompt event-driven path instead of waiting for the safety-net reconcile.
 
+Because such a `Deleted` comes about a second late, the path may hold a new file by
+then. `apply_local` treats a deletion of a path that exists again, as the same kind
+of item, as an edit of it.
+
+A desktop trash can sit **inside** the synced folder: `.Trash` or `.Trash-<uid>` when
+that folder, or a folder below it, is the top of a filesystem, or the home trash when it
+contains `$XDG_DATA_HOME`. The watcher and the local tree walks skip it
+(`trash::is_in_trash`), and a move into it is a `Deleted`, not a `Renamed`.
+
 ### Remote side — changes.list + pageToken
 
 The `drive::changes` module polls the Drive
@@ -115,6 +124,36 @@ copy), matching the local deletion. If even that is refused (e.g. the file lives
 in a folder the user doesn't own), the dispatcher gives up gracefully: it marks
 the `sync_item` `skipped` so neither side re-syncs it and logs an actionable
 warning, rather than looping on a delete that can never succeed.
+
+## Deletions on Drive
+
+A file or folder trashed on Drive, permanently deleted, or no longer accessible
+becomes a `delete_local`. The dispatcher moves the local copy to the desktop trash
+([`trash`](architecture.md#module-layout-src)), or erases it, depending on
+[`[sync].local_deletes`](../user/configuration.md#sync--synchronisation-policy). It
+does not look at the content: edits not uploaded yet leave with the file, and are in
+the trash.
+
+- **The rows.** A *trashed* file keeps its `sync_item` as a tombstone (`trashed_at`),
+  so that a restore on Drive downloads it back to where Drive has it now. After a permanent
+  deletion or a loss of access, the row is dropped. A tombstone holds the path for its
+  own file only: another Drive item that lands there takes it.
+- **A folder** leaves in one move, and the filesystem reports nothing for what it
+  contains. The dispatcher settles the rows of the whole subtree at once
+  (`items::settle_deleted_subtree`): tombstones for its files, or no row at all. A row
+  left behind would look like a local deletion at the next start, and the file would be
+  trashed on Drive.
+- **Its children** may be reported too, before or after it. The reconciler applies a
+  whole batch of changes before the dispatcher picks an operation, and the pending
+  deletion of a folder takes the place of those below it (`runtime::next_op`), so the
+  trash holds one entry for the folder. What Drive moved out of the folder is moved
+  first, whatever the order of the changes.
+- **The echo** of the removal is dropped when the row is a tombstone or is gone, and
+  while a `delete_local` is pending for the item or a folder above it.
+- **When the trash cannot be used**, the item stays in place and the operation follows
+  the usual [retries](#failure-handling-and-back-off); the daemon never falls back to
+  erasing. If Drive reports the item as live again meanwhile, the pending deletion is
+  cancelled.
 
 ## Echo suppression
 

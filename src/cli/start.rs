@@ -174,6 +174,7 @@ pub async fn run(
         runtime_dir: paths.runtime().to_path_buf(),
         watch_ignore_patterns: cfg.watch.ignore_patterns.clone(),
         symlinks: cfg.watch.symlinks,
+        local_deletes: cfg.sync.local_deletes,
     };
 
     let cancel = CancellationToken::new();

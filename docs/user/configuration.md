@@ -111,6 +111,7 @@ The default `ignore_patterns` cover well-known editor/OS scratch files:
 | Key              | Type                          | Default   | Description                                                                 |
 | ---------------- | ----------------------------- | --------- | --------------------------------------------------------------------------- |
 | `remote_deletes` | `"trash"` \| `"permanent"`    | `"trash"` | How a deletion is propagated to Drive when you remove a synced file or folder locally. |
+| `local_deletes`  | `"trash"` \| `"permanent"`    | `"trash"` | What happens to the local copy when a synced file or folder is deleted on Drive. |
 
 When you delete a synced file locally, air-drive propagates the deletion to
 Drive. By default (`"trash"`) the remote object is moved to **Drive's trash**,
@@ -120,9 +121,24 @@ the remote object, bypassing the trash and reclaiming Drive storage immediately;
 this is **not recoverable**. The policy applies to both files and folders, and
 to both the `rclone` and native HTTP engines.
 
-> The reverse direction is unaffected: a file you trash *on Drive* is removed
-> locally but kept as a restorable tombstone regardless of this setting (see
-> [sync model](../dev/sync-model.md)).
+In the other direction, a file or folder deleted on Drive, or that you no longer
+have access to, leaves the synced folder. By default (`local_deletes = "trash"`)
+the local copy is moved to the **desktop trash**, including any edit not uploaded
+yet, and you can restore it from your file manager. A folder is a single entry in
+the trash, with everything it contained, files air-drive ignores included. A file
+you restore from the desktop trash is uploaded to Drive as a new file.
+
+The trash is the standard one of Linux desktops: `~/.local/share/Trash`, or
+`.Trash-<uid>` at the top of the filesystem when the synced folder is on another
+filesystem than your home. air-drive never empties it. If a file cannot be moved
+there (disk full, read-only trash), it stays in place, the reason is logged, and
+the deletion is retried; it shows as a pending deletion in `air-drive status`.
+
+Set `local_deletes = "permanent"` to **erase** the local copy instead, so that the
+trash does not use disk space; this is **not recoverable** locally.
+
+Whatever the setting, a file restored from Drive's trash comes back where Drive has
+it now (see [sync model](../dev/sync-model.md#deletions-on-drive)).
 
 ## Native Google Docs
 
@@ -177,4 +193,5 @@ symlinks = "skip"
 
 [sync]
 remote_deletes = "trash"
+local_deletes = "trash"
 ```

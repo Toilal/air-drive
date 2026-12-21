@@ -59,6 +59,9 @@ pub struct DaemonContext {
     pub watch_ignore_patterns: Vec<String>,
     /// How symlinks under the watched root are handled (from `[watch].symlinks`).
     pub symlinks: crate::config::SymlinkPolicy,
+    /// What happens to the local copy of something deleted on Drive (from
+    /// `[sync].local_deletes`).
+    pub local_deletes: crate::config::LocalDeleteMode,
 }
 
 /// How long a tombstone — a trashed file's row kept so a restore re-links instead
@@ -99,6 +102,10 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     // `subscribe` command forwards it so the desktop overlay refreshes emblems
     // live. Bounded; a lagging subscriber just gets a coalesced refresh.
     let (activity_tx, _) = tokio::sync::broadcast::channel::<()>(64);
+
+    // Held while a batch of remote changes is applied, so that the dispatcher sees
+    // all the operations of a batch or none.
+    let batch_gate = Arc::new(tokio::sync::Mutex::new(()));
 
     let (raw_tx, raw_rx) = mpsc::channel::<WatchEvent>(1024);
     let (debounced_tx, mut debounced_rx) = mpsc::channel::<WatchEvent>(1024);
@@ -196,6 +203,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
         let cancel_remote = cancel.clone();
         let in_flight_remote = in_flight.clone();
         let activity_remote = activity_tx.clone();
+        let batch_gate_remote = batch_gate.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -205,6 +213,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                         let Some(batch) = maybe else { return; };
                         let mut all_applied = true;
                         let mut any_applied = false;
+                        let applying = batch_gate_remote.lock().await;
                         for change in batch.changes {
                             match continuous::apply_remote(change, &db, mapping_id, &local_root, &in_flight_remote).await {
                                 Ok(()) => any_applied = true,
@@ -214,6 +223,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                                 }
                             }
                         }
+                        drop(applying);
                         if any_applied {
                             wake_remote.notify_one();
                             // Remote changes touched item states → refresh emblems.
@@ -246,6 +256,8 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
         let in_flight_dispatch = in_flight.clone();
         let pause_dispatch = pause_state.clone();
         let activity_dispatch = activity_tx.clone();
+        let local_deletes = ctx.local_deletes;
+        let batch_gate_dispatch = batch_gate.clone();
         tokio::spawn(async move {
             if let Err(e) = runtime::run(
                 db,
@@ -258,6 +270,8 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                 in_flight_dispatch,
                 pause_dispatch,
                 activity_dispatch,
+                local_deletes,
+                batch_gate_dispatch,
             )
             .await
             {

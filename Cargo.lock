@@ -37,6 +37,7 @@ version = "0.2.0"
 dependencies = [
  "assert_cmd",
  "async-trait",
+ "chrono",
  "clap",
  "directories",
  "dotenvy",

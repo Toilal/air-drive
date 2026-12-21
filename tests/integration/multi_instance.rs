@@ -9,7 +9,6 @@
 mod common;
 
 use std::process::Command;
-use std::time::Duration;
 
 use common::{DaemonProcess, DriveMock, FsFixture, air_drive_cmd, fs_fixture};
 
@@ -34,11 +33,6 @@ async fn second_start_exits_6_with_holder_pid() {
     // 1. First daemon — keeps running until shutdown.
     let daemon = DaemonProcess::spawn(&fx, &mock, &["--remote-poll-interval", "10"]).await;
     let holder_pid = daemon.pid();
-
-    // Give the first daemon a moment to grab the lock cleanly. `DaemonProcess`
-    // already sleeps 300 ms post-spawn, but a small extra pad on slow runners
-    // can't hurt.
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     // 2. Second start against the same config dir — must refuse with exit 6.
     let mut cmd = air_drive_cmd(&fx, &mock);
