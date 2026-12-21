@@ -3347,14 +3347,25 @@ async fn us2_17_conflict_follows_each_of_its_files() {
 
 /// The user settles the conflict by putting their version back.
 #[tokio::test]
-async fn us2_17_conflict_is_closed_when_the_copy_replaces_the_original() {
-    let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
-    let copy = s.open_conflict("a.txt").await;
-    s.release(Held::Paused);
-    s.nothing_waits().await;
-    s.rename(&copy, "a.txt");
-    s.wait_conflicts(&[]).await;
-    s.stop().await;
+async fn us2_17_conflict_is_closed_when_one_of_its_files_replaces_the_other() {
+    for original_over_copy in [false, true] {
+        let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
+        let copy = s.open_conflict("a.txt").await;
+        s.release(Held::Paused);
+        s.nothing_waits().await;
+        let (from, to, content) = if original_over_copy {
+            ("a.txt", copy.as_str(), b"theirs".to_vec())
+        } else {
+            (copy.as_str(), "a.txt", b"mine".to_vec())
+        };
+        s.rename(from, to);
+        s.wait_conflicts(&[]).await;
+        s.nothing_waits().await;
+        assert_eq!(s.fx.walk_local(), [(to.to_owned(), content)]);
+        let on_drive: Vec<_> = s.live().into_iter().map(|(path, ..)| path).collect();
+        assert_eq!(on_drive, [to]);
+        s.stop().await;
+    }
 }
 
 #[tokio::test]

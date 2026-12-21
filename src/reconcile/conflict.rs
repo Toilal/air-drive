@@ -23,10 +23,12 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::engine::staging::is_there;
 use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::conflicts;
 use crate::state::items::ItemId;
+use crate::state::ops::{self, Operation};
 
 /// Compute the conflict-renamed sibling for a local path:
 /// `doc.txt` → `doc.conflict-20260518T093000Z.txt`. Extension-less files get
@@ -98,17 +100,28 @@ pub async fn open_conflict(
     Ok(conflict_local)
 }
 
-/// Whether the rename of `from` to `to` is the one [`open_conflict`] made.
-pub async fn set_aside(db: &Db, from: &str, to: &str) -> Result<bool> {
-    Ok(conflicts::list_unresolved(db.connection())
+/// Whether the rename of `from`, the path of `item`, to `to` is the one [`open_conflict`]
+/// made. The user can make the same one later: `from` then holds nothing any more, while
+/// the version from Drive is there, or on its way, after the daemon's.
+pub async fn set_aside(
+    db: &Db,
+    local_root: &Path,
+    item: ItemId,
+    from: &str,
+    to: &str,
+) -> Result<bool> {
+    let is_recorded = conflicts::list_unresolved(db.connection())
         .await?
         .iter()
-        .any(|c| c.original_relative_path == from && c.conflict_relative_path == to))
+        .any(|c| c.original_relative_path == from && c.conflict_relative_path == to);
+    Ok(is_recorded
+        && (is_there(&local_root.join(from))
+            || ops::is_queued(db.connection(), item, Operation::Download).await?))
 }
 
 /// Watcher-driven cleanup: when either side of a `conflict_record` is deleted
-/// locally, by itself or with a folder above it, remove the record. Called from `apply_local` on Deleted events.
-/// Silent no-op when the path isn't part of any open conflict.
+/// locally, by itself or with a folder above it, remove the record. Called from
+/// `apply_local` on Deleted events. Silent no-op when the path isn't part of any open conflict.
 pub async fn cleanup_on_local_delete(db: &Db, relative_path: &str) -> Result<()> {
     let is_gone = |path: &str| {
         path.strip_prefix(relative_path)

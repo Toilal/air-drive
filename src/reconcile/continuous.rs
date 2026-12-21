@@ -139,7 +139,10 @@ pub async fn apply_local(
             let to_rel = strip_root(&to, local_root)?;
             let item = items::get_by_relative_path(db.connection(), mapping_id, &from_rel).await?;
             match item {
-                Some(item) if !conflict::set_aside(db, &from_rel, &to_rel).await? => {
+                Some(item)
+                    if !conflict::set_aside(db, local_root, item.id, &from_rel, &to_rel)
+                        .await? =>
+                {
                     renames::follow_local(db.connection(), item.id, &to_rel, unix_now()).await?;
                 }
                 _ => {

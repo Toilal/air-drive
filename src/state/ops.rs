@@ -490,6 +490,19 @@ pub async fn cancel_remote_delete_above(
     .map_err(Into::into)
 }
 
+/// Whether an operation of this kind is queued for an item.
+pub async fn is_queued(conn: &Connection, id: ItemId, op: Operation) -> Result<bool> {
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2)",
+            params![id.0, op.as_sql()],
+            |r| r.get(0),
+        )?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Whether an operation is still queued.
 pub async fn exists(conn: &Connection, id: OpId) -> Result<bool> {
     conn.call(move |c| {

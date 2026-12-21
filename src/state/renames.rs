@@ -421,15 +421,7 @@ pub async fn stays_out(conn: &Connection, item: &SyncItem, path: &str, now: i64)
 
 /// Whether the rename of this very item is waiting.
 pub async fn is_waiting(conn: &Connection, id: ItemId) -> Result<bool> {
-    conn.call(move |c| {
-        Ok(c.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2)",
-            params![id.0, Operation::RenameRemote.as_sql()],
-            |r| r.get(0),
-        )?)
-    })
-    .await
-    .map_err(Into::into)
+    ops::is_queued(conn, id, Operation::RenameRemote).await
 }
 
 /// Whether the folder at `path`, or one above it, is waiting.
