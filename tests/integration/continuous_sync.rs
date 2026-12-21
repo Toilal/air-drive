@@ -3497,6 +3497,47 @@ async fn us2_17_folder_moved_on_drive_into_what_is_moved_into_it_locally_stays_o
     }
 }
 
+/// When the folder a file is moved into on Drive is deleted locally.
+#[derive(Debug, Clone, Copy)]
+enum Deleted {
+    Before,
+    After,
+    /// So late that the move runs before the daemon sees it.
+    JustBeforeTheMoveRuns,
+}
+
+#[tokio::test]
+async fn us2_17_file_moved_on_drive_into_a_folder_deleted_locally_is_kept() {
+    for deleted in [
+        Deleted::Before,
+        Deleted::After,
+        Deleted::JustBeforeTheMoveRuns,
+    ] {
+        let s = Synced::start_held(&["g/", "g/h/", "g/y.txt", "x.txt"], Held::Paused).await;
+        s.wait_first_poll().await;
+        let delete = || std::fs::remove_dir_all(s.local("g")).unwrap();
+        if matches!(deleted, Deleted::Before) {
+            delete();
+            s.wait_queued("delete_remote", 3).await;
+        }
+        s.move_on_drive("x.txt", "g/h", "x.txt");
+        s.wait_queued("rename_local", 1).await;
+        if !matches!(deleted, Deleted::Before) {
+            delete();
+        }
+        if matches!(deleted, Deleted::After) {
+            s.wait_queued("delete_remote", 3).await;
+        }
+        s.release(Held::Paused);
+        s.converges(&[
+            ("g", "g", FOLDER),
+            ("g/h", "g/h", FOLDER),
+            ("g/h/x.txt", "x.txt", V0),
+        ])
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn us2_17_rename_into_a_new_folder_under_a_former_name_is_not_redirected() {
     for renamed in [Side::Local, Side::Drive] {

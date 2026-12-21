@@ -280,13 +280,18 @@ fn uploaded_fingerprint(remote: RemoteFile, size: i64, md5: String) -> (i64, Str
 ///
 /// - Deleted on Drive: its deletion takes the place of the deletion of anything below
 ///   it, and waits for the moves of what is below, whatever the order of the changes.
-/// - Deleted locally: its deletion waits for the renames queued before it.
+/// - Deleted locally: its deletion waits for the renames queued before it, and for what was
+///   moved into it on Drive to be moved there on disk, which cancels it.
 async fn next_op(db: &Db, now: i64) -> Result<Option<PendingOperation>> {
     let conn = db.connection();
     // The cap lets an operation go soon after the one it waits for is cancelled.
     let wait_for = |other: &PendingOperation| other.next_attempt_at.min(now + MAX_BACKOFF_SECS);
     while let Some(op) = ops::next_due(conn, now).await? {
-        match ops::remote_rename_before(conn, op.id, MAX_ATTEMPTS).await? {
+        let rename = match ops::remote_rename_before(conn, op.id, MAX_ATTEMPTS).await? {
+            None => ops::local_rename_into(conn, op.id, MAX_ATTEMPTS).await?,
+            some => some,
+        };
+        match rename {
             None => {}
             Some(rename) if rename.next_attempt_at <= now => return Ok(Some(rename)),
             Some(rename) => {
@@ -840,6 +845,8 @@ async fn path_on_disk(db: &Db, renamed: ops::RenamePayload) -> Result<String> {
 /// The disk can be ahead of the rows: with `is_settling`, a file or a folder that is not
 /// where its row tells is an error, for the rename or the deletion that explains it to be
 /// reported before the next attempt. Otherwise the rows alone are left to move.
+///
+/// A folder deleted locally comes back for what was moved into it on Drive.
 async fn rename_on_disk(
     db: &Db,
     local_root: &Path,
@@ -852,7 +859,12 @@ async fn rename_on_disk(
 
     let mut renamed = tokio::fs::rename(&old_local, &new_local).await;
     if is_not_found(&renamed) && is_there(&old_local) {
-        if is_settling && is_folder_missing(db, local_root, item.mapping_id, new_rel).await? {
+        let was_deleted =
+            ops::cancel_remote_delete_above(db.connection(), item.mapping_id, new_rel).await?;
+        if is_settling
+            && !was_deleted
+            && is_folder_missing(db, local_root, item.mapping_id, new_rel).await?
+        {
             return Err(Error::Mapping(format!(
                 "the folder of {} is gone",
                 new_local.display()
@@ -1261,6 +1273,35 @@ mod tests {
 
         ops::delete(q.db.connection(), folder).await.unwrap();
         assert_eq!(q.next(1 + MAX_BACKOFF_SECS).await, Some(child));
+    }
+
+    #[tokio::test]
+    async fn the_deletion_of_a_folder_waits_for_what_moves_into_it_from_elsewhere() {
+        for (moved, waits) in [("x.txt", true), ("g/y.txt", false)] {
+            let q = Queue::new().await;
+            let deletion = q.push("g/", Operation::DeleteRemote, 1).await;
+            q.push("g/h/", Operation::DeleteRemote, 100).await;
+            let rename = q.push(moved, Operation::RenameLocal, 5).await;
+            let payload = ops::encode_payload(&ops::RenamePayload {
+                new_relative_path: "g/h/z.txt".to_owned(),
+                folder_id: Some("g/h".to_owned()),
+            });
+            q.db.connection()
+                .call(move |c| {
+                    c.execute(
+                        "UPDATE pending_operation SET payload = ?1 WHERE id = ?2",
+                        rusqlite::params![payload, rename.0],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let first = (!waits).then_some(deletion);
+            assert_eq!(q.next(1).await, first, "{moved}");
+            if waits {
+                assert_eq!(q.next(5).await, Some(rename));
+            }
+        }
     }
 
     #[tokio::test]

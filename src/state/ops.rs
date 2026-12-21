@@ -368,6 +368,45 @@ pub async fn remote_rename_before(
     .map_err(Into::into)
 }
 
+/// The first pending `RenameLocal` that moves something from elsewhere into the folder
+/// `op` deletes on Drive, or below it: it would leave with the folder. Only those tried
+/// fewer than `max_attempts` times count.
+pub async fn local_rename_into(
+    conn: &Connection,
+    op: OpId,
+    max_attempts: i64,
+) -> Result<Option<PendingOperation>> {
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT o.id, o.sync_item_id, o.op, o.payload, o.attempts, o.next_attempt_at,
+                    o.last_error, o.enqueued_at
+             FROM pending_operation me
+             JOIN sync_item mine ON mine.id = me.sync_item_id
+             JOIN sync_item folder ON folder.mapping_id = mine.mapping_id
+              AND substr(folder.relative_path || '/', 1, length(mine.relative_path) + 1)
+                  = mine.relative_path || '/'
+             JOIN pending_operation o ON o.op = ?4 AND o.attempts < ?2
+              AND json_extract(o.payload, '$.folder_id') = folder.remote_id
+             JOIN sync_item i ON i.id = o.sync_item_id
+              AND substr(i.relative_path, 1, length(mine.relative_path) + 1)
+                  != mine.relative_path || '/'
+             WHERE me.id = ?1 AND me.op = ?3 AND mine.kind = 'dir'
+             ORDER BY o.next_attempt_at ASC, o.id ASC
+             LIMIT 1",
+            params![
+                op.0,
+                max_attempts,
+                Operation::DeleteRemote.as_sql(),
+                Operation::RenameLocal.as_sql()
+            ],
+            row_to_pending,
+        )
+        .optional()?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Whether `relative_path`, or a folder above it, has a pending `DeleteLocal`.
 pub async fn is_local_delete_pending(
     conn: &Connection,
@@ -424,6 +463,28 @@ pub async fn cancel_remote_delete(conn: &Connection, item: &SyncItem) -> Result<
             params![id.0, Operation::DeleteRemote.as_sql()],
         )?;
         Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Drop the pending `DeleteRemote` of each folder above `relative_path`. Returns whether
+/// there was any.
+pub async fn cancel_remote_delete_above(
+    conn: &Connection,
+    mapping_id: MappingId,
+    relative_path: &str,
+) -> Result<bool> {
+    let path = relative_path.to_owned();
+    conn.call(move |c| {
+        let dropped = c.execute(
+            "DELETE FROM pending_operation WHERE op = ?1 AND sync_item_id IN (
+                SELECT id FROM sync_item
+                WHERE mapping_id = ?2 AND kind = 'dir'
+                  AND substr(?3, 1, length(relative_path) + 1) = relative_path || '/')",
+            params![Operation::DeleteRemote.as_sql(), mapping_id.0, path],
+        )?;
+        Ok(dropped > 0)
     })
     .await
     .map_err(Into::into)
