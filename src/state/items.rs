@@ -10,6 +10,7 @@ use rusqlite::{OptionalExtension, params};
 use tokio_rusqlite::Connection;
 
 use crate::error::Result;
+use crate::state::conflicts;
 use crate::state::mapping::MappingId;
 
 /// Strongly-typed primary key for a [`SyncItem`] row.
@@ -256,7 +257,7 @@ pub async fn set_remote_id(conn: &Connection, id: ItemId, remote_id: &str) -> Re
     .map_err(Into::into)
 }
 
-/// Rewrite a sync item's `relative_path`.
+/// Rewrite a sync item's `relative_path`, and that of an open conflict it is part of.
 pub async fn set_relative_path(conn: &Connection, id: ItemId, new_path: &str) -> Result<()> {
     let new_path = new_path.to_owned();
     conn.call(move |c| {
@@ -273,6 +274,16 @@ pub async fn set_relative_path(conn: &Connection, id: ItemId, new_path: &str) ->
                AND relative_path = ?2",
             params![id.0, new_path],
         )?;
+        let moved: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT mapping_id, relative_path FROM sync_item WHERE id = ?1",
+                [id.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((mapping_id, old_path)) = moved {
+            conflicts::follow(&tx, MappingId(mapping_id), &old_path, &new_path)?;
+        }
         tx.execute(
             "UPDATE sync_item SET relative_path = ?1 WHERE id = ?2",
             params![new_path, id.0],
@@ -290,7 +301,7 @@ pub async fn set_relative_path(conn: &Connection, id: ItemId, new_path: &str) ->
 /// Used when a folder is renamed or moved on Drive: the filesystem `mv` relocates the
 /// whole subtree at once and emits no per-descendant events, so the daemon rewrites the
 /// rows itself (see [`crate::state::renames`] for the local renames). Each item keeps its
-/// `remote_id` — no re-upload.
+/// `remote_id` — no re-upload. The open conflicts follow.
 pub async fn rename_subtree(
     conn: &Connection,
     mapping_id: MappingId,
@@ -345,6 +356,7 @@ pub async fn rename_subtree(
                 params![new_path, id],
             )?;
         }
+        conflicts::follow(&tx, mapping_id, &old, &new)?;
         tx.commit()?;
         Ok(())
     })
@@ -834,7 +846,6 @@ mod tests {
 
     #[tokio::test]
     async fn settle_deleted_subtree_closes_the_conflicts_below() {
-        use crate::state::conflicts;
         let (_tmp, db, mapping_id) = open_temp_with_mapping().await;
         let conn = db.connection();
         for path in ["d/a.txt", "other.txt"] {
@@ -847,6 +858,21 @@ mod tests {
         let open = conflicts::list_unresolved(conn).await.unwrap();
         let paths: Vec<_> = open.iter().map(|c| &c.original_relative_path).collect();
         assert_eq!(paths, ["other.txt"]);
+    }
+
+    #[tokio::test]
+    async fn a_conflict_follows_the_rows() {
+        let (_tmp, db, mapping_id) = open_temp_with_mapping().await;
+        let conn = db.connection();
+        let id = insert(conn, &sample(mapping_id, "d/a")).await.unwrap();
+        conflicts::insert(conn, id, "d/a", "d/copy", 1)
+            .await
+            .unwrap();
+        rename_subtree(conn, mapping_id, "d", "e").await.unwrap();
+        set_relative_path(conn, id, "b").await.unwrap();
+        let open = conflicts::list_unresolved(conn).await.unwrap();
+        assert_eq!(open[0].original_relative_path, "b");
+        assert_eq!(open[0].conflict_relative_path, "e/copy");
     }
 
     #[tokio::test]

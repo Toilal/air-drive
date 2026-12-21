@@ -1,10 +1,11 @@
 //! `conflict_record` table — open conflicts surfaced by the status command.
 
-use rusqlite::params;
+use rusqlite::{Transaction, params};
 use tokio_rusqlite::Connection;
 
 use crate::error::Result;
 use crate::state::items::ItemId;
+use crate::state::mapping::MappingId;
 
 /// Strongly-typed primary key for a [`ConflictRecord`] row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +74,31 @@ pub async fn list_unresolved(conn: &Connection) -> Result<Vec<ConflictRecord>> {
     })
     .await
     .map_err(Into::into)
+}
+
+/// Give the files of the open conflicts their new path when `from` is renamed to `to`: one
+/// of them, or a folder above. A file renamed over the other one resolves the conflict.
+pub(super) fn follow(
+    tx: &Transaction<'_>,
+    mapping_id: MappingId,
+    from: &str,
+    to: &str,
+) -> rusqlite::Result<()> {
+    for path in ["original_relative_path", "conflict_relative_path"] {
+        tx.execute(
+            &format!(
+                "UPDATE conflict_record SET {path} = ?1 || substr({path}, length(?2) + 1)
+                 WHERE ({path} = ?2 OR substr({path}, 1, length(?3)) = ?3)
+                   AND sync_item_id IN (SELECT id FROM sync_item WHERE mapping_id = ?4)"
+            ),
+            params![to, from, format!("{from}/"), mapping_id.0],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM conflict_record WHERE original_relative_path = conflict_relative_path",
+        [],
+    )?;
+    Ok(())
 }
 
 /// Remove a resolved conflict.
@@ -165,5 +191,50 @@ mod tests {
             .map(|c| c.original_relative_path.as_str())
             .collect();
         assert_eq!(paths, vec!["b", "a"]);
+    }
+
+    /// The open conflict of `d/a` and `copy`, after renaming `from` to `to`.
+    async fn after_renaming(copy: &str, from: &str, to: &str) -> Option<(String, String)> {
+        let (_tmp, db, item_id) = open_temp_with_item().await;
+        let conn = db.connection();
+        insert(conn, item_id, "d/a", copy, 1).await.unwrap();
+        let (from, to) = (from.to_owned(), to.to_owned());
+        conn.call(move |c| {
+            let tx = c.transaction()?;
+            follow(&tx, MappingId(1), &from, &to)?;
+            Ok(tx.commit()?)
+        })
+        .await
+        .unwrap();
+        let open = list_unresolved(conn).await.unwrap().pop()?;
+        Some((open.original_relative_path, open.conflict_relative_path))
+    }
+
+    #[tokio::test]
+    async fn a_conflict_follows_its_files_and_the_folders_above() {
+        for (from, to, original, copy) in [
+            ("d", "é", "é/a", "é/a.copy"),
+            ("d", "d/d", "d/d/a", "d/d/a.copy"),
+            ("d/a", "b", "b", "d/a.copy"),
+            ("d/a.copy", "x/c", "d/a", "x/c"),
+            ("D", "e", "d/a", "d/a.copy"),
+            ("d/a.c", "e", "d/a", "d/a.copy"),
+        ] {
+            let open = after_renaming("d/a.copy", from, to).await.unwrap();
+            assert_eq!(open, (original.to_owned(), copy.to_owned()), "{from}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_in_another_folder_does_not_follow() {
+        let open = after_renaming("k/copy", "d", "e").await.unwrap();
+        assert_eq!(open, ("e/a".to_owned(), "k/copy".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_file_renamed_over_the_other_one_closes_the_conflict() {
+        for (from, to) in [("d/a.copy", "d/a"), ("d/a", "d/a.copy")] {
+            assert_eq!(after_renaming("d/a.copy", from, to).await, None, "{from}");
+        }
     }
 }

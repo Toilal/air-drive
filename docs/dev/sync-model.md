@@ -225,6 +225,27 @@ file. Two exceptions:
 An item renamed before it was ever uploaded is created under its new name. If the rename
 comes while it is being created, the `rename_remote` is queued once its Drive id is known.
 
+A `rename_local` can be queued before a local rename and run after it:
+
+- **It goes to the folder of its item on Drive**, found by its Drive id
+  (`runtime::path_on_disk`), whatever its path was when the operation was queued. A folder
+  renamed since, on either side, takes the renamed file along, and a new one under its
+  former name does not get it. The queued path is for a folder that has no row yet.
+- **It is dropped by a local rename of its own item**, which wins (`renames::follow_local`).
+- **It drops those queued before it for its item** (`ops::drop_older`): one that waits for a
+  retry would bring back an older name.
+- **It is not queued, or not run, when its item would go into itself**: the folder it was
+  moved into on Drive was moved into it locally. The local move wins, and a
+  `rename_remote` puts the item back on Drive (`renames::stays_out`). Drive refuses the
+  move of the other folder until then, so it is retried.
+- **It can run before the local rename is reported.** An item or a folder that is not on
+  disk where its row tells was just renamed or deleted: the operation creates nothing and
+  is retried (`runtime::rename_on_disk`). After `SETTLING_ATTEMPTS` failures, it goes on
+  with what is on disk.
+- **It brings back a folder deleted locally**, for the item moved into it on Drive to stay on
+  both sides. The `delete_remote` of the folder waits for it (`ops::local_rename_into`), and
+  is replaced by that of each other item the folder contained (`renames::bring_back`).
+
 The local version of a [conflict](#conflicts), which the daemon renames itself, does not
 take the row along: it is a new file, and the row stays with the Drive file.
 
@@ -373,6 +394,11 @@ A conflict is a file modified on **both** sides between syncs. When detected, th
 reconciler enqueues `mark_conflict` and records a row in `conflict_record` with
 the original path and a derived `conflict_relative_path` (a renamed sibling), so
 neither edit is lost. Conflicts are surfaced via `air-drive status`.
+
+The two paths **follow the renames** of either file, or of a folder above it, made locally
+or on Drive, in the transaction that moves the rows (`conflicts::follow`). The user settles
+a conflict by leaving a single file: it is closed when one of them is deleted, with its
+folder or not, or renamed over the other.
 
 Detection compares three fingerprints: the local file's **current** md5, the
 **last-synced** md5 (`sync_item`), and the **remote** md5. A conflict is opened

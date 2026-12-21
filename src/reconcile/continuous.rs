@@ -139,7 +139,10 @@ pub async fn apply_local(
             let to_rel = strip_root(&to, local_root)?;
             let item = items::get_by_relative_path(db.connection(), mapping_id, &from_rel).await?;
             match item {
-                Some(item) if !conflict::set_aside(db, &from_rel, &to_rel).await? => {
+                Some(item)
+                    if !conflict::set_aside(db, local_root, item.id, &from_rel, &to_rel)
+                        .await? =>
+                {
                     renames::follow_local(db.connection(), item.id, &to_rel, unix_now()).await?;
                 }
                 _ => {
@@ -427,17 +430,7 @@ pub async fn apply_remote(
                 // Known folder whose path changed on Drive → renamed or moved.
                 // Propagate locally; the descendants follow on disk and are
                 // rewritten in the DB by the dispatcher (no per-child events).
-                let payload = ops::encode_payload(&ops::RenamePayload {
-                    new_relative_path: rel.to_string(),
-                });
-                ops::enqueue(
-                    db.connection(),
-                    existing.id,
-                    Operation::RenameLocal,
-                    Some(&payload),
-                    unix_now(),
-                )
-                .await?;
+                enqueue_local_rename(db, &existing, &rel, &change.folders).await?;
             }
             Some(_) => { /* same path — echo of a folder we created; nothing to do */ }
         }
@@ -476,17 +469,7 @@ pub async fn apply_remote(
             }
             Some(existing) if existing.relative_path != rel => {
                 // The doc was renamed on Drive → rename the local shortcut to match.
-                let payload = ops::encode_payload(&ops::RenamePayload {
-                    new_relative_path: rel.to_string(),
-                });
-                ops::enqueue(
-                    db.connection(),
-                    existing.id,
-                    Operation::RenameLocal,
-                    Some(&payload),
-                    unix_now(),
-                )
-                .await?;
+                enqueue_local_rename(db, &existing, &rel, &change.folders).await?;
             }
             Some(_) => { /* unchanged (e.g. a content edit) — the pointer is stable */ }
         }
@@ -541,30 +524,11 @@ pub async fn apply_remote(
                         items::get_by_relative_path(db.connection(), mapping_id, old_parent).await?
                     && dir.remote_id.as_deref() == Some(parent_id.as_str())
                 {
-                    let payload = ops::encode_payload(&ops::RenamePayload {
-                        new_relative_path: new_parent.to_string(),
-                    });
-                    ops::enqueue(
-                        db.connection(),
-                        dir.id,
-                        Operation::RenameLocal,
-                        Some(&payload),
-                        unix_now(),
-                    )
-                    .await?;
+                    let above = change.folders.split_last().map_or(&[][..], |(_, f)| f);
+                    enqueue_local_rename(db, &dir, new_parent, above).await?;
                     return Ok(());
                 }
-                let payload = ops::encode_payload(&ops::RenamePayload {
-                    new_relative_path: rel.clone(),
-                });
-                ops::enqueue(
-                    db.connection(),
-                    item.id,
-                    Operation::RenameLocal,
-                    Some(&payload),
-                    unix_now(),
-                )
-                .await?;
+                enqueue_local_rename(db, &item, &rel, &change.folders).await?;
                 // Rename + content edit: also pull the new bytes. A pure rename
                 // (unchanged md5) skips the Download.
                 if item.md5.as_deref() != Some(remote_md5.as_str())
@@ -823,6 +787,31 @@ async fn enqueue_local_delete(db: &Db, item_id: ItemId, tombstone: bool) -> Resu
     Ok(())
 }
 
+/// Enqueue the move of an item to `path`, in the last of `folders` on Drive.
+async fn enqueue_local_rename(
+    db: &Db,
+    item: &SyncItem,
+    path: &str,
+    folders: &[FolderRef],
+) -> Result<()> {
+    if renames::stays_out(db.connection(), item, path, unix_now()).await? {
+        return Ok(());
+    }
+    let payload = ops::encode_payload(&ops::RenamePayload {
+        new_relative_path: path.to_owned(),
+        folder_id: folders.last().map(|folder| folder.id.clone()),
+    });
+    ops::enqueue(
+        db.connection(),
+        item.id,
+        Operation::RenameLocal,
+        Some(&payload),
+        unix_now(),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Enqueue a [`Operation::WriteShortcut`] for a native Google Doc, rendering the
 /// pointer body into the op payload so the dispatcher only has to write bytes.
 async fn enqueue_write_shortcut(db: &Db, item_id: ItemId, mime: &str, id: &str) -> Result<()> {
@@ -989,15 +978,18 @@ mod tests {
     #[tokio::test]
     async fn a_conflict_is_resolved_only_when_one_of_its_files_is_gone() {
         for (exists, conflicts_left) in [(true, 1), (false, 0)] {
-            for deleted in ["a.txt", "a.conflict.txt"] {
+            for deleted in ["a.txt", "k/copy.txt", "k"] {
                 let (tmp, db, mapping_id) = setup().await;
                 let id = insert_synced(&db, mapping_id, "a.txt", ItemKind::File).await;
                 let conn = db.connection();
-                crate::state::conflicts::insert(conn, id, "a.txt", "a.conflict.txt", 1)
+                crate::state::conflicts::insert(conn, id, "a.txt", "k/copy.txt", 1)
                     .await
                     .unwrap();
                 let file = tmp.path().join(deleted);
                 if exists {
+                    std::fs::create_dir(tmp.path().join("k")).unwrap();
+                }
+                if exists && deleted != "k" {
                     std::fs::write(&file, b"new").unwrap();
                 }
 

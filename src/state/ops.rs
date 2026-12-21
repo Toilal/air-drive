@@ -90,12 +90,16 @@ impl Operation {
 // type, and a mismatch is a compile error.
 // ---------------------------------------------------------------------------
 
-/// Payload for `RenameLocal`: the item's new path under the root. `RenameRemote` has none:
-/// it moves the Drive item to where its row is when it runs.
+/// Payload for `RenameLocal`: where Drive has the item. `RenameRemote` has none: it moves
+/// the Drive item to where its row is when it runs.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RenamePayload {
-    /// New `/`-separated relative path.
+    /// New `/`-separated relative path, when the operation was queued.
     pub new_relative_path: String,
+    /// Drive id of the folder it is in, which may be renamed before the operation runs.
+    /// `None` at the root.
+    #[serde(default)]
+    pub folder_id: Option<String>,
 }
 
 /// Payload for `DeleteLocal`: whether to keep a tombstone (a remote *trash*, so a
@@ -248,6 +252,20 @@ pub async fn mark_attempt(
     .map_err(Into::into)
 }
 
+/// Drop the operations of the same kind queued before `op` for its item.
+pub async fn drop_older(conn: &Connection, op: &PendingOperation) -> Result<()> {
+    let (id, item, kind) = (op.id, op.sync_item_id, op.op);
+    conn.call(move |c| {
+        c.execute(
+            "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2 AND id < ?3",
+            params![item.0, kind.as_sql(), id.0],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Move an operation's next attempt to `next_attempt_at` without counting one.
 pub async fn postpone(conn: &Connection, id: OpId, next_attempt_at: i64) -> Result<()> {
     conn.call(move |c| {
@@ -350,6 +368,45 @@ pub async fn remote_rename_before(
     .map_err(Into::into)
 }
 
+/// The first pending `RenameLocal` that moves something from elsewhere into the folder
+/// `op` deletes on Drive, or below it: it would leave with the folder. Only those tried
+/// fewer than `max_attempts` times count.
+pub async fn local_rename_into(
+    conn: &Connection,
+    op: OpId,
+    max_attempts: i64,
+) -> Result<Option<PendingOperation>> {
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT o.id, o.sync_item_id, o.op, o.payload, o.attempts, o.next_attempt_at,
+                    o.last_error, o.enqueued_at
+             FROM pending_operation me
+             JOIN sync_item mine ON mine.id = me.sync_item_id
+             JOIN sync_item folder ON folder.mapping_id = mine.mapping_id
+              AND substr(folder.relative_path || '/', 1, length(mine.relative_path) + 1)
+                  = mine.relative_path || '/'
+             JOIN pending_operation o ON o.op = ?4 AND o.attempts < ?2
+              AND json_extract(o.payload, '$.folder_id') = folder.remote_id
+             JOIN sync_item i ON i.id = o.sync_item_id
+              AND substr(i.relative_path, 1, length(mine.relative_path) + 1)
+                  != mine.relative_path || '/'
+             WHERE me.id = ?1 AND me.op = ?3 AND mine.kind = 'dir'
+             ORDER BY o.next_attempt_at ASC, o.id ASC
+             LIMIT 1",
+            params![
+                op.0,
+                max_attempts,
+                Operation::DeleteRemote.as_sql(),
+                Operation::RenameLocal.as_sql()
+            ],
+            row_to_pending,
+        )
+        .optional()?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Whether `relative_path`, or a folder above it, has a pending `DeleteLocal`.
 pub async fn is_local_delete_pending(
     conn: &Connection,
@@ -406,6 +463,19 @@ pub async fn cancel_remote_delete(conn: &Connection, item: &SyncItem) -> Result<
             params![id.0, Operation::DeleteRemote.as_sql()],
         )?;
         Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Whether an operation of this kind is queued for an item.
+pub async fn is_queued(conn: &Connection, id: ItemId, op: Operation) -> Result<bool> {
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2)",
+            params![id.0, op.as_sql()],
+            |r| r.get(0),
+        )?)
     })
     .await
     .map_err(Into::into)
