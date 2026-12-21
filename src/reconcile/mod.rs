@@ -27,6 +27,7 @@ use std::time::Duration;
 use globset::GlobSet;
 
 use crate::config::SymlinkPolicy;
+use crate::daemon::runtime::MAX_ATTEMPTS;
 use crate::drive::http::DriveHttp;
 use crate::drive::metadata;
 use crate::engine::{BulkDownload, BulkUpload, SyncEngine};
@@ -36,6 +37,7 @@ use crate::state::cursor;
 use crate::state::items::{self, ItemKind, ItemState, NewSyncItem, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops;
+use crate::state::renames;
 use crate::state::unix_now;
 use crate::watch::{LocalKind, WatchEvent, classify_local};
 
@@ -364,6 +366,30 @@ pub async fn initial(
 fn is_ignored(matcher: &GlobSet, rel_path: &str) -> bool {
     let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
     matcher.is_match(name)
+}
+
+/// Take up the local renames that had not reached Drive when the daemon stopped. Must run
+/// before anything looks up a path, [`startup_local_scan`] included.
+///
+/// Those queued by a version that left the rows at their former path are applied to the
+/// rows, unless the disk tells that they were undone since. Those given up are tried again.
+pub async fn resume_local_renames(db: &Db, mapping_id: MappingId, local_root: &Path) -> Result<()> {
+    let conn = db.connection();
+    let on_disk = |rel: &str| std::fs::symlink_metadata(local_root.join(rel)).is_ok();
+    for (op, id, to) in renames::queued_with_a_path(conn, mapping_id).await? {
+        if let Some(item) = items::get_by_id(conn, id).await?
+            && (on_disk(&to) || !on_disk(&item.relative_path))
+        {
+            renames::follow_local(conn, id, &to, unix_now()).await?;
+        }
+        // It keeps its rank, which the deletions of folders go by.
+        renames::forget_path(conn, op).await?;
+    }
+    let retried = renames::retry_given_up(conn, mapping_id, MAX_ATTEMPTS, unix_now()).await?;
+    if retried > 0 {
+        tracing::info!(retried, "trying again the local renames that were given up");
+    }
+    Ok(())
 }
 
 /// Replay local changes that occurred while the daemon was stopped: diff the

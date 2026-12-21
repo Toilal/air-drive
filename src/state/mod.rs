@@ -19,6 +19,7 @@ pub mod items;
 pub mod mapping;
 pub mod meta;
 pub mod ops;
+pub mod renames;
 pub mod schema;
 
 use std::path::Path;

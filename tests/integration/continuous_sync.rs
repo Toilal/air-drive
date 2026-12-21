@@ -2302,8 +2302,11 @@ async fn us2_14_folder_that_takes_the_place_of_a_deleted_one_is_synced() {
             ("d/x.txt", "d/x.txt", true),
             ("r/x.txt", "d/x.txt", false),
         ]);
-        let remote = s.remote();
-        assert!(kept.iter().all(|i| remote.contains(i)), "{remote:?}");
+        let reached = wait_until(T_LOCAL_TO_REMOTE, || async {
+            let remote = s.remote();
+            kept.iter().all(|i| remote.contains(i))
+        });
+        assert!(reached.await, "{:?}", s.remote());
         s.stop().await;
     }
 }
@@ -2344,6 +2347,503 @@ async fn us2_14_file_moved_out_of_a_deleted_folder_keeps_its_drive_id() {
         s.wait_remote(&kept).await;
         s.settle(&kept).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// what happens before a local rename has reached Drive
+// ---------------------------------------------------------------------------
+
+/// Why a local rename has not reached Drive yet.
+#[derive(Debug, Clone, Copy)]
+enum Held {
+    Paused,
+    Unreachable,
+    /// Paused, then retried after everything else.
+    Late,
+}
+
+const HELD: [Held; 3] = [Held::Paused, Held::Unreachable, Held::Late];
+
+/// What a file is on Drive: its path, the path it had at the start (`"new"` if it was not
+/// there) and its content, `None` for a folder.
+type Live<'a> = (&'a str, &'a str, Option<&'a [u8]>);
+
+const FOLDER: Option<&[u8]> = None;
+const V0: Option<&[u8]> = Some(b"v0");
+const V1: Option<&[u8]> = Some(b"v1");
+
+impl Synced {
+    async fn start_held(paths: &[&str], held: Held) -> Self {
+        let s = Self::start(paths).await;
+        match held {
+            Held::Paused | Held::Late => s.cli("pause"),
+            Held::Unreachable => s.mock.fail_next_n(usize::MAX),
+        }
+        s
+    }
+
+    fn release(&self, held: Held) {
+        match held {
+            Held::Paused => self.cli("resume"),
+            Held::Unreachable => self.mock.lift_failures(),
+            Held::Late => {
+                self.retry_renames_later();
+                self.cli("resume");
+            }
+        }
+    }
+
+    /// Rename, and wait until the daemon has seen it.
+    async fn rename_seen(&self, from: &str, to: &str) {
+        self.rename(from, to);
+        let seen = wait_until(T_LOCAL_TO_REMOTE, || async {
+            item_state(&self.fx, to).is_some()
+        });
+        assert!(seen.await, "{from} -> {to} should be seen");
+    }
+
+    async fn wait_row(&self, path: &str) {
+        let there = wait_until(T_REMOTE_TO_LOCAL, || async {
+            item_state(&self.fx, path).is_some()
+        });
+        assert!(there.await, "{path} should be known");
+    }
+
+    fn live(&self) -> Vec<(String, String, Option<Vec<u8>>)> {
+        let remote = self.remote();
+        let st = self.mock.state.lock().unwrap();
+        remote
+            .into_iter()
+            .filter(|(_, _, trashed)| !trashed)
+            .map(|(id, path, _)| {
+                let was = self.ids.iter().find(|(_, known)| **known == id);
+                let was = was.map_or("new", |(was, _)| was.as_str());
+                let file = &st.files[&id];
+                let content = (!file.is_folder()).then(|| file.content.clone());
+                (path, was.to_owned(), content)
+            })
+            .collect()
+    }
+
+    /// Wait until both sides hold exactly these, and check that they stay so and that
+    /// nothing else was uploaded. What is not there any more is in Drive's trash.
+    async fn converges(mut self, expected: &[Live<'_>]) {
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(path, was, content)| {
+                let content = content.map(<[u8]>::to_vec);
+                ((*path).to_owned(), (*was).to_owned(), content)
+            })
+            .collect();
+        let on_disk: Vec<_> = expected
+            .iter()
+            .filter_map(|(path, _, content)| Some((path.clone(), content.clone()?)))
+            .collect();
+        let settled = || self.live() == expected && self.fx.walk_local() == on_disk;
+        let reached = wait_until(T_REMOTE_TO_LOCAL, || async { settled() }).await;
+        assert!(reached, "{:?} != {expected:?}", self.live());
+        tokio::time::sleep(SETTLE).await;
+        assert!(settled(), "{:?} != {expected:?}", self.live());
+
+        let new_files = expected
+            .iter()
+            .filter(|(_, was, content)| was == "new" && content.is_some());
+        let uploads = self.mock.upload_count().await - self.uploads;
+        assert!(uploads <= new_files.count(), "{uploads} uploads");
+        for folder in expected.iter().filter(|(_, _, content)| content.is_none()) {
+            assert!(self.local(&folder.0).is_dir(), "{} is gone", folder.0);
+        }
+        let folders = std::fs::read_dir(&self.fx.local_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir() && e.file_name() != ".air-drive-partial")
+            .count();
+        let expected_folders = expected
+            .iter()
+            .filter(|(path, _, content)| content.is_none() && !path.contains('/'));
+        assert_eq!(folders, expected_folders.count(), "folders on disk");
+        self.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn us2_15_changes_in_a_folder_waiting_to_be_renamed_reach_the_same_folder() {
+    for held in HELD {
+        let s = Synced::start_held(&["d/", "d/a.txt"], held).await;
+        s.rename_seen("d", "e").await;
+        s.write("e/a.txt", b"v1");
+        s.write("e/new.txt", b"v0");
+        s.wait_row("e/new.txt").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        s.release(held);
+        s.converges(&[
+            ("e", "d", FOLDER),
+            ("e/a.txt", "d/a.txt", V1),
+            ("e/new.txt", "new", V0),
+        ])
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn us2_15_change_of_a_file_waiting_to_be_renamed_updates_it() {
+    for held in HELD {
+        let s = Synced::start_held(&["a.txt"], held).await;
+        s.rename_seen("a.txt", "b.txt").await;
+        s.write("b.txt", b"v1");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        s.release(held);
+        s.converges(&[("b.txt", "a.txt", V1)]).await;
+    }
+}
+
+/// The upload runs once the folder is renamed on disk, and before the daemon sees it.
+#[tokio::test]
+async fn us2_15_upload_queued_before_the_rename_of_its_folder_is_not_lost() {
+    let s = Synced::start_held(&["d/", "d/a.txt"], Held::Paused).await;
+    s.write("d/a.txt", b"v1");
+    s.wait_queued("upload", 1).await;
+    s.rename("d", "e");
+    s.release(Held::Paused);
+    s.converges(&[("e", "d", FOLDER), ("e/a.txt", "d/a.txt", V1)])
+        .await;
+}
+
+#[tokio::test]
+async fn us2_15_restart_keeps_what_waits_to_be_renamed() {
+    for held in HELD {
+        let mut s = Synced::start_held(&["d/", "d/a.txt", "x.txt"], held).await;
+        s.rename_seen("d", "e").await;
+        s.rename_seen("x.txt", "y.txt").await;
+        s.stop().await;
+        match held {
+            Held::Paused => {}
+            Held::Unreachable => s.mock.lift_failures(),
+            Held::Late => s.retry_renames_later(),
+        }
+        s.run().await;
+        s.converges(&[
+            ("e", "d", FOLDER),
+            ("e/a.txt", "d/a.txt", V0),
+            ("y.txt", "x.txt", V0),
+        ])
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn us2_15_new_folder_under_the_former_name_of_one_waiting_to_be_renamed() {
+    for held in HELD {
+        let s = Synced::start_held(&["d/", "d/a.txt"], held).await;
+        s.rename_seen("d", "e").await;
+        std::fs::create_dir(s.local("d")).unwrap();
+        s.write("d/new.txt", b"v0");
+        s.wait_row("d/new.txt").await;
+        s.release(held);
+        s.converges(&[
+            ("d", "new", FOLDER),
+            ("d/new.txt", "new", V0),
+            ("e", "d", FOLDER),
+            ("e/a.txt", "d/a.txt", V0),
+        ])
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn us2_15_item_deleted_while_it_waits_to_be_renamed_is_trashed() {
+    for held in HELD {
+        let mut s = Synced::start_held(&["d/", "d/a.txt", "x.txt"], held).await;
+        s.rename_seen("d", "e").await;
+        s.rename_seen("x.txt", "y.txt").await;
+        std::fs::remove_dir_all(s.local("e")).unwrap();
+        std::fs::remove_file(s.local("y.txt")).unwrap();
+        s.wait_queued("delete_remote", 3).await;
+        s.release(held);
+        let trashed = wait_until(T_LOCAL_TO_REMOTE, || async {
+            s.remote().len() == 3 && s.remote().iter().all(|(_, _, trashed)| *trashed)
+        });
+        assert!(trashed.await, "{:?}", s.remote());
+        tokio::time::sleep(SETTLE).await;
+        assert!(s.live().is_empty());
+        s.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn us2_15_new_folder_renamed_before_it_is_created_on_drive() {
+    for held in HELD {
+        let s = Synced::start_held(&["a.txt", "gone.txt"], held).await;
+        std::fs::create_dir(s.local("d")).unwrap();
+        s.write("d/new.txt", b"v0");
+        s.wait_row("d/new.txt").await;
+        s.rename_seen("d", "e").await;
+        s.rename_seen("a.txt", "e/a.txt").await;
+        std::fs::create_dir(s.local("x")).unwrap();
+        s.wait_row("x").await;
+        s.rename_seen("gone.txt", "x/gone.txt").await;
+        s.move_out("x");
+        s.wait_queued("delete_remote", 1).await;
+        s.release(held);
+        s.converges(&[
+            ("e", "new", FOLDER),
+            ("e/a.txt", "a.txt", V0),
+            ("e/new.txt", "new", V0),
+        ])
+        .await;
+    }
+}
+
+/// `x.txt` was in both folders.
+#[tokio::test]
+async fn us2_15_folder_renamed_to_the_name_of_a_deleted_one() {
+    for held in HELD {
+        let s = Synced::start_held(&["d/", "d/x.txt", "d/y.txt", "r/", "r/x.txt"], held).await;
+        s.move_out("d");
+        s.wait_queued("delete_remote", 1).await;
+        s.rename("r", "d");
+        s.wait_queued("rename_remote", 1).await;
+        s.write("d/x.txt", b"v1");
+        s.write("d/y.txt", b"v0");
+        s.wait_row("d/y.txt").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        s.release(held);
+        s.converges(&[
+            ("d", "r", FOLDER),
+            ("d/x.txt", "r/x.txt", V1),
+            ("d/y.txt", "new", V0),
+        ])
+        .await;
+    }
+}
+
+/// The rename queued last must not change the order.
+#[tokio::test]
+async fn us2_15_file_renamed_twice_out_of_a_deleted_folder_is_kept() {
+    for held in HELD {
+        let s = Synced::start_held(&["d/", "d/a.txt"], held).await;
+        s.rename_seen("d/a.txt", "a.txt").await;
+        s.move_out("d");
+        s.wait_queued("delete_remote", 1).await;
+        s.rename_seen("a.txt", "b.txt").await;
+        s.release(held);
+        s.converges(&[("b.txt", "d/a.txt", V0)]).await;
+    }
+}
+
+#[tokio::test]
+async fn us2_15_former_name_given_back_before_the_rename_reaches_drive() {
+    for held in HELD {
+        let s = Synced::start_held(&["a.txt"], held).await;
+        s.rename_seen("a.txt", "b.txt").await;
+        s.rename_seen("b.txt", "a.txt").await;
+        s.release(held);
+        s.converges(&[("a.txt", "a.txt", V0)]).await;
+    }
+}
+
+#[tokio::test]
+async fn us2_15_file_and_its_folder_renamed_before_drive_is_reached() {
+    for held in HELD {
+        let s = Synced::start_held(&["d/", "d/a.txt"], held).await;
+        s.rename_seen("d/a.txt", "d/b.txt").await;
+        s.rename_seen("d", "e").await;
+        s.wait_row("e/b.txt").await;
+        s.release(held);
+        s.converges(&[("e", "d", FOLDER), ("e/b.txt", "d/a.txt", V0)])
+            .await;
+    }
+}
+
+impl Synced {
+    /// Give a Drive file a new content, as another client would.
+    fn edit_on_drive(&self, was: &str, content: &[u8]) {
+        let mut st = self.mock.state.lock().unwrap();
+        let file = st.files.get_mut(&self.ids[was]).unwrap();
+        file.content = content.to_vec();
+        file.md5 = common::hex_md5(content);
+        self.report(&mut st, &self.ids[was]);
+    }
+
+    /// Have `changes.list` report the file again, last.
+    fn report(&self, st: &mut common::DriveState, id: &str) {
+        st.change_log.push(ChangeEntry {
+            file_id: id.to_owned(),
+            removed: false,
+        });
+    }
+}
+
+/// Drive reports the file created in a new folder before the folder itself.
+#[tokio::test]
+async fn us2_15_changes_on_drive_go_to_the_folder_waiting_to_be_renamed() {
+    let s = Synced::start_held(&["d/", "d/sub/", "d/a.txt", "d/sub/b.txt"], Held::Paused).await;
+    s.rename_seen("d", "e").await;
+    s.edit_on_drive("d/a.txt", b"v1");
+    s.edit_on_drive("d/sub/b.txt", b"v1");
+    s.mock.insert_file(Some(&s.ids["d"]), "new.txt", b"v0");
+    {
+        let mut st = s.mock.state.lock().unwrap();
+        let folder = st.insert_folder(Some(&s.ids["d"]), "more");
+        st.change_log.pop();
+        st.insert_file(Some(&folder), "c.txt", b"v0".to_vec());
+        s.report(&mut st, &folder);
+    }
+    s.wait_row("e/more/c.txt").await;
+    let imported = |path: &str| {
+        with_state_db(&s.fx, |c| {
+            c.query_row(
+                "SELECT id || ' ' || remote_id FROM sync_item WHERE relative_path = ?1",
+                [path],
+                |r| r.get::<_, String>(0),
+            )
+        })
+        .unwrap()
+    };
+    let before = imported("e/new.txt");
+    s.release(Held::Paused);
+    s.wait_queued("rename_remote", 0).await;
+    assert_eq!(imported("e/new.txt"), before);
+    s.converges(&[
+        ("e", "d", FOLDER),
+        ("e/a.txt", "d/a.txt", V1),
+        ("e/more", "new", FOLDER),
+        ("e/more/c.txt", "new", V0),
+        ("e/new.txt", "new", V0),
+        ("e/sub", "d/sub", FOLDER),
+        ("e/sub/b.txt", "d/sub/b.txt", V1),
+    ])
+    .await;
+}
+
+/// The poller already knows the folder under its former name, and Drive reports the file
+/// before the folder.
+#[tokio::test]
+async fn us2_15_change_on_drive_reported_with_the_rename_of_its_folder() {
+    let s = Synced::start(&["d/", "d/a.txt"]).await;
+    let first_poll = wait_until(T_REMOTE_TO_LOCAL, || async {
+        with_state_db(&s.fx, |c| {
+            c.query_row(
+                "SELECT page_token != '0' FROM drive_change_cursor",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap()
+    });
+    assert!(first_poll.await);
+    s.edit_on_drive("d/a.txt", b"v1");
+    s.rename("d", "e");
+    s.converges(&[("e", "d", FOLDER), ("e/a.txt", "d/a.txt", V1)])
+        .await;
+}
+
+#[tokio::test]
+async fn us2_15_file_renamed_over_a_synced_one_replaces_it_on_drive() {
+    for held in [None].into_iter().chain(HELD.map(Some)) {
+        let paths = ["a.txt", "b.txt"];
+        let s = match held {
+            None => Synced::start(&paths).await,
+            Some(held) => Synced::start_held(&paths, held).await,
+        };
+        let replaced = s.ids["b.txt"].clone();
+        s.write("a.txt", b"v1");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        s.rename("a.txt", "b.txt");
+        if let Some(held) = held {
+            s.wait_queued("delete_remote", 1).await;
+            s.release(held);
+        }
+        let state = s.mock.state.clone();
+        s.converges(&[("b.txt", "a.txt", V1)]).await;
+        assert!(state.lock().unwrap().files[&replaced].trashed);
+    }
+}
+
+#[tokio::test]
+async fn us2_15_file_saved_through_a_new_one_keeps_its_drive_id() {
+    let s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    s.write("new.tmpfile", b"v1");
+    s.wait_row("new.tmpfile").await;
+    s.rename("new.tmpfile", "a.txt");
+    s.wait_queued("upload", 1).await;
+    s.release(Held::Paused);
+    s.converges(&[("a.txt", "a.txt", V1)]).await;
+}
+
+/// The queue as an earlier version left it: the row at its former path, and the new one
+/// in the operation.
+#[tokio::test]
+async fn us2_15_renames_queued_by_an_earlier_version_are_carried_out() {
+    let mut s = Synced::start(&["d/", "d/a.txt", "x.txt", "undone.txt"]).await;
+    s.stop().await;
+    s.rename("d", "e");
+    s.write("e/a.txt", b"v1");
+    s.rename("x.txt", "y.txt");
+    with_state_db(&s.fx, |c| {
+        c.execute_batch(
+            "INSERT INTO sync_item
+                (mapping_id, relative_path, kind, last_synced_at, state)
+             VALUES (1, 'e/a.txt', 'file', 0, 'pending_local');
+             INSERT INTO pending_operation
+                (sync_item_id, op, payload, next_attempt_at, enqueued_at)
+             SELECT id, 'upload', NULL, 0, 0 FROM sync_item WHERE relative_path = 'e/a.txt'
+             UNION ALL
+             SELECT i.id, 'rename_remote', json_object('new_relative_path', r.column2), 0, 0
+             FROM (VALUES ('d', 'e'), ('x.txt', 'y.txt'), ('undone.txt', 'no.txt')) r
+             JOIN sync_item i ON i.relative_path = r.column1;",
+        )
+    })
+    .unwrap();
+    s.run().await;
+    s.converges(&[
+        ("e", "d", FOLDER),
+        ("e/a.txt", "d/a.txt", V1),
+        ("undone.txt", "undone.txt", V0),
+        ("y.txt", "x.txt", V0),
+    ])
+    .await;
+}
+
+/// The operation reads its path just before the folder is renamed again, or deleted.
+#[tokio::test]
+async fn us2_15_rename_into_a_folder_gone_since_does_not_create_it() {
+    let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    s.stop().await;
+    std::fs::remove_file(s.local("a.txt")).unwrap();
+    with_state_db(&s.fx, |c| {
+        c.execute_batch(
+            "UPDATE sync_item SET relative_path = 'gone/a.txt' WHERE relative_path = 'a.txt';
+             INSERT INTO pending_operation (sync_item_id, op, next_attempt_at, enqueued_at)
+             SELECT id, 'rename_remote', 0, 0 FROM sync_item WHERE remote_id IS NOT NULL;",
+        )
+    })
+    .unwrap();
+    s.run().await;
+    let trashed = wait_until(T_LOCAL_TO_REMOTE, || async {
+        s.remote() == [(s.ids["a.txt"].clone(), "a.txt".to_owned(), true)]
+    });
+    assert!(trashed.await, "{:?}", s.remote());
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn us2_15_rename_given_up_is_tried_again_at_start_up() {
+    let mut s = Synced::start_held(&["a.txt", "b.txt", "c.txt"], Held::Paused).await;
+    s.rename_seen("a.txt", "z.txt").await;
+    s.rename("b.txt", "c.txt");
+    s.wait_queued("delete_remote", 1).await;
+    s.stop().await;
+    with_state_db(&s.fx, |c| {
+        c.execute(
+            "UPDATE pending_operation SET attempts = 11, next_attempt_at = 32503680000",
+            [],
+        )
+    })
+    .unwrap();
+    s.run().await;
+    s.converges(&[("c.txt", "b.txt", V0), ("z.txt", "a.txt", V0)])
+        .await;
 }
 
 // ---------------------------------------------------------------------------

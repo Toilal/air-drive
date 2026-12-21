@@ -1,0 +1,905 @@
+//! Local renames on their way to Drive.
+//!
+//! The rows take their new path as soon as a local rename is seen, in the transaction
+//! that queues its [`Operation::RenameRemote`]. While that operation is queued, the item
+//! is *waiting*: Drive still has it under its former name, so its row and Drive are
+//! matched by Drive id, never by path.
+
+use std::collections::HashSet;
+
+use rusqlite::{OptionalExtension, Transaction, params};
+use tokio_rusqlite::Connection;
+
+use crate::engine::staging::PARTIAL_DIR;
+use crate::error::Result;
+use crate::state::items::{ItemId, ItemKind, ItemState, SyncItem, row_to_item};
+use crate::state::mapping::MappingId;
+use crate::state::ops::{self, OpId, Operation};
+
+const ITEM: &str = "SELECT id, mapping_id, relative_path, kind, remote_id, size, md5, local_inode,
+                           last_synced_at, state, trashed_at FROM sync_item";
+
+/// A path no synced item can have, for the row of an item that has none any more.
+fn path_apart(use_: &str, item: &SyncItem) -> String {
+    let name = item.relative_path.rsplit('/').next().unwrap_or_default();
+    format!("{PARTIAL_DIR}/{use_}/{}/{name}", item.id.0)
+}
+
+/// Whether something else was renamed over `item`, whose deletion on Drive is queued.
+pub fn is_replaced(item: &SyncItem) -> bool {
+    item.relative_path
+        .strip_prefix(PARTIAL_DIR)
+        .is_some_and(|rest| rest.starts_with("/replaced/"))
+}
+
+/// Move the row of an item renamed locally to `to`, with the rows below it, and queue
+/// what tells Drive: a [`Operation::RenameRemote`], or its creation when it is not there.
+/// A file is also queued for upload, as its content may have changed around the rename.
+///
+/// A row already at a new path gives way (see [`make_room`]).
+pub async fn follow_local(conn: &Connection, id: ItemId, to: &str, now: i64) -> Result<()> {
+    let to = to.to_owned();
+    conn.call(move |c| {
+        let tx = c.transaction()?;
+        follow(&tx, id, &to, now)?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+fn follow(tx: &Transaction<'_>, id: ItemId, to: &str, now: i64) -> rusqlite::Result<()> {
+    let Some(item) = tx
+        .query_row(&format!("{ITEM} WHERE id = ?1"), [id.0], row_to_item)
+        .optional()?
+    else {
+        return Ok(());
+    };
+    if save_over(tx, &item, to, now)? {
+        return Ok(());
+    }
+    let from = &item.relative_path;
+    let moved = subtree(tx, item.mapping_id, from)?;
+    // The former and the new paths overlap when a folder moves into its former self.
+    for row in &moved {
+        set_path(tx, row, &path_apart("moving", row))?;
+    }
+    for row in &moved {
+        let path = format!("{to}{}", &row.relative_path[from.len()..]);
+        if make_room(tx, row, &path, row.id == id, now)? {
+            set_path(tx, row, &path)?;
+        } else {
+            delete(tx, row)?;
+        }
+    }
+
+    if item.remote_id.is_some() && item.trashed_at.is_none() {
+        // The first one keeps its rank, which the deletions of folders go by, and may be
+        // running with the former path. The new one brings the last path.
+        tx.execute(
+            "DELETE FROM pending_operation
+             WHERE sync_item_id = ?1 AND op = ?2 AND id > (
+                SELECT MIN(id) FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2)",
+            params![id.0, Operation::RenameRemote.as_sql()],
+        )?;
+        ops::insert(tx, id, Operation::RenameRemote, None, now)?;
+    } else if item.kind == ItemKind::Dir {
+        ops::insert(tx, id, Operation::CreateDirRemote, None, now)?;
+    }
+    if item.kind == ItemKind::File && item.state != ItemState::Skipped {
+        ops::insert(tx, id, Operation::Upload, None, now)?;
+    }
+    Ok(())
+}
+
+/// Many programs save a file by writing a new one, then renaming it over the first. Unless
+/// the new one is on Drive already, its content goes to the Drive file it replaces, which
+/// keeps its id. `false` when `item` renamed to `path` is something else.
+fn save_over(
+    tx: &Transaction<'_>,
+    item: &SyncItem,
+    path: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let is_file = |i: &SyncItem| i.kind == ItemKind::File && i.trashed_at.is_none();
+    if !is_file(item) || item.remote_id.is_some() {
+        return Ok(false);
+    }
+    let Some(saved) = item_at(tx, item.mapping_id, path)?.filter(|there| {
+        is_file(there)
+            && there.remote_id.is_some()
+            && !there.is_import_pending()
+            && there.state != ItemState::Skipped
+    }) else {
+        return Ok(false);
+    };
+    delete(tx, item)?;
+    tx.execute(
+        "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2",
+        params![saved.id.0, Operation::DeleteRemote.as_sql()],
+    )?;
+    ops::insert(tx, saved.id, Operation::Upload, None, now)?;
+    Ok(true)
+}
+
+/// Clear `path` for the row of `moved`. `false` when the row there stays instead:
+///
+/// - a file just imported from Drive keeps its row when a folder is renamed onto its own;
+/// - a tombstone only holds a path nothing else wants;
+/// - anything else was replaced on disk: it is deleted on Drive, by its id, and its
+///   queued upload goes to the moved file.
+fn make_room(
+    tx: &Transaction<'_>,
+    moved: &SyncItem,
+    path: &str,
+    is_renamed_item: bool,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let Some(there) = item_at(tx, moved.mapping_id, path)? else {
+        return Ok(true);
+    };
+    if there.trashed_at.is_some() {
+        delete(tx, &there)?;
+        return Ok(true);
+    }
+    let same_file = there.remote_id.is_some() && there.remote_id == moved.remote_id;
+    let stays = moved.trashed_at.is_some() || there.is_import_pending() || same_file;
+    if stays && !is_renamed_item {
+        return Ok(false);
+    }
+    if there.is_import_pending() || same_file {
+        delete(tx, &there)?;
+        return Ok(true);
+    }
+    if moved.kind == ItemKind::File && has_op(tx, &there, Operation::Upload)? {
+        ops::insert(tx, moved.id, Operation::Upload, None, now)?;
+    }
+    replace(tx, &there, now)?;
+    Ok(true)
+}
+
+/// Set the row of a replaced item apart, until its deletion has reached Drive. It is
+/// marked as trashed, since nothing is left of it on disk. What a folder contained leaves
+/// Drive with it, but what waits to be moved into it there is deleted by itself.
+fn replace(tx: &Transaction<'_>, item: &SyncItem, now: i64) -> rusqlite::Result<()> {
+    if item.kind == ItemKind::Dir && item.remote_id.is_some() {
+        let (inside, elsewhere) = by_place(tx, item)?;
+        for row in elsewhere {
+            replace(tx, &row, now)?;
+        }
+        for row in inside {
+            if row.id != item.id && !row.is_import_pending() {
+                delete(tx, &row)?;
+            }
+        }
+    }
+    set_path(tx, item, &path_apart("replaced", item))?;
+    tx.execute(
+        "UPDATE sync_item SET trashed_at = ?1 WHERE id = ?2",
+        params![now, item.id.0],
+    )?;
+    tx.execute(
+        "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op != ?2",
+        params![item.id.0, Operation::DeleteRemote.as_sql()],
+    )?;
+    if !has_op(tx, item, Operation::DeleteRemote)? {
+        ops::insert(tx, item.id, Operation::DeleteRemote, None, now)?;
+    }
+    Ok(())
+}
+
+fn item_at(
+    tx: &Transaction<'_>,
+    mapping_id: MappingId,
+    path: &str,
+) -> rusqlite::Result<Option<SyncItem>> {
+    tx.query_row(
+        &format!("{ITEM} WHERE mapping_id = ?1 AND relative_path = ?2"),
+        params![mapping_id.0, path],
+        row_to_item,
+    )
+    .optional()
+}
+
+/// The row at `path` and those below it, parents first.
+fn subtree(
+    tx: &Transaction<'_>,
+    mapping_id: MappingId,
+    path: &str,
+) -> rusqlite::Result<Vec<SyncItem>> {
+    tx.prepare(&format!(
+        "{ITEM} WHERE mapping_id = ?1
+                  AND (relative_path = ?2 OR substr(relative_path, 1, length(?3)) = ?3)
+         ORDER BY relative_path"
+    ))?
+    .query_map(params![mapping_id.0, path, format!("{path}/")], row_to_item)?
+    .collect()
+}
+
+/// The rows on Drive at or below `folder`: those Drive has in it, and the topmost of those
+/// it has elsewhere, as they wait to be moved there.
+fn by_place(
+    tx: &Transaction<'_>,
+    folder: &SyncItem,
+) -> rusqlite::Result<(Vec<SyncItem>, Vec<SyncItem>)> {
+    let (mut inside, mut elsewhere) = (Vec::new(), Vec::<SyncItem>::new());
+    for row in subtree(tx, folder.mapping_id, &folder.relative_path)? {
+        let below_one = |above: &SyncItem| {
+            row.relative_path
+                .strip_prefix(&above.relative_path)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if row.remote_id.is_none() || elsewhere.iter().any(below_one) {
+            continue;
+        }
+        if row.id != folder.id && has_op(tx, &row, Operation::RenameRemote)? {
+            elsewhere.push(row);
+        } else {
+            inside.push(row);
+        }
+    }
+    Ok((inside, elsewhere))
+}
+
+fn set_path(tx: &Transaction<'_>, item: &SyncItem, path: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE sync_item SET relative_path = ?1 WHERE id = ?2",
+        params![path, item.id.0],
+    )?;
+    Ok(())
+}
+
+fn delete(tx: &Transaction<'_>, item: &SyncItem) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM sync_item WHERE id = ?1", [item.id.0])?;
+    Ok(())
+}
+
+fn has_op(tx: &Transaction<'_>, item: &SyncItem, op: Operation) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2)",
+        params![item.id.0, op.as_sql()],
+        |r| r.get(0),
+    )
+}
+
+/// The item and, for a folder, the rows of what Drive has in it: what leaves with it.
+pub async fn on_drive_in(conn: &Connection, id: ItemId) -> Result<Vec<ItemId>> {
+    conn.call(move |c| {
+        let tx = c.transaction()?;
+        let item = tx
+            .query_row(&format!("{ITEM} WHERE id = ?1"), [id.0], row_to_item)
+            .optional()?;
+        let inside = match item {
+            Some(item) => by_place(&tx, &item)?.0,
+            None => Vec::new(),
+        };
+        Ok(inside.into_iter().map(|row| row.id).collect())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Drop these rows with their operations. Returns their paths, parents first.
+pub async fn forget(conn: &Connection, ids: Vec<ItemId>) -> Result<Vec<String>> {
+    conn.call(move |c| {
+        let tx = c.transaction()?;
+        let mut paths = Vec::new();
+        for id in ids {
+            let path: Option<String> = tx
+                .query_row(
+                    "DELETE FROM sync_item WHERE id = ?1 RETURNING relative_path",
+                    [id.0],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            paths.extend(path);
+        }
+        tx.commit()?;
+        paths.sort();
+        Ok(paths)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// The rows below `path` that are not on Drive.
+pub async fn never_sent_in(
+    conn: &Connection,
+    mapping_id: MappingId,
+    path: &str,
+) -> Result<Vec<SyncItem>> {
+    let path = path.to_owned();
+    conn.call(move |c| {
+        let tx = c.transaction()?;
+        let mut rows = subtree(&tx, mapping_id, &path)?;
+        rows.retain(|row| row.relative_path != path && row.remote_id.is_none());
+        Ok(rows)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Drop the row of an item deleted before it was on Drive, with those of what a folder
+/// contained. What was moved there from elsewhere on Drive is to be deleted there.
+pub async fn drop_never_sent(conn: &Connection, id: ItemId, now: i64) -> Result<()> {
+    conn.call(move |c| {
+        let tx = c.transaction()?;
+        let item = tx
+            .query_row(&format!("{ITEM} WHERE id = ?1"), [id.0], row_to_item)
+            .optional()?;
+        if let Some(item) = item {
+            let (inside, elsewhere) = by_place(&tx, &item)?;
+            for row in inside.into_iter().chain(elsewhere) {
+                let is_there = row.trashed_at.is_none() && !row.is_import_pending();
+                if is_there && !has_op(&tx, &row, Operation::DeleteRemote)? {
+                    ops::insert(&tx, row.id, Operation::DeleteRemote, None, now)?;
+                }
+            }
+            for row in subtree(&tx, item.mapping_id, &item.relative_path)? {
+                if row.remote_id.is_none() {
+                    delete(&tx, &row)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Record the Drive id of an item created there under `sent_path`. A rename seen since
+/// is queued, as the item was not on Drive to be renamed.
+pub async fn link_remote(
+    conn: &Connection,
+    id: ItemId,
+    remote_id: &str,
+    sent_path: &str,
+    now: i64,
+) -> Result<()> {
+    let (remote_id, sent_path) = (remote_id.to_owned(), sent_path.to_owned());
+    conn.call(move |c| {
+        let tx = c.transaction()?;
+        tx.execute(
+            "UPDATE sync_item SET remote_id = ?1 WHERE id = ?2",
+            params![remote_id, id.0],
+        )?;
+        let item = tx
+            .query_row(&format!("{ITEM} WHERE id = ?1"), [id.0], row_to_item)
+            .optional()?;
+        if let Some(item) = item
+            && item.relative_path != sent_path
+            && !is_replaced(&item)
+            && !has_op(&tx, &item, Operation::RenameRemote)?
+        {
+            ops::insert(&tx, id, Operation::RenameRemote, None, now)?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Whether the rename of this very item is waiting.
+pub async fn is_waiting(conn: &Connection, id: ItemId) -> Result<bool> {
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2)",
+            params![id.0, Operation::RenameRemote.as_sql()],
+            |r| r.get(0),
+        )?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Whether the folder at `path`, or one above it, is waiting.
+pub async fn is_waiting_at_or_above(
+    conn: &Connection,
+    mapping_id: MappingId,
+    path: &str,
+) -> Result<bool> {
+    let below = format!("{path}/");
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+                WHERE o.op = ?1 AND i.mapping_id = ?2
+                  AND substr(?3, 1, length(i.relative_path) + 1) = i.relative_path || '/')",
+            params![Operation::RenameRemote.as_sql(), mapping_id.0, below],
+            |r| r.get(0),
+        )?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// The Drive ids of the items that Drive still has under a name they lost locally: those
+/// waiting to be renamed, and those replaced and waiting to be deleted.
+pub async fn misnamed_on_drive(
+    conn: &Connection,
+    mapping_id: MappingId,
+) -> Result<HashSet<String>> {
+    conn.call(move |c| {
+        Ok(c.prepare(
+            "SELECT remote_id FROM sync_item i
+             WHERE mapping_id = ?1 AND remote_id IS NOT NULL
+               AND (substr(relative_path, 1, length(?2)) = ?2 OR EXISTS (
+                    SELECT 1 FROM pending_operation WHERE sync_item_id = i.id AND op = ?3))",
+        )?
+        .query_map(
+            params![
+                mapping_id.0,
+                format!("{PARTIAL_DIR}/replaced/"),
+                Operation::RenameRemote.as_sql()
+            ],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// The renames queued with their destination by a version that left the row at its former
+/// path, oldest first.
+pub async fn queued_with_a_path(
+    conn: &Connection,
+    mapping_id: MappingId,
+) -> Result<Vec<(OpId, ItemId, String)>> {
+    conn.call(move |c| {
+        Ok(c.prepare(
+            "SELECT o.id, i.id, json_extract(o.payload, '$.new_relative_path')
+             FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+             WHERE i.mapping_id = ?1 AND o.op = ?2 AND o.payload IS NOT NULL
+             ORDER BY o.id",
+        )?
+        .query_map(
+            params![mapping_id.0, Operation::RenameRemote.as_sql()],
+            |r| Ok((OpId(r.get(0)?), ItemId(r.get(1)?), r.get(2)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Drop the destination held by a queued rename, once its row is there.
+pub async fn forget_path(conn: &Connection, op: OpId) -> Result<()> {
+    conn.call(move |c| {
+        c.execute(
+            "UPDATE pending_operation SET payload = NULL WHERE id = ?1",
+            [op.0],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Give another round of attempts to the renames, and to the deletions of replaced items,
+/// that failed `max_attempts` times: nothing on disk tells any more that they are due.
+pub async fn retry_given_up(
+    conn: &Connection,
+    mapping_id: MappingId,
+    max_attempts: i64,
+    now: i64,
+) -> Result<usize> {
+    conn.call(move |c| {
+        Ok(c.execute(
+            "UPDATE pending_operation SET attempts = 0, next_attempt_at = ?1
+             WHERE attempts >= ?2 AND EXISTS (
+                SELECT 1 FROM sync_item i WHERE i.id = sync_item_id AND i.mapping_id = ?3
+                  AND (op = ?4 OR substr(i.relative_path, 1, length(?5)) = ?5))",
+            params![
+                now,
+                max_attempts,
+                mapping_id.0,
+                Operation::RenameRemote.as_sql(),
+                format!("{PARTIAL_DIR}/replaced/"),
+            ],
+        )?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Db;
+    use crate::state::items::{self, NewSyncItem};
+    use crate::state::tests::open_temp;
+    use crate::state::{accounts, mapping};
+
+    struct State {
+        _tmp: tempfile::TempDir,
+        db: Db,
+        mapping_id: MappingId,
+    }
+
+    impl State {
+        /// Synced items, each path being its own Drive id: folders end with a `/`.
+        async fn new(paths: &[&str]) -> Self {
+            let (tmp, db) = open_temp().await;
+            let conn = db.connection();
+            let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+            let mapping_id = mapping::upsert(conn, account, "/home/a", "root", None, None, 1)
+                .await
+                .unwrap();
+            let state = Self {
+                _tmp: tmp,
+                db,
+                mapping_id,
+            };
+            for path in paths {
+                state.add(path, Some(path), ItemState::Synced).await;
+            }
+            state
+        }
+
+        async fn add(&self, path: &str, remote_id: Option<&str>, state: ItemState) -> ItemId {
+            let kind = match path.ends_with('/') {
+                true => ItemKind::Dir,
+                false => ItemKind::File,
+            };
+            let row = NewSyncItem {
+                mapping_id: self.mapping_id,
+                relative_path: path.trim_end_matches('/').to_owned(),
+                kind,
+                remote_id: remote_id.map(str::to_owned),
+                size: None,
+                md5: None,
+                local_inode: None,
+                last_synced_at: 0,
+                state,
+            };
+            items::insert(self.db.connection(), &row).await.unwrap()
+        }
+
+        async fn id(&self, path: &str) -> ItemId {
+            items::get_by_relative_path(self.db.connection(), self.mapping_id, path)
+                .await
+                .unwrap()
+                .unwrap()
+                .id
+        }
+
+        async fn queue(&self, path: &str, op: Operation) {
+            let id = self.id(path).await;
+            ops::enqueue(self.db.connection(), id, op, None, 1)
+                .await
+                .unwrap();
+        }
+
+        async fn rename(&self, from: &str, to: &str) {
+            let id = self.id(from).await;
+            follow_local(self.db.connection(), id, to, 1).await.unwrap();
+        }
+
+        /// `path = Drive id: queued operations`, a replaced item having no path.
+        async fn rows(&self) -> Vec<String> {
+            let rows = items::list_for_mapping(self.db.connection(), self.mapping_id)
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            for row in rows {
+                let id = row.id.0;
+                let queued: Option<String> = self
+                    .db
+                    .connection()
+                    .call(move |c| {
+                        Ok(c.query_row(
+                            "SELECT group_concat(op, ' ') FROM
+                                (SELECT op FROM pending_operation WHERE sync_item_id = ?1
+                                 ORDER BY id)",
+                            [id],
+                            |r| r.get(0),
+                        )?)
+                    })
+                    .await
+                    .unwrap();
+                let path = match is_replaced(&row) {
+                    true => "(replaced)",
+                    false => &row.relative_path,
+                };
+                assert_eq!(is_replaced(&row), row.trashed_at.is_some());
+                out.push(format!(
+                    "{path} = {}: {}",
+                    row.remote_id.as_deref().unwrap_or("-"),
+                    queued.unwrap_or_default()
+                ));
+            }
+            out.sort();
+            out
+        }
+    }
+
+    #[tokio::test]
+    async fn the_rows_follow_and_the_first_rename_keeps_its_rank() {
+        let s = State::new(&["d/", "d/a", "d/sub/", "d/sub/b", "d2/", "d2/a"]).await;
+        s.rename("d", "tmp").await;
+        s.queue("d2", Operation::DeleteRemote).await;
+        s.rename("tmp", "e").await;
+        s.rename("e", "f").await;
+        let conn = s.db.connection();
+        let deletion = ops::next_due(conn, 1).await.unwrap().unwrap();
+        assert_eq!(deletion.op, Operation::RenameRemote);
+        assert_eq!(
+            s.rows().await,
+            [
+                "d2 = d2/: delete_remote",
+                "d2/a = d2/a: ",
+                "f = d/: rename_remote rename_remote",
+                "f/a = d/a: ",
+                "f/sub = d/sub/: ",
+                "f/sub/b = d/sub/b: ",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_renamed_file_is_checked_for_changes() {
+        let s = State::new(&["a"]).await;
+        s.rename("a", "b").await;
+        assert_eq!(s.rows().await, ["b = a: rename_remote upload"]);
+    }
+
+    #[tokio::test]
+    async fn what_is_not_on_drive_is_created_there_under_its_new_name() {
+        let s = State::new(&[]).await;
+        for path in ["d/", "d/a", "f"] {
+            s.add(path, None, ItemState::PendingLocal).await;
+        }
+        s.rename("d", "e").await;
+        s.rename("f", "g").await;
+        assert_eq!(
+            s.rows().await,
+            ["e = -: create_dir_remote", "e/a = -: ", "g = -: upload"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_doc_is_renamed_but_never_uploaded() {
+        let s = State::new(&[]).await;
+        s.add("a.gdoc", Some("doc"), ItemState::Skipped).await;
+        s.rename("a.gdoc", "b.gdoc").await;
+        assert_eq!(s.rows().await, ["b.gdoc = doc: rename_remote"]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_can_take_the_place_of_its_parent_or_go_into_its_former_self() {
+        let s = State::new(&["d/", "d/a", "d/sub/", "d/sub/sub/", "d/sub/sub/b"]).await;
+        s.rename("d/sub", "d").await;
+        assert_eq!(
+            s.rows().await,
+            [
+                "(replaced) = d/: delete_remote",
+                "d = d/sub/: rename_remote",
+                "d/sub = d/sub/sub/: ",
+                "d/sub/b = d/sub/sub/b: ",
+            ]
+        );
+
+        let s = State::new(&["d/", "d/sub/", "d/sub/a"]).await;
+        s.rename("d", "d/sub").await;
+        assert_eq!(
+            s.rows().await,
+            [
+                "d/sub = d/: rename_remote",
+                "d/sub/sub = d/sub/: ",
+                "d/sub/sub/a = d/sub/a: ",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replaced_item_is_deleted_on_drive_by_its_id() {
+        let s = State::new(&["a", "b"]).await;
+        s.queue("b", Operation::DeleteRemote).await;
+        s.queue("b", Operation::Download).await;
+        s.rename("a", "b").await;
+        assert_eq!(
+            s.rows().await,
+            [
+                "(replaced) = b: delete_remote",
+                "b = a: rename_remote upload"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_saved_through_a_new_one_keeps_its_drive_id() {
+        let s = State::new(&["a"]).await;
+        s.queue("a", Operation::DeleteRemote).await;
+        s.add("tmp", None, ItemState::PendingLocal).await;
+        s.queue("tmp", Operation::Upload).await;
+        s.rename("tmp", "a").await;
+        assert_eq!(s.rows().await, ["a = a: upload"]);
+
+        let s = State::new(&[]).await;
+        s.add("a.gdoc", Some("doc"), ItemState::Skipped).await;
+        s.add("tmp", None, ItemState::PendingLocal).await;
+        s.rename("tmp", "a.gdoc").await;
+        assert_eq!(
+            s.rows().await,
+            ["(replaced) = doc: delete_remote", "a.gdoc = -: upload"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replaced_folder_leaves_with_what_it_contained() {
+        let s = State::new(&["d/", "e/", "e/a"]).await;
+        s.add("e/new", None, ItemState::PendingLocal).await;
+        s.add("e/imported", Some("i"), ItemState::PendingLocal)
+            .await;
+        s.rename("d", "e").await;
+        assert_eq!(
+            s.rows().await,
+            [
+                "(replaced) = e/: delete_remote",
+                "e = d/: rename_remote",
+                "e/imported = i: ",
+                "e/new = -: ",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn what_waits_to_be_moved_into_a_folder_does_not_leave_drive_with_it() {
+        let tree = ["d/", "e/", "e/a", "x/", "x/y/", "x/y/z", "f"];
+        let s = State::new(&tree).await;
+        s.rename("x", "e/x").await;
+        s.rename("f", "e/x/f").await;
+        s.queue("e/a", Operation::RenameRemote).await;
+        let left = on_drive_in(s.db.connection(), s.id("e").await)
+            .await
+            .unwrap();
+        assert_eq!(left, [s.id("e").await]);
+        s.rename("d", "e").await;
+        assert_eq!(
+            s.rows().await,
+            [
+                "(replaced) = e/: delete_remote",
+                "(replaced) = e/a: delete_remote",
+                "(replaced) = f: delete_remote",
+                "(replaced) = x/: delete_remote",
+                "e = d/: rename_remote",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn what_was_moved_into_a_folder_never_sent_is_deleted_on_drive_with_it() {
+        let s = State::new(&["a", "x/", "x/y"]).await;
+        s.add("d/", None, ItemState::PendingLocal).await;
+        s.add("d/new", None, ItemState::PendingLocal).await;
+        s.rename("a", "d/a").await;
+        s.rename("x", "d/x").await;
+        drop_never_sent(s.db.connection(), s.id("d").await, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            s.rows().await,
+            [
+                "d/a = a: rename_remote upload delete_remote",
+                "d/x = x/: rename_remote delete_remote",
+                "d/x/y = x/y: ",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_upload_queued_at_the_new_path_goes_to_the_moved_file() {
+        let s = State::new(&["d/", "d/a"]).await;
+        s.add("e/a", None, ItemState::PendingLocal).await;
+        s.queue("e/a", Operation::Upload).await;
+        s.rename("d", "e").await;
+        assert_eq!(
+            s.rows().await,
+            [
+                "(replaced) = -: delete_remote",
+                "e = d/: rename_remote",
+                "e/a = d/a: upload",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_already_imported_at_the_new_path_keeps_its_row() {
+        let s = State::new(&["d/", "d/a", "d/b"]).await;
+        s.add("e/a", Some("new"), ItemState::PendingLocal).await;
+        s.queue("e/a", Operation::Download).await;
+        s.add("e/b", Some("d/b"), ItemState::Synced).await;
+        s.rename("d", "e").await;
+        assert_eq!(
+            s.rows().await,
+            [
+                "e = d/: rename_remote",
+                "e/a = new: download",
+                "e/b = d/b: "
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tombstone_gives_way() {
+        let s = State::new(&["a", "b", "d/", "d/a", "e/a"]).await;
+        let conn = s.db.connection();
+        items::mark_trashed(conn, s.id("b").await, 1).await.unwrap();
+        items::mark_trashed(conn, s.id("d/a").await, 1)
+            .await
+            .unwrap();
+        s.rename("a", "b").await;
+        s.rename("d", "e").await;
+        assert_eq!(
+            s.rows().await,
+            [
+                "b = a: rename_remote upload",
+                "e = d/: rename_remote",
+                "e/a = e/a: "
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_item_renamed_while_it_was_created_on_drive_is_renamed_there() {
+        for (sent, expected) in [("a", "a = id: "), ("former", "a = id: rename_remote")] {
+            let s = State::new(&[]).await;
+            let id = s.add("a", None, ItemState::PendingLocal).await;
+            link_remote(s.db.connection(), id, "id", sent, 1)
+                .await
+                .unwrap();
+            assert_eq!(s.rows().await, [expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_folder_and_what_is_below_wait_with_it() {
+        let s = State::new(&["d/", "d/sub/", "x/"]).await;
+        s.rename("d", "e").await;
+        let conn = s.db.connection();
+        for (path, waits) in [("e", true), ("e/sub", true), ("e2", false), ("x", false)] {
+            let found = is_waiting_at_or_above(conn, s.mapping_id, path)
+                .await
+                .unwrap();
+            assert_eq!(found, waits, "{path}");
+        }
+        assert!(is_waiting(conn, s.id("e").await).await.unwrap());
+        assert!(!is_waiting(conn, s.id("e/sub").await).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn only_what_the_disk_does_not_tell_is_tried_again() {
+        let s = State::new(&["a", "b", "c", "d"]).await;
+        let conn = s.db.connection();
+        s.rename("a", "b").await;
+        s.rename("c", "e").await;
+        s.queue("d", Operation::DeleteRemote).await;
+        conn.call(|c| {
+            Ok(c.execute(
+                "UPDATE pending_operation SET attempts = 11, next_attempt_at = 999",
+                [],
+            )?)
+        })
+        .await
+        .unwrap();
+        let retried = retry_given_up(conn, s.mapping_id, 10, 2).await.unwrap();
+        assert_eq!(retried, 3);
+        let mut due = Vec::new();
+        while let Some(op) = ops::next_due(conn, 2).await.unwrap() {
+            due.push(op.op);
+            ops::delete(conn, op.id).await.unwrap();
+        }
+        assert_eq!(
+            due,
+            [
+                Operation::DeleteRemote,
+                Operation::RenameRemote,
+                Operation::RenameRemote
+            ]
+        );
+    }
+}

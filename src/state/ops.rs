@@ -42,7 +42,7 @@ pub enum Operation {
 }
 
 impl Operation {
-    fn as_sql(self) -> &'static str {
+    pub(super) fn as_sql(self) -> &'static str {
         match self {
             Operation::Upload => "upload",
             Operation::Download => "download",
@@ -90,7 +90,8 @@ impl Operation {
 // type, and a mismatch is a compile error.
 // ---------------------------------------------------------------------------
 
-/// Payload for `RenameLocal` / `RenameRemote`: the item's new path under the root.
+/// Payload for `RenameLocal`: the item's new path under the root. `RenameRemote` has none:
+/// it moves the Drive item to where its row is when it runs.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RenamePayload {
     /// New `/`-separated relative path.
@@ -182,17 +183,25 @@ pub async fn enqueue(
         "enqueue op"
     );
     let payload = payload.map(str::to_owned);
-    conn.call(move |c| {
-        c.execute(
-            "INSERT INTO pending_operation
-                (sync_item_id, op, payload, attempts, next_attempt_at, last_error, enqueued_at)
-             VALUES (?1, ?2, ?3, 0, ?4, NULL, ?4)",
-            params![sync_item_id.0, op.as_sql(), payload, now],
-        )?;
-        Ok(OpId(c.last_insert_rowid()))
-    })
-    .await
-    .map_err(Into::into)
+    conn.call(move |c| Ok(insert(c, sync_item_id, op, payload.as_deref(), now)?))
+        .await
+        .map_err(Into::into)
+}
+
+pub(super) fn insert(
+    conn: &rusqlite::Connection,
+    sync_item_id: ItemId,
+    op: Operation,
+    payload: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<OpId> {
+    conn.execute(
+        "INSERT INTO pending_operation
+            (sync_item_id, op, payload, attempts, next_attempt_at, last_error, enqueued_at)
+         VALUES (?1, ?2, ?3, 0, ?4, NULL, ?4)",
+        params![sync_item_id.0, op.as_sql(), payload, now],
+    )?;
+    Ok(OpId(conn.last_insert_rowid()))
 }
 
 /// Pull the next due operation, or `None` if the queue is empty / nothing is due yet.
@@ -310,13 +319,10 @@ pub async fn local_rename_below(
     .map_err(Into::into)
 }
 
-/// The first pending operation that has to reach Drive before `op`, among those queued
-/// before it and tried fewer than `max_attempts` times:
-///
-/// - the deletion of a folder goes after the renames;
-/// - a rename goes after the deletions of folders, as does what is uploaded or created
-///   below the path of the deleted folder.
-pub async fn remote_op_before(
+/// The first pending rename that has to reach Drive before `op`, if it is the deletion of
+/// a folder: any other item renamed before may have been in it. Only those tried fewer
+/// than `max_attempts` times count.
+pub async fn remote_rename_before(
     conn: &Connection,
     op: OpId,
     max_attempts: i64,
@@ -328,50 +334,20 @@ pub async fn remote_op_before(
              FROM pending_operation me
              JOIN sync_item mine ON mine.id = me.sync_item_id
              JOIN pending_operation o ON o.id < me.id AND o.attempts < ?2
-             JOIN sync_item i ON i.id = o.sync_item_id AND i.mapping_id = mine.mapping_id
-             WHERE me.id = ?1 AND (
-                (me.op = 'delete_remote' AND mine.kind = 'dir' AND o.op = 'rename_remote')
-                OR (o.op = 'delete_remote' AND i.kind = 'dir' AND (
-                    me.op = 'rename_remote'
-                    OR (me.op IN ('upload', 'create_dir_remote')
-                        AND substr(mine.relative_path, 1, length(i.relative_path) + 1)
-                            = i.relative_path || '/'))))
+             JOIN sync_item i ON i.id = o.sync_item_id
+             WHERE me.id = ?1 AND me.op = ?3 AND mine.kind = 'dir'
+               AND o.op = ?4 AND i.id != mine.id AND i.mapping_id = mine.mapping_id
              ORDER BY o.next_attempt_at ASC, o.id ASC
              LIMIT 1",
-            params![op.0, max_attempts],
+            params![
+                op.0,
+                max_attempts,
+                Operation::DeleteRemote.as_sql(),
+                Operation::RenameRemote.as_sql()
+            ],
             row_to_pending,
         )
         .optional()?)
-    })
-    .await
-    .map_err(Into::into)
-}
-
-/// Where the user may have put something that the rows of `path` and of what is below it
-/// stand for, and that Drive does not have there: the target of a pending rename, or the
-/// path of an item never uploaded. Parents come first.
-pub async fn paths_unknown_to_drive(
-    conn: &Connection,
-    mapping_id: MappingId,
-    path: &str,
-) -> Result<Vec<String>> {
-    let path = path.to_owned();
-    conn.call(move |c| {
-        let mut stmt = c.prepare(
-            "WITH own AS (
-                SELECT id, relative_path, remote_id FROM sync_item
-                WHERE mapping_id = ?1
-                  AND (relative_path = ?2
-                       OR substr(relative_path, 1, length(?2) + 1) = ?2 || '/'))
-             SELECT relative_path AS path FROM own WHERE remote_id IS NULL
-             UNION
-             SELECT json_extract(o.payload, '$.new_relative_path')
-             FROM pending_operation o JOIN own ON own.id = o.sync_item_id
-             WHERE o.op = 'rename_remote'
-             ORDER BY path",
-        )?;
-        let rows = stmt.query_map(params![mapping_id.0, path], |r| r.get(0))?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
     })
     .await
     .map_err(Into::into)
@@ -424,25 +400,13 @@ pub async fn cancel_local_delete(conn: &Connection, sync_item_id: ItemId) -> Res
     .map_err(Into::into)
 }
 
-/// Drop the pending `DeleteRemote` of an item that is back on disk, if any. It is kept
-/// when a rename to the same path is pending: what is on disk is then another item, and
-/// this one is gone.
+/// Drop the pending `DeleteRemote` of an item that is back on disk, if any.
 pub async fn cancel_remote_delete(conn: &Connection, item: &SyncItem) -> Result<()> {
-    let (id, mapping_id, path) = (item.id, item.mapping_id, item.relative_path.clone());
+    let id = item.id;
     conn.call(move |c| {
         c.execute(
-            "DELETE FROM pending_operation
-             WHERE sync_item_id = ?1 AND op = ?2 AND NOT EXISTS (
-                SELECT 1 FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
-                WHERE i.mapping_id = ?3 AND o.op = ?4
-                  AND json_extract(o.payload, '$.new_relative_path') = ?5)",
-            params![
-                id.0,
-                Operation::DeleteRemote.as_sql(),
-                mapping_id.0,
-                Operation::RenameRemote.as_sql(),
-                path
-            ],
+            "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2",
+            params![id.0, Operation::DeleteRemote.as_sql()],
         )?;
         Ok(())
     })

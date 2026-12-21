@@ -71,7 +71,7 @@ One row per known file or folder under the mapped subtree.
 | ---------------- | ------- | ------------------------------------------------------------------------------- |
 | `id`             | INTEGER | PK (autoincrement).                                                             |
 | `mapping_id`     | INTEGER | FK → `folder_mapping(id)` `ON DELETE CASCADE`.                                   |
-| `relative_path`  | TEXT    | Path relative to the root (`/`-separated).                                       |
+| `relative_path`  | TEXT    | Path relative to the root (`/`-separated), as it is on disk: a local rename is recorded as soon as it is seen. `.air-drive-partial/replaced/<id>/<name>` for an item replaced on disk by a rename and still to be deleted on Drive. |
 | `kind`           | TEXT    | `file` \| `dir`.                                                                 |
 | `remote_id`      | TEXT    | Drive ID (nullable).                                                             |
 | `size`           | INTEGER | Bytes (nullable).                                                                |
@@ -79,7 +79,7 @@ One row per known file or folder under the mapped subtree.
 | `local_inode`    | INTEGER | For rename detection (nullable).                                                 |
 | `last_synced_at` | INTEGER | Unix epoch.                                                                      |
 | `state`          | TEXT    | `synced` \| `pending_local` \| `pending_remote` \| `conflict` \| `skipped`.      |
-| `trashed_at`     | INTEGER | (v4) Tombstone marker, nullable. Non-null = the file, or a folder above it, was trashed on Drive and its local copy removed, but the row is kept for restore de-duplication (#8). |
+| `trashed_at`     | INTEGER | (v4) Tombstone marker, nullable. Non-null = the file, or a folder above it, was trashed on Drive and its local copy removed, but the row is kept for restore de-duplication (#8). Also set on a replaced item. |
 
 Unique index on `(mapping_id, relative_path)`.
 
@@ -92,7 +92,7 @@ Queued atomic operations awaiting the dispatcher.
 | `id`              | INTEGER | PK (autoincrement).                                                   |
 | `sync_item_id`    | INTEGER | FK → `sync_item(id)` `ON DELETE CASCADE`.                             |
 | `op`              | TEXT    | `upload`, `download`, `delete_local`, `delete_remote`, `rename_local`, `rename_remote`, `create_dir_local`, `create_dir_remote`, `write_shortcut`, `mark_conflict`. |
-| `payload`         | TEXT    | Op-specific JSON (nullable).                                          |
+| `payload`         | TEXT    | Op-specific JSON (nullable). None for `rename_remote`: the item is moved to the path of its row. |
 | `attempts`        | INTEGER | Retry counter (default 0).                                            |
 | `next_attempt_at` | INTEGER | Unix epoch; indexed for due-row scans.                               |
 | `last_error`      | TEXT    | Last failure message (nullable).                                     |

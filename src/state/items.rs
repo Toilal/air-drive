@@ -119,6 +119,13 @@ pub struct SyncItem {
     pub trashed_at: Option<i64>,
 }
 
+impl SyncItem {
+    /// Whether it is new on Drive and not on disk yet.
+    pub fn is_import_pending(&self) -> bool {
+        self.state == ItemState::PendingLocal && self.remote_id.is_some()
+    }
+}
+
 /// Owned struct without an id, used when inserting new rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewSyncItem {
@@ -249,7 +256,7 @@ pub async fn set_remote_id(conn: &Connection, id: ItemId, remote_id: &str) -> Re
     .map_err(Into::into)
 }
 
-/// Rewrite a sync item's `relative_path` (used by rename ops).
+/// Rewrite a sync item's `relative_path`.
 pub async fn set_relative_path(conn: &Connection, id: ItemId, new_path: &str) -> Result<()> {
     let new_path = new_path.to_owned();
     conn.call(move |c| {
@@ -280,9 +287,10 @@ pub async fn set_relative_path(conn: &Connection, id: ItemId, new_path: &str) ->
 /// Rewrite the `relative_path` of a directory **and all its descendants** in a
 /// single transaction, replacing the leading `old_prefix` with `new_prefix`.
 ///
-/// Used when a folder is renamed or moved: the filesystem `mv` (or Drive move)
-/// relocates the whole subtree at once and emits no per-descendant events, so the
-/// daemon rewrites the rows itself. Each item keeps its `remote_id` — no re-upload.
+/// Used when a folder is renamed or moved on Drive: the filesystem `mv` relocates the
+/// whole subtree at once and emits no per-descendant events, so the daemon rewrites the
+/// rows itself (see [`crate::state::renames`] for the local renames). Each item keeps its
+/// `remote_id` — no re-upload.
 pub async fn rename_subtree(
     conn: &Connection,
     mapping_id: MappingId,
@@ -344,14 +352,14 @@ pub async fn rename_subtree(
     .map_err(Into::into)
 }
 
-/// Settle the rows of a folder deleted on either side, and of everything below it, in a
-/// single transaction. Nothing is reported for the children, and a row left behind would
-/// tell that a file is still synced: gone from the disk, it would later be taken for a
-/// local deletion; back on disk, it would not be uploaded.
+/// Settle the rows of a folder whose local copy is gone, and of everything below
+/// it, in a single transaction: the filesystem reports nothing for the children of
+/// a folder moved away, and a row left behind would later be taken for a local
+/// deletion.
 ///
 /// With `trashed_at` set, files known to Drive become tombstones, so that a restore
-/// re-links them; everything else is dropped, the pending operations included. Conflicts
-/// below the folder are closed.
+/// re-links them; everything else is dropped. Conflicts below the folder are closed:
+/// neither copy is there any more.
 pub async fn settle_deleted_subtree(
     conn: &Connection,
     mapping_id: MappingId,
@@ -610,7 +618,7 @@ pub async fn list_skipped(conn: &Connection, mapping_id: MappingId) -> Result<Ve
     .map_err(Into::into)
 }
 
-fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncItem> {
+pub(super) fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncItem> {
     let kind_s: String = row.get(3)?;
     let state_s: String = row.get(9)?;
     Ok(SyncItem {

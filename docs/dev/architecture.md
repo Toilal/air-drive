@@ -42,7 +42,7 @@ completes inside systemd's stop timeout.
 | `drive/`      | Google Drive REST client: OAuth (`auth.rs`, plus the daemon's refresh-only provider in `refresh.rs`), HTTP plumbing (`http.rs`), `changes.list` polling (`changes.rs`), metadata helpers (`metadata.rs`). |
 | `engine/`     | The `SyncEngine` trait (`mod.rs`) and its implementations: `RcloneEngine` (`rclone.rs`), an HTTP-based engine (`http.rs`), rclone binary resolution (`rclone_path.rs`), verified auto-download (`rclone_download.rs`), staging dirs (`staging.rs`). |
 | `reconcile/`  | Turns events into operations: the one-shot initial pass (`mod.rs`), continuous `apply_local`/`apply_remote` (`continuous.rs`), conflict handling (`conflict.rs`), content fingerprinting (`fingerprint.rs`), native-doc shortcut files (`shortcut.rs`). |
-| `state/`      | SQLite persistence: schema + migrations (`schema.rs`), and typed accessors per table (`accounts.rs`, `mapping.rs`, `items.rs`, `ops.rs`, `cursor.rs`, `conflicts.rs`, `meta.rs`). |
+| `state/`      | SQLite persistence: schema + migrations (`schema.rs`), and typed accessors per table (`accounts.rs`, `mapping.rs`, `items.rs`, `ops.rs`, `cursor.rs`, `conflicts.rs`, `meta.rs`), and what a local rename does to the rows (`renames.rs`). |
 | `trash.rs`    | Moves an item to the desktop trash (freedesktop.org Trash specification), and recognises a trash that sits inside the synced folder. |
 | `watch/`      | Local filesystem watcher (`notify`) and debouncer (`debounce.rs`).                              |
 | `observability.rs` | Logging / tracing setup.                                                                    |
@@ -70,12 +70,10 @@ The reconciler signals the dispatcher on a wake channel whenever it enqueues an
 op, so the dispatcher reacts immediately instead of waiting out its poll
 interval.
 
-A gate shared by the two keeps the dispatcher from picking an op while a batch of
-remote changes is being applied, so that a folder and its children are all queued
-before any of them runs.
-
-A second gate, held while a local event is applied, keeps the dispatcher from settling a
-deletion that has just run on Drive while the same item is being queued again.
+A gate shared by the two keeps the dispatcher from picking an op while a local event or a
+batch of remote changes is being applied, so that a folder and its children are all queued
+before any of them runs. It also keeps the dispatcher from settling a deletion that has
+just run on Drive while the same item is being queued again.
 
 A periodic **safety-net** reconciliation (≥ 5 min, `safety_net_interval_seconds`)
 guards against missed events. It is a guard, never the primary path — the

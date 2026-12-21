@@ -98,6 +98,14 @@ pub async fn open_conflict(
     Ok(conflict_local)
 }
 
+/// Whether the rename of `from` to `to` is the one [`open_conflict`] made.
+pub async fn set_aside(db: &Db, from: &str, to: &str) -> Result<bool> {
+    Ok(conflicts::list_unresolved(db.connection())
+        .await?
+        .iter()
+        .any(|c| c.original_relative_path == from && c.conflict_relative_path == to))
+}
+
 /// Watcher-driven cleanup: when either side of a `conflict_record` is deleted
 /// locally, remove the record. Called from `apply_local` on Deleted events.
 /// Silent no-op when the path isn't part of any open conflict.

@@ -8,18 +8,14 @@
 //! so a crash mid-tick re-fetches from the old cursor rather than skipping
 //! changes.
 //!
-//! Descendant filtering uses a small in-memory cache (`known_descendant_ids`)
-//! seeded with the mapped root. On a cache miss the poller walks the file's
-//! `parents` chain (one `files.get` per hop) until it either hits the root
-//! (cache: true) or exhausts the chain (cache: false). Folders we see for the
-//! first time get added to the cache so subsequent files under them resolve in
-//! O(1).
+//! Descendant filtering walks the file's `parents` chain until it either hits the
+//! mapped root or exhausts the chain. The name and the parent of each folder come from
+//! a small in-memory cache, kept up to date by the changes themselves, or from one
+//! `files.get`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 
 use crate::drive::http::DriveHttp;
@@ -49,6 +45,24 @@ pub struct RemoteChange {
     /// before forwarding; this field is only populated for in-scope creations
     /// and updates).
     pub relative_path: Option<String>,
+    /// The folders `relative_path` goes through on Drive, outermost first.
+    pub folders: Vec<FolderRef>,
+}
+
+/// A folder above a changed file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderRef {
+    /// Drive folder ID.
+    pub id: String,
+    /// Its name on Drive.
+    pub name: String,
+}
+
+/// What the poller remembers of a folder, by Drive id.
+#[derive(Debug, Clone)]
+struct CachedFolder {
+    name: String,
+    parent: Option<String>,
 }
 
 /// One fully-drained poll delta: the in-scope changes plus the
@@ -106,14 +120,7 @@ pub async fn run(
     interval: Duration,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    // Cache: Drive file id → relative path under `root_id`. Seeded with the
-    // root itself (empty path). Used both to recognise descendants in O(1)
-    // after the first visit and to compute the relative path the reconciler
-    // needs to place a file on the local filesystem.
-    let path_cache: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::from([(
-        root_id.clone(),
-        String::new(),
-    )])));
+    let mut folder_cache: HashMap<String, CachedFolder> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -174,6 +181,23 @@ pub async fn run(
             Err(e) => tracing::warn!(error = %e, "failed to clear transient block"),
         }
 
+        // Before any path is resolved: a file is often reported before the folder that
+        // was renamed above it.
+        for folder in changes
+            .iter()
+            .filter_map(|c| c.get("file").and_then(parse_snapshot))
+            .filter(FileSnapshot::is_folder)
+        {
+            let parent = folder.parents.into_iter().next();
+            folder_cache.insert(
+                folder.id,
+                CachedFolder {
+                    name: folder.name,
+                    parent,
+                },
+            );
+        }
+
         let mut batch: Vec<RemoteChange> = Vec::new();
         for c in changes {
             let file_id = c
@@ -203,33 +227,30 @@ pub async fn run(
                 continue;
             }
 
-            let relative_path = if removed {
+            let (relative_path, folders) = if removed {
                 // Removed events have no file resource — we trust the daemon's
                 // own state (sync_item) to know whether the id was relevant.
                 // Always forward, the reconciler filters by sync_item lookup.
-                None
+                (None, Vec::new())
             } else if let Some(f) = &file {
-                match descendant_path(&http, f, &root_id, &path_cache).await {
-                    Some(rel) => Some(rel),
-                    None => continue, // out of scope
-                }
+                let Some(folders) = folders_above(&http, f, &root_id, &mut folder_cache).await
+                else {
+                    continue; // out of scope
+                };
+                let Some(rel) = path_in(&folders, &f.name) else {
+                    continue;
+                };
+                (Some(rel), folders)
             } else {
                 continue;
             };
-
-            // Track folders we've now identified as descendants so siblings
-            // resolve via the cache hit instead of an extra walk.
-            if let (Some(f), Some(rel)) = (&file, &relative_path) {
-                if f.is_folder() {
-                    path_cache.lock().await.insert(f.id.clone(), rel.clone());
-                }
-            }
 
             batch.push(RemoteChange {
                 file_id,
                 removed,
                 file,
                 relative_path,
+                folders,
             });
         }
 
@@ -250,15 +271,6 @@ pub async fn run(
     }
 }
 
-/// Walk `file`'s parent chain (one `files.get` per hop) until we either reach
-/// `root_id` (file is in scope) or exhaust the chain (out of scope). Returns
-/// the file's path relative to `root_id` when in scope, `None` otherwise.
-///
-/// As we walk, we cache every (folder-id → relative-path) pair we see so
-/// future calls under the same subfolders hit O(1) and so the reconciler can
-/// reuse the cached path without re-walking. The cache lock is held only
-/// while reading or mutating the map — every HTTP call happens between lock
-/// releases, so the poller never blocks other tasks on network I/O.
 /// Fetch the full change delta since `start_token`, following `nextPageToken`
 /// across pages. Returns the accumulated raw change entries plus the
 /// `newStartPageToken` to persist — which Drive only emits on the final page, so
@@ -305,100 +317,66 @@ async fn fetch_changes_since(
     }
 }
 
-async fn descendant_path(
+/// Walk `file`'s parent chain (one `files.get` per hop not cached) until we either
+/// reach `root_id` (file is in scope) or exhaust the chain (out of scope). Returns the
+/// folders between the root and the file, outermost first, when in scope.
+async fn folders_above(
     http: &DriveHttp,
     file: &FileSnapshot,
-    _root_id: &str,
-    cache: &Arc<Mutex<HashMap<String, String>>>,
-) -> Option<String> {
-    let first_parent = file.parents.first()?.clone();
-    // Walk up, collecting (id, name) for every folder above the file that we
-    // don't already have cached. The chain is in "child-first" order — we
-    // reverse it once we know the file is in scope.
-    let mut chain: Vec<(String, String)> = Vec::new();
-    let mut current_id = first_parent;
-
-    loop {
-        // Cache hit on the current parent?
-        let cached_prefix: Option<String> = {
-            let guard = cache.lock().await;
-            guard.get(&current_id).cloned()
-        };
-        if let Some(prefix) = cached_prefix {
-            return assemble_path(&prefix, &chain, &file.name, cache).await;
-        }
-
-        // Cache miss — fetch this parent's own (name, parents) and walk further up.
-        let raw = metadata::get_file_raw(http, &current_id, "id,name,parents")
-            .await
-            .ok()?;
-        let name = raw.get("name").and_then(|v| v.as_str())?.to_owned();
-        let next_parents: Vec<String> = raw
-            .get("parents")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|p| p.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        chain.push((current_id.clone(), name));
-        let Some(next) = next_parents.into_iter().next() else {
-            // Walked off the top without hitting `root_id` → out of scope.
+    root_id: &str,
+    cache: &mut HashMap<String, CachedFolder>,
+) -> Option<Vec<FolderRef>> {
+    let mut chain: Vec<FolderRef> = Vec::new();
+    let mut current_id = file.parents.first()?.clone();
+    while current_id != root_id {
+        if chain.iter().any(|f| f.id == current_id) {
             return None;
+        }
+        let folder = match cache.get(&current_id) {
+            Some(cached) => cached.clone(),
+            None => {
+                let raw = metadata::get_file_raw(http, &current_id, "id,name,parents")
+                    .await
+                    .ok()?;
+                let fetched = CachedFolder {
+                    name: raw.get("name").and_then(|v| v.as_str())?.to_owned(),
+                    parent: raw
+                        .pointer("/parents/0")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                };
+                cache.insert(current_id.clone(), fetched.clone());
+                fetched
+            }
         };
-        current_id = next;
+        chain.push(FolderRef {
+            id: current_id,
+            name: folder.name,
+        });
+        // Walked off the top without hitting `root_id` → out of scope.
+        current_id = folder.parent?;
     }
+    chain.reverse();
+    Some(chain)
 }
 
-/// Glue helper for [`descendant_path`]. Builds the final relative path from a
-/// cached prefix, the walked-but-uncached chain (child-first order), and the
-/// file's own name. Promotes the walked entries into the cache so the next
-/// call under the same subtree resolves in one hop.
-async fn assemble_path(
-    cached_prefix: &str,
-    chain: &[(String, String)],
-    file_name: &str,
-    cache: &Arc<Mutex<HashMap<String, String>>>,
-) -> Option<String> {
-    // Reject any attacker-controlled name that isn't a single safe path
-    // component before it can escape the mapped root (e.g. `..`, `a/b`). The
-    // cached prefix is trusted: it only ever holds names that passed this gate.
-    if !metadata::is_safe_name(file_name)
-        || chain.iter().any(|(_, name)| !metadata::is_safe_name(name))
-    {
+/// The path of an item called `name` in `folders`. `None` when a name, which anyone
+/// sharing a file chooses, isn't a single safe path component: it could escape the
+/// mapped root (e.g. `..`, `a/b`).
+fn path_in(folders: &[FolderRef], name: &str) -> Option<String> {
+    let names: Vec<&str> = folders
+        .iter()
+        .map(|f| f.name.as_str())
+        .chain([name])
+        .collect();
+    if !names.iter().all(|n| metadata::is_safe_name(n)) {
         tracing::warn!(
-            name = %file_name,
+            name,
             "skipping Drive entry whose path contains an unsafe component"
         );
         return None;
     }
-    // Build path piece by piece. `chain` is child-first; the final path goes
-    // prefix / chain[last].name / chain[last-1].name / ... / chain[0].name / file_name.
-    let mut parts: Vec<&str> = Vec::with_capacity(chain.len() + 2);
-    if !cached_prefix.is_empty() {
-        parts.push(cached_prefix);
-    }
-    let walked: Vec<&str> = chain
-        .iter()
-        .rev()
-        .map(|(_id, name)| name.as_str())
-        .collect();
-    parts.extend(walked);
-    parts.push(file_name);
-    let path = parts.join("/");
-
-    // Cache every intermediate folder we passed through.
-    let mut guard = cache.lock().await;
-    let mut acc = cached_prefix.to_owned();
-    for (id, name) in chain.iter().rev() {
-        if !acc.is_empty() {
-            acc.push('/');
-        }
-        acc.push_str(name);
-        guard.insert(id.clone(), acc.clone());
-    }
-    Some(path)
+    Some(names.join("/"))
 }
 
 /// Parse a `file` JSON value from a `changes.list` entry into a [`FileSnapshot`].
@@ -446,6 +424,8 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_changes_since_follows_next_page_token() {
+        use std::sync::Arc;
+
         use crate::drive::auth::StaticToken;
         use wiremock::matchers::{method, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -487,23 +467,18 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn assemble_path_rejects_unsafe_components() {
-        let cache = Arc::new(Mutex::new(HashMap::new()));
-        // A traversal in the leaf name is refused (no path returned, nothing cached).
-        let chain = vec![("dir-id".to_owned(), "sub".to_owned())];
-        assert_eq!(assemble_path("", &chain, "../escape", &cache).await, None);
-        // A traversal in a walked folder name is refused too.
-        let evil_chain = vec![("dir-id".to_owned(), "..".to_owned())];
-        assert_eq!(assemble_path("", &evil_chain, "ok.txt", &cache).await, None);
-        assert!(
-            cache.lock().await.is_empty(),
-            "nothing unsafe may be cached"
-        );
-        // A clean path assembles and caches normally.
+    #[test]
+    fn path_in_rejects_unsafe_components() {
+        let folder = |name: &str| FolderRef {
+            id: "dir-id".to_owned(),
+            name: name.to_owned(),
+        };
+        assert_eq!(path_in(&[folder("sub")], "../escape"), None);
+        assert_eq!(path_in(&[folder("..")], "ok.txt"), None);
+        assert_eq!(path_in(&[], "ok.txt").as_deref(), Some("ok.txt"));
         assert_eq!(
-            assemble_path("", &chain, "ok.txt", &cache).await,
-            Some("sub/ok.txt".to_owned())
+            path_in(&[folder("a"), folder("b")], "ok.txt").as_deref(),
+            Some("a/b/ok.txt")
         );
     }
 

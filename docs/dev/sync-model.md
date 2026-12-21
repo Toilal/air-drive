@@ -69,23 +69,16 @@ item is back at its path before it runs, live or at start-up, it is cancelled
 (`ops::cancel_remote_delete`). When its deletion was already running, the item is
 uploaded again as a new one, a folder with everything in it.
 
-A **folder deleted on Drive** takes what it contains along. The dispatcher drops the rows
-of the whole subtree with its own (`items::settle_deleted_subtree`): a row left behind
-would tell that the file is still synced, and it would not be uploaded if the folder came
-back. A folder that comes back later is uploaded as a new one, live or at start-up; it is
-not taken out of Drive's trash. The rows are found by path, so some may stand for what is
-still on disk: an item renamed since, or added in another folder that took the path. It is
-queued again as new (`ops::paths_unknown_to_drive`).
+A **folder deleted on Drive** takes what it contains there along. The dispatcher drops the
+rows of all that Drive had in it (`renames::on_drive_in`): a row left behind would tell that
+the file is still synced, and it would not be uploaded if the folder came back. What is on
+disk is queued again as new: the folder that came back while its deletion was running, or
+what was renamed out of it meanwhile. A folder that comes back later is uploaded as a new
+one, live or at start-up; it is not taken out of Drive's trash.
 
-Order matters around that deletion (`runtime::next_op`):
-
-- a file moved out of the folder before must not leave with it: the `delete_remote` of a
-  folder waits for every `rename_remote` queued before it, whatever their paths;
-- another folder may take the path since: a `rename_remote` waits for the `delete_remote`
-  of the folders queued before it, as do an `upload` and a `create_dir_remote` below the
-  path of such a folder.
-
-An operation that was given up holds nothing.
+A file moved out of the folder before must not leave with it: the `delete_remote` of a
+folder waits for every `rename_remote` of another item queued before it, whatever their
+paths (`runtime::next_op`). One that was given up holds nothing.
 
 A desktop trash can sit **inside** the synced folder: `.Trash` or `.Trash-<uid>` when
 that folder, or a folder below it, is the top of a filesystem, or the home trash when it
@@ -111,6 +104,8 @@ daemon loop:
 
 - `apply_local(WatchEvent)` — local change → `pending_operation` rows.
 - `apply_remote(RemoteChange)` — remote change → `pending_operation` rows.
+
+They run one at a time, and the dispatcher picks no operation meanwhile.
 
 Both are **stateless beyond the database**: they read/write SQLite and never
 talk to the engine. The dispatcher (`daemon::runtime`) is what actually executes
@@ -146,6 +141,9 @@ id would end up in Drive's trash, and that trash would come back through
 fingerprint Drive reports, not the hash taken before the transfer, so a file that
 changed in between is compared against what Drive actually holds.
 
+An `upload` whose file is missing is retried: the file was just deleted, which drops the
+row and its operations, or renamed, which gives the row its new path.
+
 `delete_remote` (and the directory variant) is addressed **by Drive id**, not by
 path: the engine PATCHes `trashed=true` or issues a `files.delete`, depending on
 [`[sync].remote_deletes`](../user/configuration.md#sync--synchronisation-policy)
@@ -165,6 +163,45 @@ copy), matching the local deletion. If even that is refused (e.g. the file lives
 in a folder the user doesn't own), the dispatcher gives up gracefully: it marks
 the `sync_item` `skipped` so neither side re-syncs it and logs an actionable
 warning, rather than looping on a delete that can never succeed.
+
+## Local renames
+
+The rows of `sync_item` follow a local rename **as soon as it is seen**, those below a
+folder included, in the transaction that queues the `rename_remote`
+(`renames::follow_local`). The database then always describes the disk, however long the
+rename takes to reach Drive: the sync can be paused, Drive unreachable or the queue long.
+
+While its `rename_remote` is queued, an item is **waiting**: Drive still has it under its
+former name. Its row and Drive are matched by Drive id, never by name:
+
+- **The operation holds no path.** It moves the Drive item to where its row is when it
+  runs, so that several renames end up right.
+- **What is sent to Drive** in a folder that waits goes to the id of its row
+  (`runtime::ensure_remote_folder`). A folder on Drive whose name is out of date is never
+  taken for a new local one of that name. The order of the operations does not matter,
+  but for the [deletion of a folder](#local-side--inotify--debounce).
+- **What Drive reports** carries the former path (`continuous::local_path_of`). A waiting
+  item keeps the path of its row, so the local rename wins over one made on Drive
+  meanwhile. Anything in a folder that waits, or below one, is placed under the row of the
+  closest folder known, found by the ids the poller gives with the change.
+- **A renamed file** is also queued for `upload`, which does nothing when its content is
+  the one last synced.
+
+A row already at the new path gives way (`renames::make_room`): what it described was
+**replaced** on disk. If it is linked to a Drive item, that item is deleted by its id: its
+row is set apart under `.air-drive-partial/replaced/`, with only its `delete_remote`, and
+what Drive still reports about it is ignored. Otherwise its queued upload goes to the moved
+file. Two exceptions:
+
+- a file just imported from Drive in the renamed folder keeps its row;
+- a file that is not on Drive yet, renamed over a synced one, is how many programs save:
+  the row there stays, and its Drive file gets the new content (`renames::save_over`).
+
+An item renamed before it was ever uploaded is created under its new name. If the rename
+comes while it is being created, the `rename_remote` is queued once its Drive id is known.
+
+The local version of a [conflict](#conflicts), which the daemon renames itself, does not
+take the row along: it is a new file, and the row stays with the Drive file.
 
 ## Deletions on Drive
 
@@ -220,8 +257,8 @@ echo and dropped. So `apply_remote` checks the resolved path *before* the md5
 echo test: a path change on a known file enqueues a `rename_local` (mirroring the
 folder and gdoc rename branches) rather than a re-download, and a combined
 rename-plus-edit also queues a `download` onto the new path. After our own local
-rename, the `rename_remote` op has already rewritten the row's path, so the
-returning echo resolves to the same path and is correctly suppressed.
+rename, the row already has the new path, so the returning echo resolves to the
+same path and is correctly suppressed.
 
 ### Folder rename vs file move
 
@@ -351,6 +388,12 @@ so the tokens written by `air-drive link` are picked up by a running daemon
 without a restart (`link` also clears the `auth` block).
 
 ## Startup catch-up
+
+First, `reconcile::resume_local_renames` takes up the [local renames](#local-renames) that
+had not reached Drive: those given up after `MAX_ATTEMPTS` are tried again, as are the
+deletions of replaced items, since nothing on disk tells that they are due. A
+`rename_remote` with a path in its payload was queued by a version whose rows had not
+followed: they do now, unless the disk tells that the rename was undone.
 
 The event paths only see changes that happen *while the daemon runs*. A change
 made while it was stopped is recovered at the next start, from both sides:

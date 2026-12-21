@@ -16,13 +16,14 @@ use std::path::Path;
 
 use crate::config::SymlinkPolicy;
 use crate::daemon::in_flight::InFlightOps;
-use crate::drive::changes::RemoteChange;
+use crate::drive::changes::{FileSnapshot, FolderRef, RemoteChange};
 use crate::error::{Error, Result};
-use crate::reconcile::shortcut;
+use crate::reconcile::{conflict, shortcut};
 use crate::state::Db;
 use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
+use crate::state::renames;
 use crate::state::unix_now;
 use crate::watch::{LocalKind, WatchEvent, classify_local};
 
@@ -83,7 +84,7 @@ pub async fn apply_local(
             }
             // Conflict cleanup: if the deleted path is one side of an open
             // conflict_record, the user just resolved it — drop the row.
-            crate::reconcile::conflict::cleanup_on_local_delete(db, &rel).await?;
+            conflict::cleanup_on_local_delete(db, &rel).await?;
             if let Some(item) = item {
                 if item.trashed_at.is_some() {
                     // The row is a tombstone: this Deleted event is the echo of our
@@ -97,9 +98,8 @@ pub async fn apply_local(
                     // a folder above it: its rows are not settled yet.
                     return Ok(());
                 }
-                if item.state == ItemState::PendingLocal && item.remote_id.is_some() {
-                    // New on Drive and not downloaded yet: what was removed is
-                    // something else, which was at this path before.
+                if item.is_import_pending() {
+                    // What was removed is something else, which was at this path before.
                     return Ok(());
                 }
                 if item.remote_id.is_some() {
@@ -112,8 +112,7 @@ pub async fn apply_local(
                     )
                     .await?;
                 } else {
-                    // Never made it to Drive — just drop the sync_item.
-                    items::delete(db.connection(), item.id).await?;
+                    renames::drop_never_sent(db.connection(), item.id, unix_now()).await?;
                 }
             }
         }
@@ -138,39 +137,15 @@ pub async fn apply_local(
         WatchEvent::Renamed { from, to } => {
             let from_rel = strip_root(&from, local_root)?;
             let to_rel = strip_root(&to, local_root)?;
-            match items::get_by_relative_path(db.connection(), mapping_id, &from_rel).await? {
-                Some(item) if item.remote_id.is_none() => {
-                    // Renamed before its first upload landed: there is nothing on
-                    // Drive to move, and a `RenameRemote` would delete the row and
-                    // orphan the still-pending `Upload` (which then fails with
-                    // "sync_item vanished"). Just repath the row and (re)queue the
-                    // upload so the file lands at its new path.
-                    items::set_relative_path(db.connection(), item.id, &to_rel).await?;
-                    ops::enqueue(
-                        db.connection(),
-                        item.id,
-                        Operation::Upload,
-                        None,
-                        unix_now(),
-                    )
-                    .await?;
+            let item = items::get_by_relative_path(db.connection(), mapping_id, &from_rel).await?;
+            match item {
+                Some(item) if !conflict::set_aside(db, &from_rel, &to_rel).await? => {
+                    renames::follow_local(db.connection(), item.id, &to_rel, unix_now()).await?;
                 }
-                Some(item) => {
-                    let payload = ops::encode_payload(&ops::RenamePayload {
-                        new_relative_path: to_rel.to_string(),
-                    });
-                    ops::enqueue(
-                        db.connection(),
-                        item.id,
-                        Operation::RenameRemote,
-                        Some(&payload),
-                        unix_now(),
-                    )
-                    .await?;
-                }
-                None => {
-                    // Rename from outside the watched tree (or the daemon never
-                    // saw `from`). Treat as a fresh create at `to`.
+                _ => {
+                    // Renamed from outside the watched tree (or the daemon never saw
+                    // `from`), or the local version of a conflict: `from` stays the
+                    // path of the Drive file. Treat as a fresh create at `to`.
                     return Box::pin(apply_local(
                         WatchEvent::Created(to),
                         db,
@@ -387,24 +362,26 @@ pub async fn apply_remote(
 
     // The item is live on Drive: a removal still queued, such as one retried while
     // the desktop trash is full, must not run after a restore.
-    match items::get_by_remote_id(db.connection(), &change.file_id).await? {
+    let known = items::get_by_remote_id(db.connection(), &change.file_id).await?;
+    let Some(rel) = local_path_of(
+        db,
+        mapping_id,
+        &change.folders,
+        change.relative_path,
+        &file,
+        known.as_ref(),
+    )
+    .await?
+    else {
+        tracing::debug!(file_id = %file.id, "replaced locally, its deletion is on its way");
+        return Ok(());
+    };
+    match known {
         Some(item) => ops::cancel_local_delete(db.connection(), item.id).await?,
-        None => {
-            let path = change.relative_path.as_deref().unwrap_or(&file.name);
-            let path = if shortcut::is_native(&file.mime_type) {
-                shortcut::relative_path(path, &file.mime_type)
-            } else {
-                path.to_owned()
-            };
-            release_tombstoned_path(db, mapping_id, local_root, &path).await?;
-        }
+        None => release_tombstoned_path(db, mapping_id, local_root, &rel).await?,
     }
 
     if file.is_folder() {
-        let rel = change
-            .relative_path
-            .clone()
-            .unwrap_or_else(|| file.name.clone());
         match items::get_by_remote_id(db.connection(), &change.file_id).await? {
             None if items::get_by_relative_path(db.connection(), mapping_id, &rel)
                 .await?
@@ -472,11 +449,6 @@ pub async fn apply_remote(
         // path is the doc's path plus a per-type extension (`Notes` → `Notes.gdoc`),
         // and its `sync_item` is marked `skipped` so the local watcher never tries
         // to upload the pointer and `status` can surface it.
-        let base = change
-            .relative_path
-            .clone()
-            .unwrap_or_else(|| file.name.clone());
-        let rel = shortcut::relative_path(&base, &file.mime_type);
         match items::get_by_remote_id(db.connection(), &change.file_id).await? {
             None => {
                 let new_id = items::insert(
@@ -533,18 +505,14 @@ pub async fn apply_remote(
             // re-using this row, so no duplicate is created (#8). Checked before echo suppression because
             // a restore usually carries the same md5 the row still remembers.
             if item.trashed_at.is_some() {
-                let rel = change
-                    .relative_path
-                    .as_deref()
-                    .unwrap_or(&item.relative_path);
-                if !revive_tombstone(db, local_root, &item, rel).await? {
+                if !revive_tombstone(db, local_root, &item, &rel).await? {
                     return Ok(());
                 }
                 let payload = ops::encode_payload(&ops::DownloadPayload {
                     remote_id: file.id.clone(),
                     size: remote_size,
                     md5: remote_md5.clone(),
-                    relative_path: rel.to_owned(),
+                    relative_path: rel,
                 });
                 ops::enqueue(
                     db.connection(),
@@ -559,11 +527,9 @@ pub async fn apply_remote(
             // Rename / move: the file's resolved path changed. Propagate the move
             // locally (mirrors the folder + gdoc rename branches) instead of
             // letting echo suppression swallow a pure rename (same md5). After
-            // our OWN local rename, `RenameRemote` has already updated this row's
-            // path, so the echo resolves to the same path and skips this branch.
-            if let Some(new_rel) = change.relative_path.as_deref()
-                && new_rel != item.relative_path
-            {
+            // our OWN local rename, this row already has the new path, so the echo
+            // resolves to the same path and skips this branch.
+            if rel != item.relative_path {
                 // Distinguish a parent-folder rename from a genuine file move.
                 // When a folder is renamed in place on Drive its children keep
                 // the same parent id but their resolved path changes, and Drive
@@ -578,7 +544,7 @@ pub async fn apply_remote(
                 // behind. A genuine move (parent id differs) falls through to the
                 // per-file rename below.
                 let old_parent = parent_dir(&item.relative_path);
-                let new_parent = parent_dir(new_rel);
+                let new_parent = parent_dir(&rel);
                 if old_parent != new_parent
                     && !old_parent.is_empty()
                     && let Some(parent_id) = file.parents.first()
@@ -600,7 +566,7 @@ pub async fn apply_remote(
                     return Ok(());
                 }
                 let payload = ops::encode_payload(&ops::RenamePayload {
-                    new_relative_path: new_rel.to_string(),
+                    new_relative_path: rel.clone(),
                 });
                 ops::enqueue(
                     db.connection(),
@@ -620,7 +586,7 @@ pub async fn apply_remote(
                         remote_id: file.id.clone(),
                         size: remote_size,
                         md5: remote_md5.clone(),
-                        relative_path: new_rel.to_string(),
+                        relative_path: rel,
                     });
                     ops::enqueue(
                         db.connection(),
@@ -659,7 +625,7 @@ pub async fn apply_remote(
                     Ok((_, local_md5)) if local_md5 == remote_md5 => return Ok(()),
                     Ok((_, local_md5)) if local_md5 != last_synced_md5 => {
                         // Both sides changed since the last sync → conflict.
-                        crate::reconcile::conflict::open_conflict(
+                        conflict::open_conflict(
                             db,
                             item.id,
                             &canonical_local,
@@ -698,10 +664,6 @@ pub async fn apply_remote(
             // and packaged the full relative path into `change.relative_path`,
             // so a nested create (`docs/spec.txt` on Drive) lands at the right
             // place locally rather than being flattened to `<root>/spec.txt`.
-            let rel = change
-                .relative_path
-                .clone()
-                .unwrap_or_else(|| file.name.clone());
             // Echo of our own local create: a file we already track at this path
             // but not yet under this remote id (its `Upload` hasn't linked it).
             // Re-downloading it would duplicate/churn the freshly-uploaded file
@@ -749,6 +711,54 @@ pub async fn apply_remote(
         }
     }
     Ok(())
+}
+
+/// The local path of a live Drive item, or `None` when something else was renamed over
+/// it, or over a folder above it: its deletion from Drive is on its way.
+///
+/// It is where Drive has the item, unless a local rename has not reached Drive yet. The
+/// local rename wins: an item waiting to be renamed keeps the path of its row, and what is
+/// in a folder that waits, or below one, is found from the row of the closest folder known.
+async fn local_path_of(
+    db: &Db,
+    mapping_id: MappingId,
+    folders: &[FolderRef],
+    path_on_drive: Option<String>,
+    file: &FileSnapshot,
+    known: Option<&SyncItem>,
+) -> Result<Option<String>> {
+    let conn = db.connection();
+    if let Some(item) = known {
+        if renames::is_replaced(item) {
+            return Ok(None);
+        }
+        if renames::is_waiting(conn, item.id).await? {
+            return Ok(Some(item.relative_path.clone()));
+        }
+    }
+    let mut path = path_on_drive.unwrap_or_else(|| file.name.clone());
+    for (i, folder) in folders.iter().enumerate().rev() {
+        let Some(row) = items::get_by_remote_id(conn, &folder.id).await? else {
+            continue;
+        };
+        if renames::is_replaced(&row) {
+            return Ok(None);
+        }
+        if renames::is_waiting_at_or_above(conn, mapping_id, &row.relative_path).await? {
+            let below = folders[i + 1..].iter().map(|f| f.name.as_str());
+            path = std::iter::once(row.relative_path.as_str())
+                .chain(below)
+                .chain([file.name.as_str()])
+                .collect::<Vec<_>>()
+                .join("/");
+        }
+        break;
+    }
+    Ok(Some(if shortcut::is_native(&file.mime_type) {
+        shortcut::relative_path(&path, &file.mime_type)
+    } else {
+        path
+    }))
 }
 
 /// Make room at `rel` for a live Drive item when only a tombstone is there: it holds
@@ -886,6 +896,7 @@ mod tests {
                 trashed: false,
             }),
             relative_path: Some(rel.to_owned()),
+            folders: Vec::new(),
         }
     }
 
@@ -1083,7 +1094,7 @@ mod tests {
         let replaced = back_before_its_deletion(ItemKind::File, LocalKind::Dir, false).await;
         assert_eq!(replaced, ["delete_remote"]);
         let taken = back_before_its_deletion(ItemKind::File, LocalKind::File, true).await;
-        assert_eq!(taken, ["delete_remote", "upload"]);
+        assert_eq!(taken, ["delete_remote"]);
     }
 
     #[tokio::test]
@@ -1165,6 +1176,7 @@ mod tests {
                 removed: true,
                 file: None,
                 relative_path: None,
+                folders: Vec::new(),
             };
             apply_remote(change, &db, mapping_id, tmp.path(), &InFlightOps::new())
                 .await
@@ -1370,6 +1382,7 @@ mod tests {
                 trashed: false,
             }),
             relative_path: Some("newdir/note.txt".into()),
+            folders: Vec::new(),
         };
         apply_remote(
             change,
