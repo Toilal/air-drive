@@ -100,7 +100,7 @@ fn move_item(path: &Path, home_trash: Option<&Path>) -> io::Result<PathBuf> {
         }
     }
 
-    let top = filesystem_top(&parent, device);
+    let top = filesystem_top(&parent, &mount_points());
     let trash = top_trash(top, nix::unistd::getuid().as_raw())?;
     let recorded = source.strip_prefix(top).unwrap_or(&source);
     move_into(&trash, &source, recorded)
@@ -110,12 +110,50 @@ fn nearest_existing(path: &Path) -> Option<&Path> {
     path.ancestors().find(|p| p.exists())
 }
 
-/// Topmost directory above `dir` that is still on `device`.
-fn filesystem_top(dir: &Path, device: u64) -> &Path {
+/// The directory at or above `dir` where its filesystem is mounted.
+fn filesystem_top<'a>(dir: &'a Path, mounts: &[PathBuf]) -> &'a Path {
     dir.ancestors()
-        .take_while(|d| fs::metadata(d).is_ok_and(|m| m.dev() == device))
-        .last()
+        .find(|d| is_filesystem_top(d, mounts))
         .unwrap_or(dir)
+}
+
+/// The device number alone misses a bind mount, which shares the one of its source;
+/// the mount table alone misses a btrfs subvolume, which no rename leaves either.
+fn is_filesystem_top(dir: &Path, mounts: &[PathBuf]) -> bool {
+    let device = |d: &Path| fs::metadata(d).map(|m| m.dev()).ok();
+    match dir.parent() {
+        None => true,
+        Some(parent) => mounts.iter().any(|m| m == dir) || device(dir) != device(parent),
+    }
+}
+
+fn mount_points() -> Vec<PathBuf> {
+    fs::read("/proc/self/mountinfo")
+        .map(|table| parse_mount_points(&table))
+        .unwrap_or_default()
+}
+
+/// The fifth field of each line of `/proc/self/mountinfo`, whose blanks and
+/// backslashes are written as `\` and three octal digits.
+fn parse_mount_points(table: &[u8]) -> Vec<PathBuf> {
+    table
+        .split(|b| *b == b'\n')
+        .filter_map(|line| line.split(|b| *b == b' ').nth(4))
+        .map(|field| {
+            let mut out = Vec::with_capacity(field.len());
+            let mut rest = field;
+            while let Some((&byte, tail)) = rest.split_first() {
+                let escaped = (byte == b'\\')
+                    .then(|| tail.get(..3))
+                    .flatten()
+                    .and_then(|digits| std::str::from_utf8(digits).ok())
+                    .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+                out.push(escaped.unwrap_or(byte));
+                rest = if escaped.is_some() { &tail[3..] } else { tail };
+            }
+            PathBuf::from(OsString::from_vec(out))
+        })
+        .collect()
 }
 
 /// The user's trash at the top of a filesystem: `.Trash/<uid>` when an
@@ -442,6 +480,24 @@ mod tests {
         assert!(!fx.home_trash.exists());
         let relative = file.strip_prefix(shm).unwrap();
         assert!(info.contains(&format!("Path={}\n", relative.display())));
+    }
+
+    #[test]
+    fn mount_points_are_read_from_the_mount_table() {
+        let table = b"36 35 98:0 /src /home/me/My\\040Drive rw,noatime - ext4 /dev/sda1 rw\n\
+                      37 35 0:5 / /dev/shm rw shared:3 - tmpfs tmpfs rw\n";
+        let expected = ["/home/me/My Drive", "/dev/shm"].map(PathBuf::from);
+        assert_eq!(parse_mount_points(table), expected);
+        assert!(mount_points().contains(&PathBuf::from("/")));
+    }
+
+    #[test]
+    fn a_bind_mount_is_a_filesystem_top() {
+        let fx = fixture();
+        let dir = fx.root.join("a/b");
+        fs::create_dir_all(&dir).unwrap();
+        let mounts = [fx.root.join("a"), fx.root.clone()];
+        assert_eq!(filesystem_top(&dir, &mounts), fx.root.join("a"));
     }
 
     #[test]
