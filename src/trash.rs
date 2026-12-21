@@ -11,7 +11,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Shared trash directory at the top of a filesystem; also the prefix of the
@@ -32,27 +32,35 @@ pub fn move_to_trash(path: &Path) -> io::Result<()> {
 }
 
 /// Whether `path` is a trash directory sitting inside the synced `root`, or
-/// something in one. Nothing there may be synced: moving a file to such a trash
+/// something in one: the home trash, or the one at the top of the root's filesystem
+/// or of another one mounted below the root. Nothing there may be synced: moving a file to such a trash
 /// would otherwise look like a rename inside the tree.
 pub fn is_in_trash(path: &Path, root: &Path) -> bool {
-    is_in_trash_of(path, root, home_trash())
+    is_in_trash_of(path, root, home_trash(), |dir| {
+        is_filesystem_top(dir, &mount_points())
+    })
 }
 
-fn is_in_trash_of(path: &Path, root: &Path, home_trash: Option<&Path>) -> bool {
+fn is_in_trash_of(
+    path: &Path,
+    root: &Path,
+    home_trash: Option<&Path>,
+    is_filesystem_top: impl Fn(&Path) -> bool,
+) -> bool {
     if home_trash.is_some_and(|trash| path.starts_with(trash)) {
         return true;
     }
-    let Ok(relative) = path.strip_prefix(root) else {
-        return false;
-    };
-    match relative.components().next() {
-        Some(Component::Normal(name)) => {
-            let name = name.as_bytes();
-            name.strip_prefix(TOP_TRASH.as_bytes())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"-"))
-        }
-        _ => false,
-    }
+    path.ancestors()
+        .take_while(|dir| *dir != root)
+        .filter(|dir| dir.file_name().is_some_and(is_top_trash_name))
+        .filter_map(Path::parent)
+        .any(|top| top == root || is_filesystem_top(top))
+}
+
+fn is_top_trash_name(name: &OsStr) -> bool {
+    name.as_bytes()
+        .strip_prefix(TOP_TRASH.as_bytes())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"-"))
 }
 
 /// `$XDG_DATA_HOME/Trash`, symlinks resolved so that it compares with the
@@ -534,14 +542,18 @@ mod tests {
     fn trash_directories_inside_the_root_are_recognised() {
         let root = Path::new("/mnt/disk");
         let home = Path::new("/mnt/disk/.local/share/Trash");
-        let inside = |p: &str| is_in_trash_of(&root.join(p), root, Some(home));
+        let nested = root.join("nested");
+        let inside = |p: &str| is_in_trash_of(&root.join(p), root, Some(home), |dir| dir == nested);
         assert!(inside(".Trash"));
         assert!(inside(".Trash/1000/files/a.txt"));
         assert!(inside(".Trash-1000"));
         assert!(inside(".Trash-1000/files/a.txt"));
         assert!(inside(".local/share/Trash/files/a.txt"));
 
+        assert!(inside("nested/.Trash-1000/files/a.txt"));
+
         assert!(!inside(""));
+        assert!(!inside("nested/a.txt"));
         assert!(!inside(".Trashed"));
         assert!(!inside("sub/.Trash-1000/a.txt"));
         assert!(!inside(".local/share/a.txt"));

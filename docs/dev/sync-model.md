@@ -47,8 +47,8 @@ then. `apply_local` treats a deletion of a path that exists again, as the same k
 of item, as an edit of it.
 
 A desktop trash can sit **inside** the synced folder: `.Trash` or `.Trash-<uid>` when
-that folder is the top of a filesystem, or the home trash when it contains
-`$XDG_DATA_HOME`. The watcher and the local tree walks skip it
+that folder, or a folder below it, is the top of a filesystem, or the home trash when it
+contains `$XDG_DATA_HOME`. The watcher and the local tree walks skip it
 (`trash::is_in_trash`), and a move into it is a `Deleted`, not a `Renamed`.
 
 ### Remote side — changes.list + pageToken
