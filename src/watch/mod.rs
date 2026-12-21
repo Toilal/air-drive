@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use notify::event::{ModifyKind, RemoveKind, RenameMode};
+use notify::event::{ModifyKind, RenameMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
 use tokio::sync::mpsc;
 
@@ -298,10 +298,11 @@ fn convert_event(
                 out.push(WatchEvent::Modified(p.clone()));
             }
         }
-        EventKind::Remove(kind) => {
+        // The kind of removal does not tell a folder: a followed symlink to one is
+        // removed as a file.
+        EventKind::Remove(_) => {
             for p in paths {
-                let maybe_folder = kind != RemoveKind::File && has_ignored_name(p, ignore);
-                if maybe_folder || accepted(p) {
+                if has_ignored_name(p, ignore) || accepted(p) {
                     out.push(deletion(p.clone(), ignore));
                 }
             }
@@ -1012,7 +1013,7 @@ mod tests {
 
     #[test]
     fn a_folder_with_an_ignored_name_is_created_and_deleted() {
-        use notify::event::CreateKind;
+        use notify::event::{CreateKind, RemoveKind};
         let tmp = tempfile::tempdir().unwrap();
         let (dir, file) = (tmp.path().join("d~"), tmp.path().join("a.txt~"));
         std::fs::create_dir(&dir).unwrap();
@@ -1036,11 +1037,12 @@ mod tests {
 
         std::fs::remove_dir(&dir).unwrap();
         std::fs::remove_file(&file).unwrap();
-        assert_eq!(
-            convert(EventKind::Remove(RemoveKind::Folder), &dir),
-            vec![WatchEvent::DeletedIfDir(dir)]
-        );
-        assert_eq!(convert(EventKind::Remove(RemoveKind::File), &file), vec![]);
+        for (kind, path) in [(RemoveKind::Folder, dir), (RemoveKind::File, file)] {
+            assert_eq!(
+                convert(EventKind::Remove(kind), &path),
+                vec![WatchEvent::DeletedIfDir(path)]
+            );
+        }
     }
 
     /// Plain create / modify / delete still map straight through.
