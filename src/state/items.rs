@@ -5,8 +5,8 @@
 //! an event represents a real change or an echo, and writes it once an operation
 //! commits.
 
-use rusqlite::params;
 use rusqlite::types::Type as SqlType;
+use rusqlite::{OptionalExtension, params};
 use tokio_rusqlite::Connection;
 
 use crate::error::Result;
@@ -310,27 +310,33 @@ pub async fn rename_subtree(
             // `path` is either exactly `old` or starts with `old/`; splitting at
             // `old.len()` is a valid char boundary since `old` is a prefix.
             let new_path = format!("{}{}", new, &path[old.len()..]);
-            // Collision: a row already lives at the destination. Under a Drive
+            // Collision: a row already sits at the destination. Under a Drive
             // eventual-consistency cascade (#19) a child can be imported at the
             // *new* path (carrying the correct remote_id) before this rename
             // runs, so renaming the stale source row onto it would hit the unique
             // index on (mapping_id, relative_path). The already-applied target row
             // wins — drop the source row instead, so the move converges rather
-            // than wedging the queue.
-            let collisions: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM sync_item \
-                 WHERE mapping_id = ?1 AND relative_path = ?2 AND id != ?3",
-                params![mapping_id.0, new_path, id],
-                |r| r.get(0),
-            )?;
-            if collisions > 0 {
+            // than wedging the queue. A tombstone is no such row: it holds the path
+            // for its own file only, and gives way.
+            let occupant: Option<(i64, bool)> = tx
+                .query_row(
+                    "SELECT id, trashed_at IS NOT NULL FROM sync_item \
+                     WHERE mapping_id = ?1 AND relative_path = ?2 AND id != ?3",
+                    params![mapping_id.0, new_path, id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((_, false)) = occupant {
                 tx.execute("DELETE FROM sync_item WHERE id = ?1", params![id])?;
-            } else {
-                tx.execute(
-                    "UPDATE sync_item SET relative_path = ?1 WHERE id = ?2",
-                    params![new_path, id],
-                )?;
+                continue;
             }
+            if let Some((tombstone, true)) = occupant {
+                tx.execute("DELETE FROM sync_item WHERE id = ?1", params![tombstone])?;
+            }
+            tx.execute(
+                "UPDATE sync_item SET relative_path = ?1 WHERE id = ?2",
+                params![new_path, id],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -829,6 +835,36 @@ mod tests {
         assert!(get_by_id(conn, live).await.unwrap().is_some());
         assert!(get_by_id(conn, old).await.unwrap().is_none());
         assert!(get_by_id(conn, recent).await.unwrap().is_some());
+    }
+
+    /// The Drive id at `new/a.txt` after renaming `old`, which holds one, onto it.
+    async fn rename_onto_an_occupied_path(occupant_is_trashed: bool) -> Option<String> {
+        let (_tmp, db, mapping_id) = open_temp_with_mapping().await;
+        let conn = db.connection();
+        for (path, remote_id) in [("old/a.txt", "moved"), ("new/a.txt", "occupant")] {
+            let row = NewSyncItem {
+                remote_id: Some(remote_id.to_owned()),
+                ..sample(mapping_id, path)
+            };
+            let id = insert(conn, &row).await.unwrap();
+            if occupant_is_trashed && remote_id == "occupant" {
+                mark_trashed(conn, id, 1).await.unwrap();
+            }
+        }
+        rename_subtree(conn, mapping_id, "old", "new")
+            .await
+            .unwrap();
+        let rows = list_for_mapping(conn, mapping_id).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        rows[0].remote_id.clone()
+    }
+
+    #[tokio::test]
+    async fn rename_subtree_replaces_a_tombstone_but_not_a_live_row() {
+        let holder = rename_onto_an_occupied_path(true).await;
+        assert_eq!(holder.as_deref(), Some("moved"));
+        let holder = rename_onto_an_occupied_path(false).await;
+        assert_eq!(holder.as_deref(), Some("occupant"));
     }
 
     #[tokio::test]

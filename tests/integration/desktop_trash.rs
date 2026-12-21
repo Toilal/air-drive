@@ -416,6 +416,50 @@ async fn a_file_moved_out_of_a_trashed_folder_stays() {
 }
 
 #[tokio::test]
+async fn another_folder_can_be_renamed_to_the_name_of_a_trashed_one() {
+    let env = Env::new().await;
+    let old = env.synced_dir(None, "docs");
+    let old_a = env.synced_file(Some(&old), "docs/a.txt", b"old");
+    let new = env.synced_dir(None, "docs-new");
+    let new_a = env.synced_file(Some(&new), "docs-new/a.txt", b"new");
+    let daemon = env.start().await;
+    env.set_trashed(&[&old_a, &old], true);
+    wait_gone(&env.local("docs")).await;
+
+    {
+        let mut st = env.mock.state.lock().unwrap();
+        st.files.get_mut(&new).unwrap().name = "docs".to_owned();
+        st.change_log.push(ChangeEntry {
+            file_id: new.clone(),
+            removed: false,
+        });
+    }
+    wait_content(&env.local("docs/a.txt"), b"new").await;
+    tokio::time::sleep(SETTLE).await;
+    daemon.shutdown().await;
+    assert_eq!(
+        env.drive(),
+        [
+            ("a.txt", false),
+            ("a.txt", true),
+            ("docs", false),
+            ("docs", true)
+        ]
+        .map(|(n, t)| (n.to_owned(), t))
+    );
+    with_state_db(&env.fx, |conn| {
+        let linked: String = conn
+            .query_row(
+                "SELECT remote_id FROM sync_item WHERE relative_path = 'docs/a.txt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, new_a);
+    });
+}
+
+#[tokio::test]
 async fn permanently_deleted_folder_leaves_no_row_behind() {
     let env = Env::new().await;
     let dir = env.synced_dir(None, "docs");
