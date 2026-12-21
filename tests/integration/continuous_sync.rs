@@ -2832,6 +2832,22 @@ async fn us2_15_sub_folder_that_takes_the_place_of_its_folder_is_kept() {
     }
 }
 
+#[tokio::test]
+async fn us2_15_new_drive_file_in_a_replaced_folder_is_kept() {
+    let s = Synced::start_held(&["d/", "d/a.txt", "e/"], Held::Paused).await;
+    s.mock.insert_file(Some(&s.ids["e"]), "new.txt", b"v0");
+    s.wait_row("e/new.txt").await;
+    s.rename("d", "e");
+    s.wait_queued("delete_remote", 1).await;
+    s.release(Held::Paused);
+    s.converges(&[
+        ("e", "d", FOLDER),
+        ("e/a.txt", "d/a.txt", V0),
+        ("e/new.txt", "new", V0),
+    ])
+    .await;
+}
+
 /// The queue as an earlier version left it: the row at its former path, and the new one
 /// in the operation.
 #[tokio::test]

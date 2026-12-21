@@ -198,7 +198,8 @@ former name. Its row and Drive are matched by Drive id, never by name:
 A row already at the new path gives way (`renames::make_room`): what it described was
 **replaced** on disk. If it is linked to a Drive item, that item is deleted by its id: its
 row is set apart under `.air-drive-partial/replaced/`, with only its `delete_remote`, and
-what Drive still reports about it is ignored. Otherwise its queued upload goes to the moved
+what Drive still reports about it is ignored. What was just added to a replaced folder on
+Drive, and is not on disk yet, is moved to the folder that took its place first. Otherwise its queued upload goes to the moved
 file. Two exceptions:
 
 - a file just imported from Drive in the renamed folder keeps its row;

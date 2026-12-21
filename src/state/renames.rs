@@ -171,9 +171,18 @@ fn replace(tx: &Transaction<'_>, item: &SyncItem, now: i64) -> rusqlite::Result<
         for row in elsewhere {
             replace(tx, &row, now)?;
         }
+        let mut imported: Vec<String> = Vec::new();
         for row in inside {
-            if row.id != item.id && !row.is_import_pending() {
+            if row.id == item.id {
+                continue;
+            }
+            if !row.is_import_pending() {
                 delete(tx, &row)?;
+            } else if !imported.iter().any(|dir| is_below(&row, dir)) {
+                // New on Drive in the folder that is to be deleted there: it goes to the
+                // one that took its place first.
+                ops::insert(tx, row.id, Operation::RenameRemote, None, now)?;
+                imported.push(row.relative_path);
             }
         }
     }
@@ -218,6 +227,12 @@ fn subtree(
     .collect()
 }
 
+fn is_below(row: &SyncItem, folder: &str) -> bool {
+    row.relative_path
+        .strip_prefix(folder)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// The rows on Drive at or below `folder`: those Drive has in it, and the topmost of those
 /// it has elsewhere, as they wait to be moved there.
 fn by_place(
@@ -226,12 +241,7 @@ fn by_place(
 ) -> rusqlite::Result<(Vec<SyncItem>, Vec<SyncItem>)> {
     let (mut inside, mut elsewhere) = (Vec::new(), Vec::<SyncItem>::new());
     for row in subtree(tx, folder.mapping_id, &folder.relative_path)? {
-        let below_one = |above: &SyncItem| {
-            row.relative_path
-                .strip_prefix(&above.relative_path)
-                .is_some_and(|rest| rest.starts_with('/'))
-        };
-        if row.remote_id.is_none() || elsewhere.iter().any(below_one) {
+        if row.remote_id.is_none() || elsewhere.iter().any(|e| is_below(&row, &e.relative_path)) {
             continue;
         }
         if row.id != folder.id && has_op(tx, &row, Operation::RenameRemote)? {
@@ -777,15 +787,18 @@ mod tests {
     async fn a_replaced_folder_leaves_with_what_it_contained() {
         let s = State::new(&["d/", "e/", "e/a"]).await;
         s.add("e/new", None, ItemState::PendingLocal).await;
-        s.add("e/imported", Some("i"), ItemState::PendingLocal)
-            .await;
+        for (path, id) in [("e/imported", "i"), ("e/more/", "m"), ("e/more/x", "x")] {
+            s.add(path, Some(id), ItemState::PendingLocal).await;
+        }
         s.rename("d", "e").await;
         assert_eq!(
             s.rows().await,
             [
                 "(replaced) = e/: delete_remote",
                 "e = d/: rename_remote",
-                "e/imported = i: ",
+                "e/imported = i: rename_remote",
+                "e/more = m: rename_remote",
+                "e/more/x = x: ",
                 "e/new = -: ",
             ]
         );
