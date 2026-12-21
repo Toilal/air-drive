@@ -299,6 +299,62 @@ pub async fn on_drive_in(conn: &Connection, id: ItemId) -> Result<Vec<ItemId>> {
     .map_err(Into::into)
 }
 
+/// Cancel the deletion on Drive of the folders above `path`, for something to go there.
+/// What else they contained and is not `on_disk` any more is deleted by itself instead.
+/// `false` when none of them is being deleted.
+pub async fn bring_back(
+    conn: &Connection,
+    mapping_id: MappingId,
+    path: &str,
+    on_disk: impl Fn(&str) -> bool + Send + 'static,
+    now: i64,
+) -> Result<bool> {
+    let path = path.to_owned();
+    conn.call(move |c| {
+        let tx = c.transaction()?;
+        let mut deleted = None;
+        for (end, _) in path.match_indices('/') {
+            if let Some(folder) = item_at(&tx, mapping_id, &path[..end])?
+                && has_op(&tx, &folder, Operation::DeleteRemote)?
+            {
+                deleted = Some(folder);
+                break;
+            }
+        }
+        let Some(deleted) = deleted else {
+            return Ok(false);
+        };
+        for row in subtree(&tx, mapping_id, &deleted.relative_path)? {
+            if path.starts_with(&format!("{}/", row.relative_path)) {
+                tx.execute(
+                    "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2",
+                    params![row.id.0, Operation::DeleteRemote.as_sql()],
+                )?;
+            } else if !on_disk(&row.relative_path) {
+                if row.remote_id.is_none() {
+                    delete(&tx, &row)?;
+                } else {
+                    delete_on_drive(&tx, &row, now)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Queue the deletion on Drive of an item that is gone from the disk, unless it was not
+/// there yet.
+fn delete_on_drive(tx: &Transaction<'_>, item: &SyncItem, now: i64) -> rusqlite::Result<()> {
+    let was_there = item.trashed_at.is_none() && !item.is_import_pending();
+    if was_there && !has_op(tx, item, Operation::DeleteRemote)? {
+        ops::insert(tx, item.id, Operation::DeleteRemote, None, now)?;
+    }
+    Ok(())
+}
+
 /// Drop these rows with their operations. Returns their paths, parents first.
 pub async fn forget(conn: &Connection, ids: Vec<ItemId>) -> Result<Vec<String>> {
     conn.call(move |c| {
@@ -350,10 +406,7 @@ pub async fn drop_never_sent(conn: &Connection, id: ItemId, now: i64) -> Result<
         if let Some(item) = item {
             let (inside, elsewhere) = by_place(&tx, &item)?;
             for row in inside.into_iter().chain(elsewhere) {
-                let is_there = row.trashed_at.is_none() && !row.is_import_pending();
-                if is_there && !has_op(&tx, &row, Operation::DeleteRemote)? {
-                    ops::insert(&tx, row.id, Operation::DeleteRemote, None, now)?;
-                }
+                delete_on_drive(&tx, &row, now)?;
             }
             for row in subtree(&tx, item.mapping_id, &item.relative_path)? {
                 if row.remote_id.is_none() {
@@ -714,6 +767,35 @@ mod tests {
             let queued = is_waiting(conn, row.id).await.unwrap();
             assert_eq!(queued, expected || item == "a/b", "{item} to {path}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_folder_brought_back_leaves_the_rest_to_be_deleted() {
+        let s = State::new(&["g/", "g/h/", "g/h/z", "g/there", "k/", "k/y"]).await;
+        s.add("g/new", Some("g/new"), ItemState::PendingLocal).await;
+        s.add("g/unsent", None, ItemState::PendingLocal).await;
+        let bring_back = async |path: &str| {
+            let on_disk = |path: &str| path == "g/there";
+            bring_back(s.db.connection(), s.mapping_id, path, on_disk, 1)
+                .await
+                .unwrap()
+        };
+        assert!(!bring_back("g/h/x").await);
+        s.queue("g", Operation::DeleteRemote).await;
+        assert!(!bring_back("k/x").await);
+        assert!(bring_back("g/h/x").await);
+        assert_eq!(
+            s.rows().await,
+            [
+                "g = g/: ",
+                "g/h = g/h/: ",
+                "g/h/z = g/h/z: delete_remote",
+                "g/new = g/new: ",
+                "g/there = g/there: ",
+                "k = k/: ",
+                "k/y = k/y: ",
+            ]
+        );
     }
 
     #[tokio::test]

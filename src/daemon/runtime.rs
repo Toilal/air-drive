@@ -859,8 +859,11 @@ async fn rename_on_disk(
 
     let mut renamed = tokio::fs::rename(&old_local, &new_local).await;
     if is_not_found(&renamed) && is_there(&old_local) {
+        let root = local_root.to_owned();
+        let on_disk = move |path: &str| is_there(&root.join(path));
+        let conn = db.connection();
         let was_deleted =
-            ops::cancel_remote_delete_above(db.connection(), item.mapping_id, new_rel).await?;
+            renames::bring_back(conn, item.mapping_id, new_rel, on_disk, unix_now()).await?;
         if is_settling
             && !was_deleted
             && is_folder_missing(db, local_root, item.mapping_id, new_rel).await?

@@ -3569,6 +3569,29 @@ async fn us2_17_file_moved_on_drive_into_a_folder_deleted_locally_is_kept() {
     }
 }
 
+/// A folder moved out of the synced one is reported alone, not what it contained.
+#[tokio::test]
+async fn us2_17_folder_brought_back_does_not_bring_what_it_contained() {
+    for seen in [false, true] {
+        let paths = ["g/", "g/h/", "g/h/z.txt", "g/k/", "g/y.txt", "x.txt"];
+        let s = Synced::start_held(&paths, Held::Paused).await;
+        s.wait_first_poll().await;
+        s.move_on_drive("x.txt", "g/h", "x.txt");
+        s.wait_queued("rename_local", 1).await;
+        std::fs::rename(s.local("g"), s.fx.config_dir.join("moved")).unwrap();
+        if seen {
+            s.wait_queued("delete_remote", 1).await;
+        }
+        s.release(Held::Paused);
+        s.converges(&[
+            ("g", "g", FOLDER),
+            ("g/h", "g/h", FOLDER),
+            ("g/h/x.txt", "x.txt", V0),
+        ])
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn us2_17_rename_into_a_new_folder_under_a_former_name_is_not_redirected() {
     for renamed in [Side::Local, Side::Drive] {

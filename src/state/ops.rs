@@ -468,28 +468,6 @@ pub async fn cancel_remote_delete(conn: &Connection, item: &SyncItem) -> Result<
     .map_err(Into::into)
 }
 
-/// Drop the pending `DeleteRemote` of each folder above `relative_path`. Returns whether
-/// there was any.
-pub async fn cancel_remote_delete_above(
-    conn: &Connection,
-    mapping_id: MappingId,
-    relative_path: &str,
-) -> Result<bool> {
-    let path = relative_path.to_owned();
-    conn.call(move |c| {
-        let dropped = c.execute(
-            "DELETE FROM pending_operation WHERE op = ?1 AND sync_item_id IN (
-                SELECT id FROM sync_item
-                WHERE mapping_id = ?2 AND kind = 'dir'
-                  AND substr(?3, 1, length(relative_path) + 1) = relative_path || '/')",
-            params![Operation::DeleteRemote.as_sql(), mapping_id.0, path],
-        )?;
-        Ok(dropped > 0)
-    })
-    .await
-    .map_err(Into::into)
-}
-
 /// Whether an operation of this kind is queued for an item.
 pub async fn is_queued(conn: &Connection, id: ItemId, op: Operation) -> Result<bool> {
     conn.call(move |c| {

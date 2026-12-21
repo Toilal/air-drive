@@ -244,7 +244,7 @@ A `rename_local` can be queued before a local rename and run after it:
   with what is on disk.
 - **It brings back a folder deleted locally**, for the item moved into it on Drive to stay on
   both sides. The `delete_remote` of the folder waits for it (`ops::local_rename_into`), and
-  is cancelled.
+  is replaced by that of each other item the folder contained (`renames::bring_back`).
 
 The local version of a [conflict](#conflicts), which the daemon renames itself, does not
 take the row along: it is a new file, and the row stays with the Drive file.
