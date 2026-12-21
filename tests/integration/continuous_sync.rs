@@ -2497,6 +2497,53 @@ async fn us2_15_change_of_a_file_waiting_to_be_renamed_updates_it() {
     }
 }
 
+/// Everything happens within the window of the debouncer.
+#[tokio::test]
+async fn us2_15_changes_right_after_a_rename_are_not_lost() {
+    let s = Synced::start(&["a.txt", "d/", "d/x.txt", "gone.txt", "k/", "m.txt"]).await;
+    s.rename("a.txt", "b.txt");
+    s.write("b.txt", b"v1");
+    s.rename("m.txt", "k/m.txt");
+    s.write("k/m.txt", b"v1");
+    s.rename("d", "e");
+    // The time for the watcher to follow the folder.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    s.write("e/x.txt", b"v1");
+    s.write("e/new.txt", b"v0");
+    std::fs::create_dir(s.local("d")).unwrap();
+    s.write("d/new.txt", b"v0");
+    s.rename("gone.txt", "gone2.txt");
+    std::fs::remove_file(s.local("gone2.txt")).unwrap();
+    s.converges(&[
+        ("b.txt", "a.txt", V1),
+        ("d", "new", FOLDER),
+        ("d/new.txt", "new", V0),
+        ("e", "d", FOLDER),
+        ("e/new.txt", "new", V0),
+        ("e/x.txt", "d/x.txt", V1),
+        ("k", "k", FOLDER),
+        ("k/m.txt", "m.txt", V1),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn us2_15_change_right_before_a_rename_is_not_lost() {
+    let s = Synced::start(&["a.txt", "d/", "d/x.txt"]).await;
+    s.write("a.txt", b"v1");
+    s.rename("a.txt", "b.txt");
+    s.write("d/x.txt", b"v1");
+    s.write("d/new.txt", b"v0");
+    s.rename("d", "e");
+    s.converges(&[
+        ("b.txt", "a.txt", V1),
+        ("e", "d", FOLDER),
+        ("e/new.txt", "new", V0),
+        ("e/x.txt", "d/x.txt", V1),
+    ])
+    .await;
+}
+
 /// The upload runs once the folder is renamed on disk, and before the daemon sees it.
 #[tokio::test]
 async fn us2_15_upload_queued_before_the_rename_of_its_folder_is_not_lost() {

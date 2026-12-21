@@ -60,6 +60,14 @@ Renames in a row (`a` to `b`, then `b` to `c`) are followed as one, by the debou
 by the watcher when an intermediate folder with an ignored name was already gone when its
 rename was read.
 
+The debouncer reports events in the order they happened, and **never loses a rename** to
+what follows it on the same path, since it is what tells which item is there:
+
+- an edit of the renamed file is part of the `Renamed`, whose handling checks the content;
+- its deletion becomes the `Deleted` of the former path;
+- what happened in a folder just before its rename is reported after it, under the new
+  path.
+
 When something with an ignored name is removed or moved out of the tree, nothing on disk
 tells what it was. The watcher emits a `DeletedIfDir`, which `apply_local` handles as a
 `Deleted` when a folder is synced at that path, and drops otherwise.
