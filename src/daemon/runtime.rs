@@ -255,7 +255,7 @@ async fn execute(
     in_flight: &InFlightOps,
     op: &PendingOperation,
 ) -> Result<()> {
-    let item = items::get_by_id(db.connection(), op.sync_item_id)
+    let mut item = items::get_by_id(db.connection(), op.sync_item_id)
         .await?
         .ok_or_else(|| Error::Mapping(format!("sync_item {} vanished", op.sync_item_id.0)))?;
 
@@ -285,6 +285,16 @@ async fn execute(
                 }
                 Err(e) => return Err(e),
             };
+
+            // A file at a tombstoned path is a new file: updating the old id would
+            // write into Drive's trash.
+            if item.trashed_at.is_some() {
+                items::detach_remote(db.connection(), item.id).await?;
+                item.remote_id = None;
+                item.size = None;
+                item.md5 = None;
+                item.trashed_at = None;
+            }
 
             // Echo suppression: the reconciler enqueues an Upload for every local
             // Modified/Created event without computing the fingerprint first

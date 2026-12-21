@@ -436,6 +436,22 @@ pub async fn clear_trashed(conn: &Connection, id: ItemId) -> Result<()> {
     .map_err(Into::into)
 }
 
+/// Cut an item loose from its remote file: clears the `remote_id`, the synced
+/// fingerprint and the tombstone, so the next upload creates a new remote file.
+pub async fn detach_remote(conn: &Connection, id: ItemId) -> Result<()> {
+    conn.call(move |c| {
+        c.execute(
+            "UPDATE sync_item \
+             SET remote_id = NULL, size = NULL, md5 = NULL, trashed_at = NULL \
+             WHERE id = ?1",
+            params![id.0],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Permanently delete tombstones trashed strictly before `cutoff` (a Unix epoch
 /// second). Returns the number of rows reclaimed. Live items (`trashed_at IS NULL`)
 /// are never touched.

@@ -1303,6 +1303,77 @@ async fn us2_8_trash_then_restore_no_duplicate() {
     });
 }
 
+/// A file recreated at a path whose remote was trashed is a new file: it must be
+/// uploaded under a new id, not written into the trashed one.
+#[tokio::test]
+async fn us2_8b_recreating_a_trashed_file_uploads_a_new_one() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let content = b"same bytes as before";
+    let remote_id = mock.insert_file(Some(&root_id), "doc.txt", content);
+
+    let fx = fs_fixture();
+    fx.populate_local(&[("doc.txt", content)]);
+    fx.write_default_config();
+    fx.write_token_file();
+    seed_synced_state(
+        &fx,
+        &mock,
+        &root_id,
+        &[SyncedItem {
+            relative_path: "doc.txt",
+            remote_id: &remote_id,
+            content,
+        }],
+    );
+
+    let mut daemon = DaemonProcess::spawn(&fx, &mock, &["--remote-poll-interval", "10"]).await;
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.files.get_mut(&remote_id).unwrap().trashed = true;
+        st.change_log.push(common::ChangeEntry {
+            file_id: remote_id.clone(),
+            removed: false,
+        });
+    }
+    let gone = wait_until(T_REMOTE_TO_LOCAL, || async {
+        !fx.local_dir.join("doc.txt").exists()
+    })
+    .await;
+    assert!(gone, "trash should remove local doc.txt");
+
+    // Let the watcher deliver the removal's own event before recreating the file.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    std::fs::write(fx.local_dir.join("doc.txt"), content).unwrap();
+
+    let uploaded = wait_until(T_LOCAL_TO_REMOTE, || async {
+        let st = mock.state.lock().unwrap();
+        st.files
+            .iter()
+            .any(|(id, f)| *id != remote_id && f.name == "doc.txt" && f.content == content)
+    })
+    .await;
+    assert!(
+        uploaded,
+        "the recreated file should be uploaded as a new one; alive? {:?}",
+        daemon.poll_alive()
+    );
+    daemon.shutdown().await;
+
+    assert!(mock.state.lock().unwrap().files[&remote_id].trashed);
+    with_state_db(&fx, |conn| {
+        let (linked, trashed): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT remote_id, trashed_at FROM sync_item WHERE relative_path = 'doc.txt'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_ne!(linked, remote_id);
+        assert!(trashed.is_none());
+    });
+}
+
 // ---------------------------------------------------------------------------
 // a PERMANENT delete (removed=true, loss of access) removes the local file and
 // drops the row entirely — no tombstone, since there is nothing to restore (#8)
