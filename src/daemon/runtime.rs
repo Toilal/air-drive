@@ -461,7 +461,8 @@ async fn execute(
 
         // The item was trashed on Drive meanwhile and its local copy is already
         // gone. A restore clears the tombstone before it queues anything.
-        Operation::Download | Operation::DeleteLocal if item.trashed_at.is_some() => {}
+        Operation::Download | Operation::WriteShortcut | Operation::DeleteLocal
+            if item.trashed_at.is_some() => {}
 
         Operation::Download => {
             let dl: ops::DownloadPayload = ops::decode_payload(&op.payload)?;

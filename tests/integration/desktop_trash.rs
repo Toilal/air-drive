@@ -406,6 +406,37 @@ async fn a_folder_restored_under_another_name_comes_back_there() {
     );
 }
 
+/// Its write was still being retried when the doc was trashed.
+#[tokio::test]
+async fn the_shortcut_of_a_trashed_doc_is_not_written_again() {
+    let env = Env::new().await;
+    env.insert_row("Notes.gdoc", "file", "doc", None);
+    with_state_db(&env.fx, |conn| {
+        conn.execute_batch(
+            r#"UPDATE sync_item SET state = 'skipped', trashed_at = unixepoch();
+             INSERT INTO pending_operation
+                (sync_item_id, op, payload, attempts, next_attempt_at, enqueued_at)
+             SELECT id, 'write_shortcut',
+                '{"content": "{}"}',
+                1, 0, 0 FROM sync_item;"#,
+        )
+        .unwrap();
+    });
+    let daemon = env.start().await;
+    let done = wait_until(TIMEOUT, || async {
+        with_state_db(&env.fx, |conn| {
+            conn.query_row("SELECT COUNT(*) FROM pending_operation", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+                == 0
+        })
+    });
+    assert!(done.await, "the write should be settled");
+    daemon.shutdown().await;
+    assert!(!env.local("Notes.gdoc").exists());
+}
+
 /// Within one poll, in both orders: what Drive moved out of the folder is kept.
 #[tokio::test]
 async fn a_file_moved_out_of_a_trashed_folder_stays() {
