@@ -328,7 +328,13 @@ pub async fn apply_remote(
         // good, so remove the local copy and drop the row — no tombstone, since
         // there's nothing to restore.
         if let Some(item) = items::get_by_remote_id(db.connection(), &change.file_id).await? {
-            enqueue_local_delete(db, item.id, false).await?;
+            if item.trashed_at.is_none() {
+                enqueue_local_delete(db, item.id, false).await?;
+            } else if !exists(&local_root.join(&item.relative_path)) {
+                // The local copy went when the file was trashed. A file recreated
+                // there since keeps the row, on which it is uploaded.
+                items::delete(db.connection(), item.id).await?;
+            }
         }
         return Ok(());
     }
@@ -952,6 +958,33 @@ mod tests {
     async fn a_file_recreated_at_a_tombstoned_path_keeps_it() {
         let holder = file_landing_on_a_tombstone(true).await;
         assert_eq!(holder.as_deref(), Some("a.txt"));
+    }
+
+    #[tokio::test]
+    async fn emptying_the_drive_trash_drops_the_tombstone() {
+        let (tmp, db, mapping_id) = setup().await;
+        for rel in ["gone.txt", "recreated.txt"] {
+            let id = insert_synced(&db, mapping_id, rel, ItemKind::File).await;
+            items::mark_trashed(db.connection(), id, 5).await.unwrap();
+        }
+        std::fs::write(tmp.path().join("recreated.txt"), b"new").unwrap();
+        for rel in ["gone.txt", "recreated.txt"] {
+            let change = RemoteChange {
+                file_id: rel.to_owned(),
+                removed: true,
+                file: None,
+                relative_path: None,
+            };
+            apply_remote(change, &db, mapping_id, tmp.path(), &InFlightOps::new())
+                .await
+                .unwrap();
+        }
+        let rows = items::list_for_mapping(db.connection(), mapping_id)
+            .await
+            .unwrap();
+        let paths: Vec<_> = rows.iter().map(|i| i.relative_path.as_str()).collect();
+        assert_eq!(paths, ["recreated.txt"]);
+        assert!(ops::count_by_op(db.connection()).await.unwrap().is_empty());
     }
 
     #[tokio::test]
