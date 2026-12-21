@@ -351,7 +351,8 @@ pub async fn rename_subtree(
 /// deletion.
 ///
 /// With `trashed_at` set, files known to Drive become tombstones, so that a restore
-/// re-links them; everything else is dropped.
+/// re-links them; everything else is dropped. Conflicts below the folder are closed:
+/// neither copy is there any more.
 pub async fn settle_deleted_subtree(
     conn: &Connection,
     mapping_id: MappingId,
@@ -362,6 +363,12 @@ pub async fn settle_deleted_subtree(
     conn.call(move |c| {
         let tx = c.transaction()?;
         let below = format!("{folder}/");
+        tx.execute(
+            "DELETE FROM conflict_record WHERE sync_item_id IN
+                (SELECT id FROM sync_item
+                 WHERE mapping_id = ?1 AND substr(relative_path, 1, length(?2)) = ?2)",
+            params![mapping_id.0, below],
+        )?;
         if let Some(at) = trashed_at {
             tx.execute(
                 "UPDATE sync_item SET trashed_at = ?1
@@ -814,6 +821,23 @@ mod tests {
             deleted_subtree(None).await,
             expected.map(|(p, t)| (p.to_owned(), t))
         );
+    }
+
+    #[tokio::test]
+    async fn settle_deleted_subtree_closes_the_conflicts_below() {
+        use crate::state::conflicts;
+        let (_tmp, db, mapping_id) = open_temp_with_mapping().await;
+        let conn = db.connection();
+        for path in ["d/a.txt", "other.txt"] {
+            let id = insert(conn, &sample(mapping_id, path)).await.unwrap();
+            conflicts::insert(conn, id, path, "copy", 1).await.unwrap();
+        }
+        settle_deleted_subtree(conn, mapping_id, "d", Some(7))
+            .await
+            .unwrap();
+        let open = conflicts::list_unresolved(conn).await.unwrap();
+        let paths: Vec<_> = open.iter().map(|c| &c.original_relative_path).collect();
+        assert_eq!(paths, ["other.txt"]);
     }
 
     #[tokio::test]
