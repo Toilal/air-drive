@@ -3508,6 +3508,26 @@ async fn us2_17_folder_moved_on_drive_into_what_is_moved_into_it_locally_stays_o
     }
 }
 
+#[tokio::test]
+async fn us2_17_folder_moved_on_drive_into_one_that_was_in_it_goes_there() {
+    let paths = ["p/", "p/a/", "p/a/1.txt", "p/a/b/", "p/a/b/2.txt"];
+    let s = Synced::start_held(&paths, Held::Paused).await;
+    s.wait_first_poll().await;
+    s.rename_seen("p", "q").await;
+    s.move_on_drive("p/a/b", "p", "b");
+    s.move_on_drive("p/a", "p/a/b", "a");
+    s.wait_queued("rename_local", 2).await;
+    s.release(Held::Paused);
+    s.converges(&[
+        ("q", "p", FOLDER),
+        ("q/b", "p/a/b", FOLDER),
+        ("q/b/2.txt", "p/a/b/2.txt", V0),
+        ("q/b/a", "p/a", FOLDER),
+        ("q/b/a/1.txt", "p/a/1.txt", V0),
+    ])
+    .await;
+}
+
 /// When the folder a file is moved into on Drive is deleted locally.
 #[derive(Debug, Clone, Copy)]
 enum Deleted {

@@ -407,16 +407,24 @@ pub async fn link_remote(
 ///
 /// `false` when it can move to `path`, or could once a move made on Drive has run.
 pub async fn stays_out(conn: &Connection, item: &SyncItem, path: &str, now: i64) -> Result<bool> {
-    let Some((folder, _)) = path.rsplit_once('/') else {
-        return Ok(false);
-    };
-    let is_inside =
-        folder == item.relative_path || folder.starts_with(&format!("{}/", item.relative_path));
-    if !is_inside || !is_waiting_at_or_above(conn, item.mapping_id, folder).await? {
-        return Ok(false);
+    let (mapping_id, above, path) = (item.mapping_id, item.relative_path.clone(), path.to_owned());
+    let is_moved_into_it: bool = conn
+        .call(move |c| {
+            Ok(c.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+                    WHERE o.op = ?1 AND i.mapping_id = ?2
+                      AND substr(i.relative_path, 1, length(?3) + 1) = ?3 || '/'
+                      AND substr(?4, 1, length(i.relative_path) + 1) = i.relative_path || '/')",
+                params![Operation::RenameRemote.as_sql(), mapping_id.0, above, path],
+                |r| r.get(0),
+            )?)
+        })
+        .await?;
+    if is_moved_into_it {
+        ops::enqueue(conn, item.id, Operation::RenameRemote, None, now).await?;
     }
-    ops::enqueue(conn, item.id, Operation::RenameRemote, None, now).await?;
-    Ok(true)
+    Ok(is_moved_into_it)
 }
 
 /// Whether the rename of this very item is waiting.
@@ -688,13 +696,15 @@ mod tests {
 
     #[tokio::test]
     async fn only_an_item_going_into_what_waits_in_it_stays_out() {
-        let s = State::new(&["a/", "b/", "c/", "c/d/"]).await;
+        let s = State::new(&["a/", "b/", "c/", "c/d/", "p/", "p/e/", "p/e/f/"]).await;
         s.rename("b", "a/b").await;
+        s.rename("p", "q").await;
         for (item, path, expected) in [
             ("a", "a", false),
             ("a", "ab/a", false),
             ("a/b", "a/c", false),
             ("c", "c/d/c", false),
+            ("q/e", "q/e/f/e", false),
             ("a", "a/b/a", true),
         ] {
             let row = s.id(item).await;
