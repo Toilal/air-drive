@@ -98,10 +98,13 @@ fn combine(ev: WatchEvent, pending: &mut Pending, deadline: Instant) -> Option<W
         (_, None) => Some(ev),
         // The reconciler checks the content of a renamed file.
         (WatchEvent::Created(_) | WatchEvent::Modified(_), Some(_)) => None,
-        (WatchEvent::Deleted(path) | WatchEvent::DeletedIfDir(path), Some(source)) => {
-            pending.remove(path);
-            // An event at the source is about what took its place, and wins.
-            (!pending.contains_key(&source)).then_some(WatchEvent::Deleted(source))
+        // Both are gone: what was renamed, and what it may have replaced. An event at the
+        // source is about what took its place, and wins.
+        (WatchEvent::Deleted(_) | WatchEvent::DeletedIfDir(_), Some(source)) => {
+            pending
+                .entry(source.clone())
+                .or_insert((WatchEvent::Deleted(source), deadline));
+            Some(ev)
         }
     }
 }
@@ -256,14 +259,20 @@ mod tests {
         let edited = [renamed("a", "b"), Modified("b".into())];
         assert_eq!(debounced(&edited).await, [renamed("a", "b")]);
         let deleted = [renamed("a", "b"), Deleted("b".into())];
-        assert_eq!(debounced(&deleted).await, [Deleted("a".into())]);
+        assert_eq!(
+            debounced(&deleted).await,
+            [Deleted("a".into()), Deleted("b".into())]
+        );
         let replaced = [renamed("a", "c"), renamed("b", "c")];
         assert_eq!(
             debounced(&replaced).await,
             [renamed("b", "c"), Deleted("a".into())]
         );
         let recreated = [renamed("a", "b"), Created("a".into()), Deleted("b".into())];
-        assert_eq!(debounced(&recreated).await, [Created("a".into())]);
+        assert_eq!(
+            debounced(&recreated).await,
+            [Created("a".into()), Deleted("b".into())]
+        );
     }
 
     #[tokio::test]

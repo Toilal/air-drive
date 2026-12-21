@@ -64,7 +64,7 @@ The debouncer reports events in the order they happened, and **never loses a ren
 what follows it on the same path, since it is what tells which item is there:
 
 - an edit of the renamed file is part of the `Renamed`, whose handling checks the content;
-- its deletion becomes the `Deleted` of the former path;
+- its deletion is also the `Deleted` of the former path;
 - what happened in a folder just before its rename is reported after it, under the new
   path.
 
