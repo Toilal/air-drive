@@ -2175,6 +2175,18 @@ impl Synced {
         std::fs::rename(self.fx.config_dir.join("moved"), self.local(rel)).unwrap();
     }
 
+    /// The renames queued so far failed once, and are tried again in a few seconds.
+    fn retry_renames_later(&self) {
+        with_state_db(&self.fx, |c| {
+            c.execute(
+                "UPDATE pending_operation SET attempts = 1, next_attempt_at = next_attempt_at + 5
+                 WHERE op = 'rename_remote'",
+                [],
+            )
+        })
+        .unwrap();
+    }
+
     /// Leave time for something unwanted to happen, then check that what is in `d` is
     /// all there, on disk and as new items on Drive, and nothing in the desktop trash.
     async fn settle_uploaded_again(mut self) {
@@ -2227,6 +2239,75 @@ async fn us2_14_folder_back_while_its_deletion_runs_is_uploaded_again() {
     s.settle_uploaded_again().await;
 }
 
+/// They were moved back while the deletion was running on Drive.
+#[tokio::test]
+async fn us2_14_items_renamed_once_back_are_uploaded_again() {
+    let mut s = Synced::start(&["a.txt", "d/", "d/b.txt", "d/sub/", "d/sub/c.txt"]).await;
+    s.mock.fail_next_n(usize::MAX);
+    s.move_out("d");
+    s.wait_queued("delete_remote", 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    s.move_back("d");
+    s.wait_queued("delete_remote", 0).await;
+    s.rename("d/b.txt", "b2.txt");
+    s.rename("d/sub", "sub2");
+    s.wait_queued("rename_remote", 2).await;
+    s.rename("d", "d2");
+    s.wait_queued("rename_remote", 3).await;
+    s.mock.lift_failures();
+    s.wait_uploaded_again(&["b2.txt", "d2", "sub2", "sub2/c.txt"])
+        .await;
+
+    s.mock.fail_next_n(usize::MAX);
+    s.move_out("a.txt");
+    s.wait_queued("delete_remote", 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    s.move_back("a.txt");
+    s.wait_queued("delete_remote", 0).await;
+    s.rename("a.txt", "a2.txt");
+    s.wait_queued("rename_remote", 1).await;
+    s.mock.lift_failures();
+    s.wait_uploaded_again(&["a2.txt", "b2.txt", "d2", "sub2", "sub2/c.txt"])
+        .await;
+    s.stop().await;
+}
+
+/// An earlier rename being retried meanwhile or not.
+#[tokio::test]
+async fn us2_14_folder_that_takes_the_place_of_a_deleted_one_is_synced() {
+    for retried in [false, true] {
+        let mut s = Synced::start(&["a.txt", "d/", "d/x.txt", "r/", "r/x.txt"]).await;
+        s.cli("pause");
+        s.rename("a.txt", "a2.txt");
+        s.wait_queued("rename_remote", 1).await;
+        s.move_out("d");
+        s.wait_queued("delete_remote", 1).await;
+        if retried {
+            s.retry_renames_later();
+        }
+        s.rename("r", "d");
+        s.wait_queued("rename_remote", 2).await;
+        s.write("d/new.txt", b"new");
+        s.wait_queued("upload", 1).await;
+        s.cli("resume");
+
+        s.wait_uploaded_again(&["d/new.txt"]).await;
+        s.write("d/x.txt", b"v1");
+        s.wait_content("r/x.txt", b"v1").await;
+        s.wait_uploaded_again(&["d/new.txt"]).await;
+        let kept = s.expect(&[
+            ("a.txt", "a2.txt", false),
+            ("d", "d", true),
+            ("r", "d", false),
+            ("d/x.txt", "d/x.txt", true),
+            ("r/x.txt", "d/x.txt", false),
+        ]);
+        let remote = s.remote();
+        assert!(kept.iter().all(|i| remote.contains(i)), "{remote:?}");
+        s.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn us2_14_folder_removed_from_my_drive_then_back_is_uploaded_again() {
     let s = Synced::start(&TREE).await;
@@ -2252,15 +2333,7 @@ async fn us2_14_file_moved_out_of_a_deleted_folder_keeps_its_drive_id() {
         s.move_out("d");
         s.wait_queued("delete_remote", 1).await;
         if retried {
-            with_state_db(&s.fx, |c| {
-                c.execute(
-                    "UPDATE pending_operation
-                     SET attempts = 1, next_attempt_at = next_attempt_at + 5
-                     WHERE op = 'rename_remote'",
-                    [],
-                )
-            })
-            .unwrap();
+            s.retry_renames_later();
         }
         s.cli("resume");
         let kept = [

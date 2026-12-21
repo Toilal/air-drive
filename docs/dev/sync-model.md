@@ -73,7 +73,9 @@ A **folder deleted on Drive** takes what it contains along. The dispatcher drops
 of the whole subtree with its own (`items::settle_deleted_subtree`): a row left behind
 would tell that the file is still synced, and it would not be uploaded if the folder came
 back. A folder that comes back later is uploaded as a new one, live or at start-up; it is
-not taken out of Drive's trash.
+not taken out of Drive's trash. The rows are found by path, so some may stand for what is
+still on disk: an item renamed since, or added in another folder that took the path. It is
+queued again as new (`ops::paths_unknown_to_drive`).
 
 Order matters around that deletion (`runtime::next_op`):
 

@@ -355,9 +355,10 @@ async fn settle_erased_below(
     Ok(())
 }
 
-/// Settle the rows of an item that has just left Drive, with those of what a folder
-/// contained. When the item came back on disk too late to cancel its deletion `op`, it
-/// is uploaded again as a new one.
+/// Drop the rows of an item that has just left Drive, with those of what a folder
+/// contained, and queue as new what these rows and their operations stood for and is on
+/// disk: the item itself when it came back too late to cancel its deletion `op`, what was
+/// renamed since, and what was added below its path.
 async fn settle_remote_deletion(
     db: &Db,
     local_root: &std::path::Path,
@@ -366,20 +367,31 @@ async fn settle_remote_deletion(
     op: &PendingOperation,
 ) -> Result<()> {
     let conn = db.connection();
-    let is_back = !ops::exists(conn, op.id).await?;
+    let (mapping_id, path) = (item.mapping_id, item.relative_path.as_str());
+    let mut on_disk = ops::paths_unknown_to_drive(conn, mapping_id, path).await?;
+    if !ops::exists(conn, op.id).await? {
+        on_disk.insert(0, path.to_owned());
+    }
     match item.kind {
-        // The upload that cancelled the deletion is queued on this row.
-        items::ItemKind::File if is_back => items::detach_remote(conn, item.id).await,
-        items::ItemKind::File => items::delete(conn, item.id).await,
+        items::ItemKind::File => items::delete(conn, item.id).await?,
         items::ItemKind::Dir => {
-            items::settle_deleted_subtree(conn, item.mapping_id, &item.relative_path, None).await?;
-            if is_back {
-                let folder = WatchEvent::Created(local_root.join(&item.relative_path));
-                continuous::apply_local(folder, db, item.mapping_id, local_root, symlinks).await?;
-            }
-            Ok(())
+            items::settle_deleted_subtree(conn, mapping_id, path, None).await?;
         }
     }
+    for path in on_disk {
+        // Nothing happens for a path that holds nothing.
+        let created = WatchEvent::Created(local_root.join(&path));
+        if let Err(e) = continuous::apply_local(created, db, mapping_id, local_root, symlinks).await
+        {
+            tracing::warn!(
+                relative_path = %path,
+                error = %e,
+                "back on disk after its deletion on Drive, but could not be queued — it is \
+                 uploaded at the next start or change"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

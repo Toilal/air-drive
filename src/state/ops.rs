@@ -347,6 +347,36 @@ pub async fn remote_op_before(
     .map_err(Into::into)
 }
 
+/// Where the user may have put something that the rows of `path` and of what is below it
+/// stand for, and that Drive does not have there: the target of a pending rename, or the
+/// path of an item never uploaded. Parents come first.
+pub async fn paths_unknown_to_drive(
+    conn: &Connection,
+    mapping_id: MappingId,
+    path: &str,
+) -> Result<Vec<String>> {
+    let path = path.to_owned();
+    conn.call(move |c| {
+        let mut stmt = c.prepare(
+            "WITH own AS (
+                SELECT id, relative_path, remote_id FROM sync_item
+                WHERE mapping_id = ?1
+                  AND (relative_path = ?2
+                       OR substr(relative_path, 1, length(?2) + 1) = ?2 || '/'))
+             SELECT relative_path AS path FROM own WHERE remote_id IS NULL
+             UNION
+             SELECT json_extract(o.payload, '$.new_relative_path')
+             FROM pending_operation o JOIN own ON own.id = o.sync_item_id
+             WHERE o.op = 'rename_remote'
+             ORDER BY path",
+        )?;
+        let rows = stmt.query_map(params![mapping_id.0, path], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Whether `relative_path`, or a folder above it, has a pending `DeleteLocal`.
 pub async fn is_local_delete_pending(
     conn: &Connection,
