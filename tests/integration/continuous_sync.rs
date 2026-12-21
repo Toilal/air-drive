@@ -2869,6 +2869,31 @@ async fn us2_15_new_drive_file_in_a_replaced_folder_is_kept() {
     .await;
 }
 
+#[tokio::test]
+async fn us2_15_new_items_deleted_while_the_daemon_is_stopped_are_forgotten() {
+    let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    std::fs::create_dir(s.local("d")).unwrap();
+    s.write("d/new.txt", b"v0");
+    s.wait_row("d/new.txt").await;
+    s.stop().await;
+    std::fs::remove_dir_all(s.local("d")).unwrap();
+    s.run().await;
+    let forgotten = wait_until(T_LOCAL_TO_REMOTE, || async {
+        let left: i64 = with_state_db(&s.fx, |c| {
+            c.query_row(
+                "SELECT (SELECT COUNT(*) FROM pending_operation)
+                      + (SELECT COUNT(*) FROM sync_item WHERE remote_id IS NULL)",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+        left == 0
+    });
+    assert!(forgotten.await);
+    s.converges(&[("a.txt", "a.txt", V0)]).await;
+}
+
 /// The queue as an earlier version left it: the row at its former path, and the new one
 /// in the operation.
 #[tokio::test]

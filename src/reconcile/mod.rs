@@ -516,6 +516,12 @@ pub async fn startup_local_scan(
     // Files we had synced that vanished locally while down → Deleted events,
     // unless the remote moved on (delete-vs-edit conflict → defer to the poller).
     for item in items::list_for_mapping(db.connection(), mapping_id).await? {
+        let abs = local_root.join(&item.relative_path);
+        if item.remote_id.is_none() && std::fs::symlink_metadata(&abs).is_err() {
+            // Never sent, and there is nothing left to send.
+            items::delete(db.connection(), item.id).await?;
+            continue;
+        }
         if item.kind != ItemKind::File
             || item.state == ItemState::Skipped
             || item.trashed_at.is_some()
@@ -531,7 +537,6 @@ pub async fn startup_local_scan(
             );
             continue;
         }
-        let abs = local_root.join(&item.relative_path);
         continuous::apply_local(
             WatchEvent::Deleted(abs),
             db,

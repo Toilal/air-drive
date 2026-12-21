@@ -414,6 +414,7 @@ made while it was stopped is recovered at the next start, from both sides:
   **startup local scan** (`reconcile::startup_local_scan`) diffs the local tree
   against `sync_item` (the last-synced fingerprints) and feeds the differences —
   new/modified/deleted files — through `apply_local` as synthesized watch events.
+  What was never sent and is gone is simply forgotten.
   It reuses the continuous pipeline's three-way conflict + echo handling and does
   **not** touch the change cursor. It runs on every **restart** (when a change
   cursor already exists); it is skipped on the first sync, where the initial
