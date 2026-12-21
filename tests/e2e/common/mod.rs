@@ -197,9 +197,10 @@ impl E2eFixture {
     }
 
     /// Build an [`assert_cmd`] command that runs the freshly-built `air-drive`
-    /// binary against the real Drive + real rclone. The only env override is the
+    /// binary against the real Drive + real rclone. The only env overrides are the
     /// `EXIT_AFTER_INITIAL_SYNC=1` knob — the e2e suite drives initial-sync via
-    /// `Command::output()` and would hang on the continuous loop otherwise.
+    /// `Command::output()` and would hang on the continuous loop otherwise — and
+    /// `XDG_DATA_HOME`, which keeps the desktop trash inside the fixture.
     pub fn air_drive_cmd(&self) -> StdCommand {
         let mut cmd = StdCommand::cargo_bin("air-drive").expect("cargo-built binary");
         // Null stdin → the first-time `start` initial-reconciliation prompt takes
@@ -208,6 +209,7 @@ impl E2eFixture {
             .arg("--config-dir")
             .arg(&self.config_dir)
             .env("RUST_LOG", "info")
+            .env("XDG_DATA_HOME", self.config_dir.with_file_name("data"))
             .env("AIR_DRIVE_TEST_EXIT_AFTER_INITIAL_SYNC", "1");
         cmd
     }

@@ -279,15 +279,20 @@ async fn us2_1c_local_delete_of_unremovable_non_owned_file_is_skipped() {
         assert!(!f.trashed, "file must not be trashed");
     }
     // And the delete op was consumed, not left retrying forever.
-    with_state_db(&fx, |conn| {
-        let ops: i64 = conn
-            .query_row("SELECT COUNT(*) FROM pending_operation", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(
-            ops, 0,
-            "the delete op must be consumed, not retried forever"
-        );
-    });
+    let consumed = wait_until(T_LOCAL_TO_REMOTE, || async {
+        with_state_db(&fx, |conn| {
+            conn.query_row("SELECT COUNT(*) FROM pending_operation", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+                == 0
+        })
+    })
+    .await;
+    assert!(
+        consumed,
+        "the delete op must be consumed, not retried forever"
+    );
     daemon.shutdown().await;
 }
 
