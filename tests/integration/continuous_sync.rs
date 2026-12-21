@@ -13,7 +13,7 @@
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{DaemonProcess, DriveMock, FsFixture, fs_fixture, wait_until, with_state_db};
@@ -21,6 +21,9 @@ use common::{DaemonProcess, DriveMock, FsFixture, fs_fixture, wait_until, with_s
 const T_LOCAL_TO_REMOTE: Duration = Duration::from_secs(15);
 const T_REMOTE_TO_LOCAL: Duration = Duration::from_secs(60);
 const T_RECOVERY: Duration = Duration::from_secs(60);
+
+/// Longer than a deletion reported late (1 s) takes to be debounced and executed.
+const SETTLE: Duration = Duration::from_secs(3);
 
 // ---------------------------------------------------------------------------
 // local create propagates to Drive
@@ -1777,6 +1780,338 @@ async fn us2_12_remote_file_rename_propagates_locally() {
             .expect("row rewritten to new.txt");
         assert_eq!(remote.as_deref(), Some(file_id.as_str()));
     });
+}
+
+// ---------------------------------------------------------------------------
+// names matching `watch.ignore_patterns` (`*~` is one of the defaults): they apply
+// to files only
+// ---------------------------------------------------------------------------
+
+/// Everything on Drive, as `(id, path, trashed)` sorted by path.
+type Remote = Vec<(String, String, bool)>;
+
+/// A daemon running on a tree already in sync. Paths ending with `/` are folders,
+/// listed before what they contain; every file holds `v0`.
+struct Synced {
+    mock: DriveMock,
+    fx: FsFixture,
+    root_id: String,
+    ids: std::collections::HashMap<String, String>,
+    uploads: usize,
+    daemon: Option<DaemonProcess>,
+}
+
+impl Synced {
+    async fn start(paths: &[&str]) -> Self {
+        let mock = DriveMock::start().await;
+        let root_id = mock.insert_folder(None, "Sync");
+        let fx = fs_fixture();
+        fx.write_default_config();
+        fx.write_token_file();
+        let mut ids = std::collections::HashMap::new();
+        for path in paths {
+            let rel = path.trim_end_matches('/');
+            let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+            let parent_id = ids.get(parent).unwrap_or(&root_id);
+            let id = if path.ends_with('/') {
+                std::fs::create_dir(fx.local_dir.join(rel)).unwrap();
+                mock.insert_folder(Some(parent_id), name)
+            } else {
+                fx.populate_local(&[(rel, b"v0")]);
+                mock.insert_file(Some(parent_id), name, b"v0")
+            };
+            ids.insert(rel.to_owned(), id);
+        }
+        let (dirs, files): (Vec<&str>, Vec<&str>) = paths.iter().partition(|p| p.ends_with('/'));
+        let dirs: Vec<_> = dirs
+            .iter()
+            .map(|p| p.trim_end_matches('/'))
+            .map(|p| (p, ids[p].as_str()))
+            .collect();
+        let files: Vec<_> = files
+            .iter()
+            .map(|p| SyncedItem {
+                relative_path: p,
+                remote_id: &ids[*p],
+                content: b"v0",
+            })
+            .collect();
+        seed_synced_state_with_dirs(&fx, &mock, &root_id, &dirs, &files);
+        let uploads = mock.upload_count().await;
+        let mut synced = Self {
+            mock,
+            fx,
+            root_id,
+            ids,
+            uploads,
+            daemon: None,
+        };
+        synced.run().await;
+        synced
+    }
+
+    async fn run(&mut self) {
+        let args = ["--remote-poll-interval", "10"];
+        self.daemon = Some(DaemonProcess::spawn(&self.fx, &self.mock, &args).await);
+    }
+
+    fn cli(&self, command: &str) {
+        let out = common::air_drive_cmd(&self.fx, &self.mock)
+            .arg(command)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    async fn wait_queued(&self, op: &str, count: i64) {
+        let reached = wait_until(T_REMOTE_TO_LOCAL, || async {
+            with_state_db(&self.fx, |c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM pending_operation WHERE op = ?1",
+                    [op],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .unwrap()
+                == count
+        });
+        assert!(reached.await, "{count} {op} should be queued");
+    }
+
+    async fn stop(&mut self) {
+        self.daemon.take().unwrap().shutdown().await;
+    }
+
+    fn local(&self, rel: &str) -> PathBuf {
+        self.fx.local_dir.join(rel)
+    }
+
+    fn rename(&self, from: &str, to: &str) {
+        std::fs::rename(self.local(from), self.local(to)).unwrap();
+    }
+
+    fn write(&self, rel: &str, content: &[u8]) {
+        std::fs::write(self.local(rel), content).unwrap();
+    }
+
+    fn remote(&self) -> Remote {
+        let st = self.mock.state.lock().unwrap();
+        let mut out: Remote = st
+            .files
+            .values()
+            .filter(|f| f.id != self.root_id)
+            .map(|f| {
+                let mut path = f.name.clone();
+                let mut parent = f.parent_id.clone();
+                while let Some(id) = parent.filter(|id| *id != self.root_id) {
+                    path = format!("{}/{path}", st.files[&id].name);
+                    parent = st.files[&id].parent_id.clone();
+                }
+                (f.id.clone(), path, f.trashed)
+            })
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        out
+    }
+
+    /// `(path at the start, path now, trashed)`, given in the order of the path now.
+    fn expect(&self, items: &[(&str, &str, bool)]) -> Remote {
+        items
+            .iter()
+            .map(|(was, now, trashed)| (self.ids[*was].clone(), (*now).to_owned(), *trashed))
+            .collect()
+    }
+
+    /// Wait until Drive holds exactly these, the local database following.
+    async fn wait_remote(&self, items: &[(&str, &str, bool)]) {
+        let expected = self.expect(items);
+        let reached = wait_until(T_LOCAL_TO_REMOTE, || async {
+            self.remote() == expected
+                && items.iter().all(|(_, now, trashed)| {
+                    item_state(&self.fx, now).as_deref() == (!trashed).then_some("synced")
+                })
+        });
+        assert!(reached.await, "{:?} != {expected:?}", self.remote());
+    }
+
+    async fn wait_content(&self, was: &str, content: &[u8]) {
+        let id = &self.ids[was];
+        let reached = wait_until(T_LOCAL_TO_REMOTE, || async {
+            self.mock.state.lock().unwrap().files[id].content == content
+        });
+        assert!(reached.await, "{was} should hold the new content on Drive");
+    }
+
+    /// Leave time for something unwanted to be sent, then check that Drive still holds
+    /// exactly these and got no new file.
+    async fn settle(mut self, items: &[(&str, &str, bool)]) {
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(self.remote(), self.expect(items));
+        assert_eq!(self.mock.upload_count().await, self.uploads);
+        self.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn us2_13_file_renamed_to_an_ignored_name_is_deleted_on_drive() {
+    let s = Synced::start(&["a.txt"]).await;
+    s.rename("a.txt", "a.txt~");
+    s.wait_remote(&[("a.txt", "a.txt", true)]).await;
+    s.settle(&[("a.txt", "a.txt", true)]).await;
+}
+
+#[tokio::test]
+async fn us2_13_saving_through_an_ignored_backup_name_updates_the_same_file() {
+    let s = Synced::start(&["a.txt"]).await;
+    s.rename("a.txt", "a.txt~");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.write("a.txt", b"v1");
+    s.wait_content("a.txt", b"v1").await;
+    s.settle(&[("a.txt", "a.txt", false)]).await;
+}
+
+#[tokio::test]
+async fn us2_13_ignored_file_renamed_onto_a_synced_one_updates_it() {
+    let s = Synced::start(&["a.txt"]).await;
+    s.write("a.txt~", b"v1");
+    s.rename("a.txt~", "a.txt");
+    s.wait_content("a.txt", b"v1").await;
+    s.settle(&[("a.txt", "a.txt", false)]).await;
+}
+
+/// `known~` was synced before its name was ignored.
+#[tokio::test]
+async fn us2_13_files_that_stay_ignored_send_nothing() {
+    let s = Synced::start(&["known~", "moved-out~"]).await;
+    s.write("new~", b"v0");
+    s.rename("new~", "other~");
+    s.rename("known~", "known2~");
+    std::fs::rename(s.local("moved-out~"), s.fx.config_dir.join("moved-out")).unwrap();
+    s.settle(&[
+        ("known~", "known~", false),
+        ("moved-out~", "moved-out~", false),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn us2_13_folder_with_an_ignored_name_is_renamed_on_drive() {
+    let s = Synced::start(&["d/", "d/x.txt"]).await;
+    for (from, to) in [("d", "d~"), ("d~", "e~"), ("e~", "f")] {
+        s.rename(from, to);
+        let child = format!("{to}/x.txt");
+        s.wait_remote(&[("d", to, false), ("d/x.txt", &child, false)])
+            .await;
+        // The rows follow: the next change of the file reaches the same Drive file.
+        s.write(&child, to.as_bytes());
+        s.wait_content("d/x.txt", to.as_bytes()).await;
+    }
+    s.settle(&[("d", "f", false), ("d/x.txt", "f/x.txt", false)])
+        .await;
+}
+
+#[tokio::test]
+async fn us2_13_folder_renamed_twice_in_a_row_keeps_its_drive_ids() {
+    let s = Synced::start(&["d/", "d/x.txt"]).await;
+    s.rename("d", "d~");
+    s.rename("d~", "e");
+    let renamed = [("d", "e", false), ("d/x.txt", "e/x.txt", false)];
+    s.wait_remote(&renamed).await;
+    s.settle(&renamed).await;
+}
+
+#[tokio::test]
+async fn us2_13_folder_with_an_ignored_name_is_deleted_on_drive() {
+    let s = Synced::start(&["moved~/", "removed~/", "removed~/x.txt"]).await;
+    std::fs::rename(s.local("moved~"), s.fx.config_dir.join("moved")).unwrap();
+    std::fs::remove_dir_all(s.local("removed~")).unwrap();
+    let gone = [
+        ("moved~", "moved~", true),
+        ("removed~", "removed~", true),
+        ("removed~/x.txt", "removed~/x.txt", true),
+    ];
+    s.wait_remote(&gone).await;
+    s.settle(&gone).await;
+}
+
+/// The file is back while the sync is still paused, the daemon having been restarted
+/// meanwhile or not.
+#[tokio::test]
+async fn us2_13_renaming_back_before_the_deletion_ran_keeps_the_drive_file() {
+    for restart in [false, true] {
+        let mut s = Synced::start(&["a.txt", "d~/", "d~/x.txt"]).await;
+        s.cli("pause");
+        s.rename("a.txt", "a.txt~");
+        std::fs::rename(s.local("d~"), s.fx.config_dir.join("moved")).unwrap();
+        s.wait_queued("delete_remote", 2).await;
+
+        if restart {
+            s.stop().await;
+        }
+        s.rename("a.txt~", "a.txt");
+        std::fs::rename(s.fx.config_dir.join("moved"), s.local("d~")).unwrap();
+        if restart {
+            s.run().await;
+        } else {
+            s.wait_queued("delete_remote", 0).await;
+            s.cli("resume");
+        }
+        s.settle(&[
+            ("a.txt", "a.txt", false),
+            ("d~", "d~", false),
+            ("d~/x.txt", "d~/x.txt", false),
+        ])
+        .await;
+    }
+}
+
+/// Drive cannot be reached and the deletion is being retried: it still goes through.
+#[tokio::test]
+async fn us2_13_renaming_back_while_the_deletion_runs_uploads_the_file_again() {
+    let mut s = Synced::start(&["a.txt"]).await;
+    s.mock.fail_next_n(usize::MAX);
+    s.rename("a.txt", "a.txt~");
+    s.wait_queued("delete_remote", 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    s.rename("a.txt~", "a.txt");
+    s.wait_queued("delete_remote", 0).await;
+    s.mock.lift_failures();
+
+    let uploaded_again = wait_until(T_LOCAL_TO_REMOTE, || async {
+        let st = s.mock.state.lock().unwrap();
+        st.files[&s.ids["a.txt"]].trashed
+            && st
+                .files
+                .values()
+                .any(|f| f.name == "a.txt" && !f.trashed && f.content == b"v0")
+    });
+    assert!(uploaded_again.await, "{:?}", s.remote());
+    s.wait_queued("upload", 0).await;
+    s.stop().await;
+    assert!(s.local("a.txt").exists());
+}
+
+#[tokio::test]
+async fn us2_13_startup_scan_ignores_files_by_name_but_not_folders() {
+    let mut s = Synced::start(&[]).await;
+    s.stop().await;
+    std::fs::create_dir(s.fx.local_dir.join("new~")).unwrap();
+    std::fs::write(s.fx.local_dir.join("a.txt~"), b"v0").unwrap();
+
+    s.run().await;
+    let created = wait_until(T_LOCAL_TO_REMOTE, || async {
+        item_state(&s.fx, "new~").as_deref() == Some("synced")
+    });
+    assert!(created.await);
+    tokio::time::sleep(SETTLE).await;
+    s.stop().await;
+    let st = s.mock.state.lock().unwrap();
+    let names: Vec<_> = st
+        .children_of(&s.root_id)
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    assert_eq!(names, ["new~"]);
 }
 
 // ---------------------------------------------------------------------------

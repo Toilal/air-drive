@@ -68,7 +68,7 @@ Display metadata for the mapped pair. The authoritative `remote_folder_id` and
 
 | Key               | Type        | Default        | Description                                                                  |
 | ----------------- | ----------- | -------------- | --------------------------------------------------------------------------- |
-| `ignore_patterns` | list<string> | *(seeded, see below)* | Glob patterns matched against the **file name** (not the full path). Matching files are never synced (no upload, rename, or delete propagation). Overriding the list replaces it wholesale. |
+| `ignore_patterns` | list<string> | *(seeded, see below)* | Glob patterns matched against the **file name** (not the full path). Matching files are never synced (no upload, rename, or delete propagation); a synced file renamed to a matching name is deleted on Drive. Folders are synced whatever their name. Overriding the list replaces it wholesale. |
 | `auto_create_root` | bool       | `false`        | When `true`, `map` / `start` create `mapping.local_path` (and parents) without prompting if missing. When `false`, the CLI prompts; on non-interactive stdin (systemd, piped script) or decline, it refuses to start with an actionable error. |
 | `symlinks`        | `"skip"` \| `"follow"` | `"skip"` | How symlinks under the watched root are handled. See [Symlinks](#symlinks). |
 

@@ -43,6 +43,7 @@ pub async fn run(
             maybe_event = rx.recv() => {
                 match maybe_event {
                     Some(ev) => {
+                        let ev = follow_rename(ev, &mut pending);
                         let key = key_of(&ev);
                         pending.insert(key, (ev, Instant::now() + window));
                     }
@@ -67,6 +68,31 @@ pub async fn run(
     }
 }
 
+/// Make a single event of two renames in a row, `a` to `b` then `b` to `c`: the second
+/// one would be looked up at a path that nothing recorded yet. They stay apart when
+/// something else happened at `a` since.
+fn follow_rename(
+    ev: WatchEvent,
+    pending: &mut HashMap<PathBuf, (WatchEvent, Instant)>,
+) -> WatchEvent {
+    let WatchEvent::Renamed { from: middle, to } = &ev else {
+        return ev;
+    };
+    let Some((WatchEvent::Renamed { from, .. }, _)) = pending.get(middle) else {
+        return ev;
+    };
+    if pending.contains_key(from) {
+        return ev;
+    }
+    let (from, to) = (from.clone(), to.clone());
+    pending.remove(middle);
+    if from == to {
+        WatchEvent::Modified(to)
+    } else {
+        WatchEvent::Renamed { from, to }
+    }
+}
+
 /// Choose the key under which to store a debounced event.
 ///
 /// For rename events we key on the **destination** path. Successive events on
@@ -74,7 +100,10 @@ pub async fn run(
 /// share the key.
 fn key_of(ev: &WatchEvent) -> PathBuf {
     match ev {
-        WatchEvent::Created(p) | WatchEvent::Modified(p) | WatchEvent::Deleted(p) => p.clone(),
+        WatchEvent::Created(p)
+        | WatchEvent::Modified(p)
+        | WatchEvent::Deleted(p)
+        | WatchEvent::DeletedIfDir(p) => p.clone(),
         WatchEvent::Renamed { to, .. } => to.clone(),
     }
 }
@@ -106,6 +135,47 @@ mod tests {
 
         drop(raw_tx);
         let _ = task.await;
+    }
+
+    /// What comes out for these events in a burst, in any order.
+    async fn debounced(events: &[WatchEvent]) -> Vec<WatchEvent> {
+        let (raw_tx, raw_rx) = mpsc::channel::<WatchEvent>(32);
+        let (out_tx, mut out_rx) = mpsc::channel::<WatchEvent>(32);
+        for ev in events {
+            raw_tx.send(ev.clone()).await.unwrap();
+        }
+        let task = tokio::spawn(run(raw_rx, out_tx, Duration::from_millis(50)));
+        let mut out = Vec::new();
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await
+        {
+            out.push(ev);
+        }
+        drop(raw_tx);
+        let _ = task.await;
+        out.sort_by(|a, b| a.path().cmp(b.path()));
+        out
+    }
+
+    #[tokio::test]
+    async fn renames_in_a_row_are_one() {
+        let renamed = |from: &str, to: &str| WatchEvent::Renamed {
+            from: from.into(),
+            to: to.into(),
+        };
+        let chain = [renamed("a", "b"), renamed("b", "c"), renamed("c", "d")];
+        assert_eq!(debounced(&chain).await, [renamed("a", "d")]);
+        let undone = [renamed("a", "b"), renamed("b", "a")];
+        assert_eq!(debounced(&undone).await, [WatchEvent::Modified("a".into())]);
+        let unrelated = [renamed("a", "b"), renamed("c", "d")];
+        assert_eq!(debounced(&unrelated).await, unrelated);
+
+        let created = WatchEvent::Created("a".into());
+        let replaced = [renamed("a", "b"), created.clone(), renamed("b", "c")];
+        assert_eq!(
+            debounced(&replaced).await,
+            [created, renamed("a", "b"), renamed("b", "c")]
+        );
     }
 
     #[tokio::test]

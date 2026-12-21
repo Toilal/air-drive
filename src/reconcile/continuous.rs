@@ -65,9 +65,6 @@ pub async fn apply_local(
 
         WatchEvent::Deleted(p) => {
             let rel = strip_root(&p, local_root)?;
-            // Conflict cleanup: if the deleted path is one side of an open
-            // conflict_record, the user just resolved it — drop the row.
-            crate::reconcile::conflict::cleanup_on_local_delete(db, &rel).await?;
             let item = items::get_by_relative_path(db.connection(), mapping_id, &rel).await?;
             // A move out of the tree is reported about a second late: the path may
             // hold a new item by now, whose own event the debouncer may have merged
@@ -84,6 +81,9 @@ pub async fn apply_local(
                 ))
                 .await;
             }
+            // Conflict cleanup: if the deleted path is one side of an open
+            // conflict_record, the user just resolved it — drop the row.
+            crate::reconcile::conflict::cleanup_on_local_delete(db, &rel).await?;
             if let Some(item) = item {
                 if item.trashed_at.is_some() {
                     // The row is a tombstone: this Deleted event is the echo of our
@@ -95,6 +95,11 @@ pub async fn apply_local(
                 if ops::is_local_delete_pending(db.connection(), mapping_id, &rel).await? {
                     // Echo of a removal still being carried out, of this item or of
                     // a folder above it: its rows are not settled yet.
+                    return Ok(());
+                }
+                if item.state == ItemState::PendingLocal && item.remote_id.is_some() {
+                    // New on Drive and not downloaded yet: what was removed is
+                    // something else, which was at this path before.
                     return Ok(());
                 }
                 if item.remote_id.is_some() {
@@ -110,6 +115,23 @@ pub async fn apply_local(
                     // Never made it to Drive — just drop the sync_item.
                     items::delete(db.connection(), item.id).await?;
                 }
+            }
+        }
+
+        WatchEvent::DeletedIfDir(p) => {
+            let rel = strip_root(&p, local_root)?;
+            let item = items::get_by_relative_path(db.connection(), mapping_id, &rel).await?;
+            let event = if classify_local(&p, local_root, symlinks) == Some(LocalKind::Dir) {
+                // A new folder, whose own event the debouncer may have merged into
+                // this one.
+                Some(WatchEvent::Modified(p))
+            } else if item.is_some_and(|i| i.kind == ItemKind::Dir) {
+                Some(WatchEvent::Deleted(p))
+            } else {
+                None
+            };
+            if let Some(event) = event {
+                return Box::pin(apply_local(event, db, mapping_id, local_root, symlinks)).await;
             }
         }
 
@@ -172,12 +194,15 @@ fn same_kind(kind: ItemKind, found: LocalKind) -> bool {
 }
 
 /// Persist a local directory as a `kind='dir'` item and enqueue its remote
-/// creation. Idempotent: a directory we already track is left untouched.
+/// creation. Idempotent: of a directory we already track, only a pending deletion is
+/// cancelled.
 async fn enqueue_local_dir(db: &Db, mapping_id: MappingId, rel: &str) -> Result<()> {
-    if items::get_by_relative_path(db.connection(), mapping_id, rel)
-        .await?
-        .is_none()
-    {
+    let existing = items::get_by_relative_path(db.connection(), mapping_id, rel).await?;
+    if let Some(item) = existing {
+        if item.kind == ItemKind::Dir {
+            ops::cancel_remote_delete(db.connection(), &item).await?;
+        }
+    } else {
         let new_id = items::insert(
             db.connection(),
             &NewSyncItem {
@@ -213,6 +238,9 @@ async fn enqueue_local_file(db: &Db, mapping_id: MappingId, rel: &str) -> Result
     match items::get_by_relative_path(db.connection(), mapping_id, rel).await? {
         Some(item) if item.state == ItemState::Skipped => {}
         Some(item) => {
+            if item.kind == ItemKind::File {
+                ops::cancel_remote_delete(db.connection(), &item).await?;
+            }
             ops::enqueue(
                 db.connection(),
                 item.id,
@@ -941,6 +969,140 @@ mod tests {
 
         let counts = ops::count_by_op(db.connection()).await.unwrap();
         assert_eq!(counts.get(&Operation::DeleteRemote), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn a_conflict_is_resolved_only_when_one_of_its_files_is_gone() {
+        for (exists, conflicts_left) in [(true, 1), (false, 0)] {
+            for deleted in ["a.txt", "a.conflict.txt"] {
+                let (tmp, db, mapping_id) = setup().await;
+                let id = insert_synced(&db, mapping_id, "a.txt", ItemKind::File).await;
+                let conn = db.connection();
+                crate::state::conflicts::insert(conn, id, "a.txt", "a.conflict.txt", 1)
+                    .await
+                    .unwrap();
+                let file = tmp.path().join(deleted);
+                if exists {
+                    std::fs::write(&file, b"new").unwrap();
+                }
+
+                local_event(WatchEvent::Deleted(file), &db, mapping_id, tmp.path()).await;
+
+                let left = crate::state::conflicts::list_unresolved(conn)
+                    .await
+                    .unwrap();
+                assert_eq!(left.len(), conflicts_left, "{deleted}, exists: {exists}");
+            }
+        }
+    }
+
+    /// The operations queued by a `DeletedIfDir`, given what is synced and what is on
+    /// disk at its path.
+    async fn deleted_if_dir(synced: Option<ItemKind>, disk: Option<LocalKind>) -> Vec<Operation> {
+        let (tmp, db, mapping_id) = setup().await;
+        if let Some(kind) = synced {
+            insert_synced(&db, mapping_id, "x~", kind).await;
+        }
+        let path = tmp.path().join("x~");
+        match disk {
+            Some(LocalKind::Dir) => std::fs::create_dir(&path).unwrap(),
+            Some(LocalKind::File) => std::fs::write(&path, b"new").unwrap(),
+            None => {}
+        }
+        local_event(WatchEvent::DeletedIfDir(path), &db, mapping_id, tmp.path()).await;
+        let counts = ops::count_by_op(db.connection()).await.unwrap();
+        counts.into_keys().collect()
+    }
+
+    #[tokio::test]
+    async fn removing_an_ignored_name_deletes_only_a_folder_that_is_gone() {
+        use ItemKind::{Dir, File};
+        let gone = [Operation::DeleteRemote];
+        assert_eq!(deleted_if_dir(Some(Dir), None).await, gone);
+        assert_eq!(deleted_if_dir(Some(Dir), Some(LocalKind::File)).await, gone);
+        for disk in [None, Some(LocalKind::File), Some(LocalKind::Dir)] {
+            assert_eq!(deleted_if_dir(Some(File), disk).await, []);
+        }
+        assert_eq!(deleted_if_dir(Some(Dir), Some(LocalKind::Dir)).await, []);
+        assert_eq!(deleted_if_dir(None, None).await, []);
+        assert_eq!(deleted_if_dir(None, Some(LocalKind::File)).await, []);
+    }
+
+    #[tokio::test]
+    async fn removing_an_ignored_name_does_not_hide_a_new_folder() {
+        assert_eq!(
+            deleted_if_dir(None, Some(LocalKind::Dir)).await,
+            [Operation::CreateDirRemote]
+        );
+    }
+
+    /// The operations left on an item whose deletion is still queued when `path` is
+    /// created again as `now`, after a rename of another item there or not.
+    async fn back_before_its_deletion(
+        kind: ItemKind,
+        now: LocalKind,
+        renamed_there: bool,
+    ) -> Vec<String> {
+        let (tmp, db, mapping_id) = setup().await;
+        let conn = db.connection();
+        let path = tmp.path().join("x");
+        let id = insert_synced(&db, mapping_id, "x", kind).await;
+        let gone = WatchEvent::Deleted(path.clone());
+        local_event(gone, &db, mapping_id, tmp.path()).await;
+        if renamed_there {
+            insert_synced(&db, mapping_id, "y", kind).await;
+            let renamed = WatchEvent::Renamed {
+                from: tmp.path().join("y"),
+                to: path.clone(),
+            };
+            local_event(renamed, &db, mapping_id, tmp.path()).await;
+        }
+        match now {
+            LocalKind::Dir => std::fs::create_dir(&path).unwrap(),
+            LocalKind::File => std::fs::write(&path, b"new").unwrap(),
+        }
+        local_event(WatchEvent::Created(path), &db, mapping_id, tmp.path()).await;
+        conn.call(move |c| {
+            Ok(
+                c.prepare("SELECT op FROM pending_operation WHERE sync_item_id = ?1 ORDER BY id")?
+                    .query_map([id.0], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            )
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_item_back_before_its_deletion_ran_is_not_deleted() {
+        let file = back_before_its_deletion(ItemKind::File, LocalKind::File, false).await;
+        assert_eq!(file, ["upload"]);
+        let folder = back_before_its_deletion(ItemKind::Dir, LocalKind::Dir, false).await;
+        assert!(folder.is_empty());
+
+        let replaced = back_before_its_deletion(ItemKind::File, LocalKind::Dir, false).await;
+        assert_eq!(replaced, ["delete_remote"]);
+        let taken = back_before_its_deletion(ItemKind::File, LocalKind::File, true).await;
+        assert_eq!(taken, ["delete_remote", "upload"]);
+    }
+
+    #[tokio::test]
+    async fn a_late_deletion_spares_a_new_file_not_downloaded_yet() {
+        let (tmp, db, mapping_id) = setup().await;
+        let mut change = native_change("new", "a.txt", "a.txt");
+        let file = change.file.as_mut().unwrap();
+        file.mime_type = "text/plain".to_owned();
+        file.size = Some(3);
+        file.md5 = Some("md5".to_owned());
+        apply_remote(change, &db, mapping_id, tmp.path(), &InFlightOps::new())
+            .await
+            .unwrap();
+
+        let gone = WatchEvent::Deleted(tmp.path().join("a.txt"));
+        local_event(gone, &db, mapping_id, tmp.path()).await;
+        let counts = ops::count_by_op(db.connection()).await.unwrap();
+        assert_eq!(counts.get(&Operation::Download), Some(&1));
+        assert_eq!(counts.get(&Operation::DeleteRemote), None);
     }
 
     #[test]
