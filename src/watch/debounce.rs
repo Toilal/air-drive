@@ -10,10 +10,11 @@
 //! Algorithm: a single tokio task owns a `HashMap<PathBuf, (event, deadline)>`.
 //! On each incoming event, the entry's deadline is bumped to `now + window`.
 //! A `sleep_until` of the earliest deadline wakes the task to drain ready
-//! entries.
+//! entries, in the order they happened. The deletion of a folder waits for the renames
+//! out of it, which stay open to a further one: the files are no longer in the folder.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -43,20 +44,25 @@ pub async fn run(
             maybe_event = rx.recv() => {
                 match maybe_event {
                     Some(ev) => {
+                        let deadline = Instant::now() + window;
                         let ev = follow_rename(ev, &mut pending);
-                        let key = key_of(&ev);
-                        pending.insert(key, (ev, Instant::now() + window));
+                        if let WatchEvent::Renamed { from, .. } = &ev {
+                            hold_deletion_above(from, deadline, &mut pending);
+                        }
+                        pending.insert(key_of(&ev), (ev, deadline));
                     }
                     None => break,
                 }
             }
             _ = tokio::time::sleep_until(sleep_target) => {
                 let now = Instant::now();
-                let due: Vec<PathBuf> = pending
+                let mut due: Vec<(Instant, bool, PathBuf)> = pending
                     .iter()
-                    .filter_map(|(k, (_, d))| if *d <= now { Some(k.clone()) } else { None })
+                    .filter(|(_, (_, d))| *d <= now)
+                    .map(|(k, (ev, d))| (*d, is_deletion(ev), k.clone()))
                     .collect();
-                for k in due {
+                due.sort();
+                for (.., k) in due {
                     if let Some((ev, _)) = pending.remove(&k) {
                         if tx.send(ev).await.is_err() {
                             return;
@@ -64,6 +70,25 @@ pub async fn run(
                     }
                 }
             }
+        }
+    }
+}
+
+fn is_deletion(ev: &WatchEvent) -> bool {
+    matches!(ev, WatchEvent::Deleted(_) | WatchEvent::DeletedIfDir(_))
+}
+
+/// Make the pending deletion of a folder above `path`, if any, wait until `deadline`.
+fn hold_deletion_above(
+    path: &Path,
+    deadline: Instant,
+    pending: &mut HashMap<PathBuf, (WatchEvent, Instant)>,
+) {
+    for folder in path.ancestors().skip(1) {
+        if let Some((ev, due)) = pending.get_mut(folder)
+            && is_deletion(ev)
+        {
+            *due = deadline;
         }
     }
 }
@@ -176,6 +201,56 @@ mod tests {
             debounced(&replaced).await,
             [created, renamed("a", "b"), renamed("b", "c")]
         );
+    }
+
+    /// All due at once.
+    #[tokio::test]
+    async fn events_come_out_in_the_order_they_happened() {
+        let (raw_tx, raw_rx) = mpsc::channel::<WatchEvent>(32);
+        let (out_tx, mut out_rx) = mpsc::channel::<WatchEvent>(32);
+        let events: Vec<_> = (0..20)
+            .map(|i| WatchEvent::Deleted(format!("/tmp/{i}").into()))
+            .collect();
+        for ev in &events {
+            raw_tx.send(ev.clone()).await.unwrap();
+        }
+        let task = tokio::spawn(run(raw_rx, out_tx, Duration::from_millis(50)));
+        let mut out = Vec::new();
+        while out.len() < events.len() {
+            out.push(out_rx.recv().await.unwrap());
+        }
+        assert_eq!(out, events);
+        drop(raw_tx);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn a_file_renamed_again_after_its_folder_is_deleted_comes_out_before() {
+        let (raw_tx, raw_rx) = mpsc::channel::<WatchEvent>(32);
+        let (out_tx, mut out_rx) = mpsc::channel::<WatchEvent>(32);
+        let task = tokio::spawn(run(raw_rx, out_tx, Duration::from_millis(400)));
+        let renamed = |from: &str, to: &str| WatchEvent::Renamed {
+            from: from.into(),
+            to: to.into(),
+        };
+        let deleted = |path: &str| WatchEvent::Deleted(path.into());
+        for ev in [renamed("d/sub/a", "tmp"), deleted("d"), deleted("x")] {
+            raw_tx.send(ev).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The folder where the file ends up is there first.
+        raw_tx.send(renamed("r", "e")).await.unwrap();
+        raw_tx.send(renamed("tmp", "e/a")).await.unwrap();
+        for expected in [
+            deleted("x"),
+            renamed("r", "e"),
+            renamed("d/sub/a", "e/a"),
+            deleted("d"),
+        ] {
+            assert_eq!(out_rx.recv().await, Some(expected));
+        }
+        drop(raw_tx);
+        let _ = task.await;
     }
 
     #[tokio::test]

@@ -74,6 +74,9 @@ A gate shared by the two keeps the dispatcher from picking an op while a batch o
 remote changes is being applied, so that a folder and its children are all queued
 before any of them runs.
 
+A second gate, held while a local event is applied, keeps the dispatcher from settling a
+deletion that has just run on Drive while the same item is being queued again.
+
 A periodic **safety-net** reconciliation (≥ 5 min, `safety_net_interval_seconds`)
 guards against missed events. It is a guard, never the primary path — the
 event-driven loops above are.

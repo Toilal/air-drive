@@ -20,19 +20,20 @@ use rand::Rng;
 use tokio::sync::{Mutex, Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::LocalDeleteMode;
+use crate::config::{LocalDeleteMode, SymlinkPolicy};
 use crate::daemon::in_flight::InFlightOps;
 use crate::daemon::pause::PauseState;
 use crate::drive::http::DriveHttp;
 use crate::engine::{RemoteFile, SyncEngine};
 use crate::error::{Error, Result};
-use crate::reconcile::fingerprint;
+use crate::reconcile::{continuous, fingerprint};
 use crate::state::Db;
 use crate::state::items;
 use crate::state::mapping::MappingId;
 use crate::state::meta::{self, BlockedKind};
 use crate::state::ops::{self, Operation, PendingOperation};
 use crate::state::unix_now;
+use crate::watch::WatchEvent;
 
 /// Maximum number of attempts before the dispatcher abandons an op.
 pub const MAX_ATTEMPTS: i64 = 10;
@@ -71,9 +72,12 @@ pub async fn run(
     // `send` errors (no subscribers) are ignored.
     activity: broadcast::Sender<()>,
     local_deletes: LocalDeleteMode,
+    symlinks: SymlinkPolicy,
     // Held by the reconciler while it applies a batch of remote changes: the
     // changes of a folder and of its children must all be queued before any runs.
     batch_gate: Arc<Mutex<()>>,
+    // Held by the reconciler while it applies a local event.
+    local_gate: Arc<Mutex<()>>,
 ) -> Result<()> {
     loop {
         // Block cooperatively while paused. `wait_for_resume` returns instantly
@@ -142,6 +146,8 @@ pub async fn run(
                 &remote_root_id,
                 &in_flight,
                 local_deletes,
+                symlinks,
+                &local_gate,
                 &op,
             )
             .await
@@ -256,17 +262,26 @@ fn uploaded_fingerprint(remote: RemoteFile, size: i64, md5: String) -> (i64, Str
     }
 }
 
-/// The next operation to run. A folder deleted on Drive leaves in one move, with
-/// everything in it:
+/// The next operation to run. A folder deleted on either side leaves the other one in
+/// one move, with everything in it. What was moved out of it is moved first, or it would
+/// leave with the folder.
 ///
-/// - its deletion takes the place of the deletion of anything below it;
-/// - what Drive moved below it is moved first, whatever the order of the changes, or
-///   it would leave with the folder.
+/// - Deleted on Drive: its deletion takes the place of the deletion of anything below
+///   it, and waits for the moves of what is below, whatever the order of the changes.
+/// - Deleted locally: its deletion and the renames run in the order they were queued, and
+///   what lands at its path since goes after it ([`ops::remote_op_before`]).
 async fn next_op(db: &Db, now: i64) -> Result<Option<PendingOperation>> {
     let conn = db.connection();
     // The cap lets an operation go soon after the one it waits for is cancelled.
     let wait_for = |other: &PendingOperation| other.next_attempt_at.min(now + MAX_BACKOFF_SECS);
-    while let Some(op) = ops::next_due(conn, now).await? {
+    'due: while let Some(mut op) = ops::next_due(conn, now).await? {
+        while let Some(before) = ops::remote_op_before(conn, op.id, MAX_ATTEMPTS).await? {
+            if before.next_attempt_at > now {
+                ops::postpone(conn, op.id, wait_for(&before)).await?;
+                continue 'due;
+            }
+            op = before;
+        }
         if op.op != Operation::DeleteLocal {
             return Ok(Some(op));
         }
@@ -340,6 +355,45 @@ async fn settle_erased_below(
     Ok(())
 }
 
+/// Drop the rows of an item that has just left Drive, with those of what a folder
+/// contained, and queue as new what these rows and their operations stood for and is on
+/// disk: the item itself when it came back too late to cancel its deletion `op`, what was
+/// renamed since, and what was added below its path.
+async fn settle_remote_deletion(
+    db: &Db,
+    local_root: &std::path::Path,
+    symlinks: SymlinkPolicy,
+    item: &items::SyncItem,
+    op: &PendingOperation,
+) -> Result<()> {
+    let conn = db.connection();
+    let (mapping_id, path) = (item.mapping_id, item.relative_path.as_str());
+    let mut on_disk = ops::paths_unknown_to_drive(conn, mapping_id, path).await?;
+    if !ops::exists(conn, op.id).await? {
+        on_disk.insert(0, path.to_owned());
+    }
+    match item.kind {
+        items::ItemKind::File => items::delete(conn, item.id).await?,
+        items::ItemKind::Dir => {
+            items::settle_deleted_subtree(conn, mapping_id, path, None).await?;
+        }
+    }
+    for path in on_disk {
+        // Nothing happens for a path that holds nothing.
+        let created = WatchEvent::Created(local_root.join(&path));
+        if let Err(e) = continuous::apply_local(created, db, mapping_id, local_root, symlinks).await
+        {
+            tracing::warn!(
+                relative_path = %path,
+                error = %e,
+                "back on disk after its deletion on Drive, but could not be queued — it is \
+                 uploaded at the next start or change"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute(
     db: &Db,
@@ -349,6 +403,8 @@ async fn execute(
     remote_root_id: &str,
     in_flight: &InFlightOps,
     local_deletes: LocalDeleteMode,
+    symlinks: SymlinkPolicy,
+    local_gate: &Mutex<()>,
     op: &PendingOperation,
 ) -> Result<()> {
     let mut item = items::get_by_id(db.connection(), op.sync_item_id)
@@ -503,14 +559,10 @@ async fn execute(
                     items::ItemKind::File => engine.delete_remote(rid).await,
                 };
                 match res {
-                    // Cancelled too late, the file being back: it is uploaded again.
-                    Ok(())
-                        if item.kind == items::ItemKind::File
-                            && !ops::exists(db.connection(), op.id).await? =>
-                    {
-                        items::detach_remote(db.connection(), item.id).await?;
+                    Ok(()) => {
+                        let _settling = local_gate.lock().await;
+                        settle_remote_deletion(db, local_root, symlinks, &item, op).await?;
                     }
-                    Ok(()) => items::delete(db.connection(), item.id).await?,
                     // The user deleted locally a file they don't own, so Drive
                     // refuses to trash it. Fall back to "Remove from My Drive":
                     // unlink it from the user's folders so it disappears from
@@ -525,7 +577,8 @@ async fn execute(
                                     relative_path = %item.relative_path,
                                     "not the owner — removed file from My Drive instead of trashing it"
                                 );
-                                items::delete(db.connection(), item.id).await?;
+                                let _settling = local_gate.lock().await;
+                                settle_remote_deletion(db, local_root, symlinks, &item, op).await?;
                             }
                             Err(e2) => {
                                 tracing::warn!(
@@ -870,14 +923,20 @@ mod tests {
             }
         }
 
-        /// Queue `op` for a new item, due at `at`.
+        /// Queue `op` for a new item, due at `at`. A path ending with `/` is a folder.
         async fn push(&self, path: &str, op: Operation, at: i64) -> ops::OpId {
+            let kind = if path.ends_with('/') {
+                items::ItemKind::Dir
+            } else {
+                items::ItemKind::File
+            };
+            let path = path.trim_end_matches('/');
             let id = items::insert(
                 self.db.connection(),
                 &items::NewSyncItem {
                     mapping_id: self.mapping_id,
                     relative_path: path.to_owned(),
-                    kind: items::ItemKind::File,
+                    kind,
                     remote_id: Some(path.to_owned()),
                     size: None,
                     md5: None,
@@ -940,16 +999,102 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_abandoned_move_does_not_hold_the_folder() {
+    async fn the_moves_queued_before_go_before_the_deletion_of_a_folder_on_drive() {
         let q = Queue::new().await;
-        let rename = q.push("d/a.txt", Operation::RenameLocal, 1).await;
-        for _ in 0..MAX_ATTEMPTS {
-            ops::mark_attempt(q.db.connection(), rename, None, PARKED_FOREVER)
-                .await
-                .unwrap();
+        // Being retried, and not below the folder.
+        let retried = q.push("a.txt", Operation::RenameRemote, 5).await;
+        let due = q.push("d/b.txt", Operation::RenameRemote, 2).await;
+        let folder = q.push("d/", Operation::DeleteRemote, 1).await;
+        let later = q.push("c.txt", Operation::RenameRemote, 9).await;
+        assert_eq!(q.next(1).await, None);
+        assert_eq!(q.next(2).await, Some(due));
+        ops::delete(q.db.connection(), due).await.unwrap();
+        assert_eq!(q.next(4).await, None);
+        assert_eq!(q.next(5).await, Some(retried));
+        ops::delete(q.db.connection(), retried).await.unwrap();
+        assert_eq!(q.next(5).await, Some(folder));
+        ops::delete(q.db.connection(), folder).await.unwrap();
+        assert_eq!(q.next(9).await, Some(later));
+    }
+
+    #[tokio::test]
+    async fn the_deletion_of_a_file_on_drive_waits_for_nothing() {
+        let q = Queue::new().await;
+        q.push("a.txt", Operation::RenameRemote, 5).await;
+        let file = q.push("b.txt", Operation::DeleteRemote, 1).await;
+        assert_eq!(q.next(1).await, Some(file));
+    }
+
+    #[tokio::test]
+    async fn what_lands_at_the_path_of_a_deleted_folder_goes_after_its_deletion() {
+        for (path, op) in [
+            ("r/", Operation::RenameRemote),
+            ("d/new.txt", Operation::Upload),
+            ("d/new/", Operation::CreateDirRemote),
+        ] {
+            // The deletion waits itself for a move that is being retried.
+            let q = Queue::new().await;
+            let retried = q.push("a.txt", Operation::RenameRemote, 5).await;
+            let folder = q.push("d/", Operation::DeleteRemote, 1).await;
+            let later = q.push(path, op, 1).await;
+            assert_eq!(q.next(1).await, None, "{op:?}");
+            assert_eq!(q.next(5).await, Some(retried), "{op:?}");
+            ops::delete(q.db.connection(), retried).await.unwrap();
+            assert_eq!(q.next(5).await, Some(folder), "{op:?}");
+            ops::delete(q.db.connection(), folder).await.unwrap();
+            assert_eq!(q.next(5).await, Some(later), "{op:?}");
+
+            // The deletion is being retried.
+            let q = Queue::new().await;
+            let folder = q.push("d/", Operation::DeleteRemote, 5).await;
+            let later = q.push(path, op, 1).await;
+            assert_eq!(q.next(1).await, None, "{op:?}");
+            assert_eq!(q.next(5).await, Some(folder), "{op:?}");
+
+            // The deletion was given up.
+            for _ in 0..MAX_ATTEMPTS {
+                ops::mark_attempt(q.db.connection(), folder, None, PARKED_FOREVER)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(q.next(5).await, Some(later), "{op:?}");
         }
-        let folder = q.push("d", Operation::DeleteLocal, 1).await;
-        assert_eq!(q.next(1).await, Some(folder));
+    }
+
+    #[tokio::test]
+    async fn the_deletion_of_a_folder_holds_nothing_elsewhere() {
+        for (path, op) in [
+            ("d2/new.txt", Operation::Upload),
+            ("d2/", Operation::CreateDirRemote),
+            ("b.txt", Operation::DeleteRemote),
+        ] {
+            let q = Queue::new().await;
+            q.push("d/", Operation::DeleteRemote, 5).await;
+            let later = q.push(path, op, 1).await;
+            assert_eq!(q.next(1).await, Some(later), "{op:?}");
+        }
+        let q = Queue::new().await;
+        q.push("a.txt", Operation::DeleteRemote, 5).await;
+        let rename = q.push("b.txt", Operation::RenameRemote, 1).await;
+        assert_eq!(q.next(1).await, Some(rename));
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_move_does_not_hold_the_folder() {
+        for (rename, delete) in [
+            (Operation::RenameLocal, Operation::DeleteLocal),
+            (Operation::RenameRemote, Operation::DeleteRemote),
+        ] {
+            let q = Queue::new().await;
+            let rename = q.push("d/a.txt", rename, 1).await;
+            for _ in 0..MAX_ATTEMPTS {
+                ops::mark_attempt(q.db.connection(), rename, None, PARKED_FOREVER)
+                    .await
+                    .unwrap();
+            }
+            let folder = q.push("d/", delete, 1).await;
+            assert_eq!(q.next(1).await, Some(folder));
+        }
     }
 
     #[tokio::test]
