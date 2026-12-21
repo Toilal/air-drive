@@ -3337,6 +3337,118 @@ async fn us2_17_conflict_is_closed_when_the_copy_replaces_the_original() {
     s.stop().await;
 }
 
+#[tokio::test]
+async fn us2_17_file_renamed_on_drive_follows_its_folder() {
+    for renamed in [Side::Local, Side::Drive] {
+        let s = Synced::start_held(&["d/", "d/a.txt"], Held::Paused).await;
+        s.wait_first_poll().await;
+        s.move_on_drive("d/a.txt", "d", "b.txt");
+        s.wait_queued("rename_local", 1).await;
+        match renamed {
+            Side::Local => s.rename_seen("d", "e").await,
+            Side::Drive => {
+                s.retry_later("rename_local");
+                s.move_on_drive("d", "", "e");
+                s.wait_queued("rename_local", 2).await;
+            }
+        }
+        s.release(Held::Paused);
+        s.converges(&[("e", "d", FOLDER), ("e/b.txt", "d/a.txt", V0)])
+            .await;
+    }
+}
+
+/// The operations run once the folders are renamed on disk, and before the daemon sees it.
+#[tokio::test]
+async fn us2_17_rename_made_on_drive_runs_just_after_that_of_its_folder() {
+    let paths = ["d/", "d/a.txt", "f/", "x.txt"];
+    let s = Synced::start_held(&paths, Held::Paused).await;
+    s.wait_first_poll().await;
+    s.move_on_drive("d/a.txt", "d", "b.txt");
+    s.move_on_drive("x.txt", "f", "x.txt");
+    s.wait_queued("rename_local", 2).await;
+    s.rename("d", "e");
+    s.rename("f", "g");
+    s.release(Held::Paused);
+    s.converges(&[
+        ("e", "d", FOLDER),
+        ("e/b.txt", "d/a.txt", V0),
+        ("g", "f", FOLDER),
+        ("g/x.txt", "x.txt", V0),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn us2_17_file_renamed_on_drive_in_folders_renamed_on_each_side() {
+    let s = Synced::start_held(&["p/", "p/d/", "p/d/a.txt"], Held::Paused).await;
+    s.wait_first_poll().await;
+    s.move_on_drive("p/d/a.txt", "p/d", "b.txt");
+    s.wait_queued("rename_local", 1).await;
+    s.move_on_drive("p", "", "q");
+    s.wait_queued("rename_local", 2).await;
+    s.rename_seen("p/d", "p/e").await;
+    s.release(Held::Paused);
+    s.converges(&[
+        ("q", "p", FOLDER),
+        ("q/e", "p/d", FOLDER),
+        ("q/e/b.txt", "p/d/a.txt", V0),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn us2_17_folder_renamed_on_drive_then_locally_keeps_the_local_name() {
+    let s = Synced::start_held(&["d/", "d/a.txt"], Held::Paused).await;
+    s.wait_first_poll().await;
+    s.move_on_drive("d", "", "drive");
+    s.wait_queued("rename_local", 1).await;
+    s.rename_seen("d", "local").await;
+    s.release(Held::Paused);
+    s.converges(&[("local", "d", FOLDER), ("local/a.txt", "d/a.txt", V0)])
+        .await;
+}
+
+#[tokio::test]
+async fn us2_17_rename_into_a_new_folder_under_a_former_name_is_not_redirected() {
+    for renamed in [Side::Local, Side::Drive] {
+        let mut s = Synced::start_held(&["d/", "d/a.txt", "x.txt"], Held::Paused).await;
+        s.wait_first_poll().await;
+        let new_folder = match renamed {
+            Side::Local => {
+                s.rename_seen("d", "e").await;
+                std::fs::create_dir(s.local("d")).unwrap();
+                s.wait_row("d").await;
+                s.release(Held::Paused);
+                s.nothing_waits().await;
+                s.cli("pause");
+                let remote = s.remote();
+                remote
+                    .into_iter()
+                    .find(|(_, path, _)| path == "d")
+                    .unwrap()
+                    .0
+            }
+            Side::Drive => {
+                s.move_on_drive("d", "", "e");
+                s.mock.insert_folder(Some(&s.root_id), "d")
+            }
+        };
+        s.ids.insert("new d".to_owned(), new_folder);
+        s.move_on_drive("x.txt", "new d", "y.txt");
+        let count = if matches!(renamed, Side::Local) { 1 } else { 2 };
+        s.wait_queued("rename_local", count).await;
+        s.release(Held::Paused);
+        s.converges(&[
+            ("d", "new d", FOLDER),
+            ("d/y.txt", "x.txt", V0),
+            ("e", "d", FOLDER),
+            ("e/a.txt", "d/a.txt", V0),
+        ])
+        .await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Seeding helpers — applied via sync rusqlite using the production schema.
 // ---------------------------------------------------------------------------

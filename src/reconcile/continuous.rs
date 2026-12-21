@@ -427,17 +427,7 @@ pub async fn apply_remote(
                 // Known folder whose path changed on Drive → renamed or moved.
                 // Propagate locally; the descendants follow on disk and are
                 // rewritten in the DB by the dispatcher (no per-child events).
-                let payload = ops::encode_payload(&ops::RenamePayload {
-                    new_relative_path: rel.to_string(),
-                });
-                ops::enqueue(
-                    db.connection(),
-                    existing.id,
-                    Operation::RenameLocal,
-                    Some(&payload),
-                    unix_now(),
-                )
-                .await?;
+                enqueue_local_rename(db, existing.id, &rel, &change.folders).await?;
             }
             Some(_) => { /* same path — echo of a folder we created; nothing to do */ }
         }
@@ -476,17 +466,7 @@ pub async fn apply_remote(
             }
             Some(existing) if existing.relative_path != rel => {
                 // The doc was renamed on Drive → rename the local shortcut to match.
-                let payload = ops::encode_payload(&ops::RenamePayload {
-                    new_relative_path: rel.to_string(),
-                });
-                ops::enqueue(
-                    db.connection(),
-                    existing.id,
-                    Operation::RenameLocal,
-                    Some(&payload),
-                    unix_now(),
-                )
-                .await?;
+                enqueue_local_rename(db, existing.id, &rel, &change.folders).await?;
             }
             Some(_) => { /* unchanged (e.g. a content edit) — the pointer is stable */ }
         }
@@ -541,30 +521,11 @@ pub async fn apply_remote(
                         items::get_by_relative_path(db.connection(), mapping_id, old_parent).await?
                     && dir.remote_id.as_deref() == Some(parent_id.as_str())
                 {
-                    let payload = ops::encode_payload(&ops::RenamePayload {
-                        new_relative_path: new_parent.to_string(),
-                    });
-                    ops::enqueue(
-                        db.connection(),
-                        dir.id,
-                        Operation::RenameLocal,
-                        Some(&payload),
-                        unix_now(),
-                    )
-                    .await?;
+                    let above = change.folders.split_last().map_or(&[][..], |(_, f)| f);
+                    enqueue_local_rename(db, dir.id, new_parent, above).await?;
                     return Ok(());
                 }
-                let payload = ops::encode_payload(&ops::RenamePayload {
-                    new_relative_path: rel.clone(),
-                });
-                ops::enqueue(
-                    db.connection(),
-                    item.id,
-                    Operation::RenameLocal,
-                    Some(&payload),
-                    unix_now(),
-                )
-                .await?;
+                enqueue_local_rename(db, item.id, &rel, &change.folders).await?;
                 // Rename + content edit: also pull the new bytes. A pure rename
                 // (unchanged md5) skips the Download.
                 if item.md5.as_deref() != Some(remote_md5.as_str())
@@ -816,6 +777,28 @@ async fn enqueue_local_delete(db: &Db, item_id: ItemId, tombstone: bool) -> Resu
         db.connection(),
         item_id,
         Operation::DeleteLocal,
+        Some(&payload),
+        unix_now(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Enqueue the move of an item to `path`, in the last of `folders` on Drive.
+async fn enqueue_local_rename(
+    db: &Db,
+    item_id: ItemId,
+    path: &str,
+    folders: &[FolderRef],
+) -> Result<()> {
+    let payload = ops::encode_payload(&ops::RenamePayload {
+        new_relative_path: path.to_owned(),
+        folder_id: folders.last().map(|folder| folder.id.clone()),
+    });
+    ops::enqueue(
+        db.connection(),
+        item_id,
+        Operation::RenameLocal,
         Some(&payload),
         unix_now(),
     )

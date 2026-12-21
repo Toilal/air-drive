@@ -225,6 +225,18 @@ file. Two exceptions:
 An item renamed before it was ever uploaded is created under its new name. If the rename
 comes while it is being created, the `rename_remote` is queued once its Drive id is known.
 
+A `rename_local` queued before a local rename runs after it:
+
+- **It goes to the folder of its item on Drive**, found by its Drive id
+  (`runtime::path_on_disk`), whatever its path was when the operation was queued. A folder
+  renamed since, on either side, takes the renamed file along, and a new one under its
+  former name does not get it. The queued path is for a folder that has no row yet.
+- **It is dropped when its own item is waiting**: the local rename wins.
+- **It can run before the local rename is reported.** An item or a folder that is not on
+  disk where its row tells was just renamed or deleted: the operation creates nothing and
+  is retried (`runtime::rename_on_disk`). After `SETTLING_ATTEMPTS` failures, it goes on
+  with what is on disk.
+
 The local version of a [conflict](#conflicts), which the daemon renames itself, does not
 take the row along: it is a new file, and the row stays with the Drive file.
 

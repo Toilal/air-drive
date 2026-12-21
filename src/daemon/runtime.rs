@@ -47,6 +47,10 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Initial backoff (after attempt 1).
 const INITIAL_BACKOFF_SECS: i64 = 1;
 
+/// How many attempts a `RenameLocal` waits for what is missing on disk to be explained by
+/// a local event: about fifteen seconds.
+const SETTLING_ATTEMPTS: i64 = 4;
+
 /// Hard cap on a single backoff delay before jitter.
 const MAX_BACKOFF_SECS: i64 = 60;
 
@@ -734,40 +738,21 @@ async fn execute(
             engine.move_remote(rid, &new_parent_id, new_name).await?;
         }
 
+        // The local rename wins over the one made on Drive.
+        Operation::RenameLocal if renames::is_waiting(db.connection(), item.id).await? => {}
+
         Operation::RenameLocal => {
             let payload: ops::RenamePayload = ops::decode_payload(&op.payload)?;
-            let new_rel = payload.new_relative_path.as_str();
-            let old_rel = item.relative_path.clone();
-            let old_local = local_root.join(&old_rel);
-            let new_local = local_root.join(new_rel);
-            if let Some(parent) = new_local.parent() {
-                tokio::fs::create_dir_all(parent).await.map_err(Error::Io)?;
-            }
-            // Rename the local directory — moves the whole subtree on disk at once.
-            match tokio::fs::rename(&old_local, &new_local).await {
-                Ok(()) => {}
-                // Already moved (e.g. a retry, or the user did it too) — fall through
-                // to the DB rewrite so state still converges.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                // Destination already exists and is non-empty: under a Drive
-                // eventual-consistency cascade a child can be downloaded into the
-                // *new* path before this rename runs (#19), so a plain rename
-                // would `ENOTEMPTY` forever. Merge the source subtree into the
-                // destination and drop the emptied source instead — the op then
-                // converges. `AlreadyExists` covers backends that report EEXIST.
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
-                        || e.kind() == std::io::ErrorKind::AlreadyExists =>
-                {
-                    let (src, dst) = (old_local.clone(), new_local.clone());
-                    tokio::task::spawn_blocking(move || merge_move_dir(&src, &dst))
-                        .await
-                        .map_err(|e| Error::Mapping(format!("merge_move_dir join: {e}")))?
-                        .map_err(Error::Io)?;
-                }
-                Err(e) => return Err(Error::Io(e)),
-            }
-            items::rename_subtree(db.connection(), item.mapping_id, &old_rel, new_rel).await?;
+            let new_rel = path_on_disk(db, payload).await?;
+            let is_settling = op.attempts < SETTLING_ATTEMPTS;
+            rename_on_disk(db, local_root, &item, &new_rel, is_settling).await?;
+            items::rename_subtree(
+                db.connection(),
+                item.mapping_id,
+                &item.relative_path,
+                &new_rel,
+            )
+            .await?;
         }
 
         // The remaining variant (MarkConflict) is not produced by the current
@@ -810,10 +795,20 @@ async fn is_missing(db: &Db, local_root: &Path, item: &items::SyncItem) -> Resul
     if !item.is_import_pending() {
         return Ok(true);
     }
+    is_folder_missing(db, local_root, item.mapping_id, path).await
+}
+
+/// Whether a folder above `path` should be on disk by its row and is not.
+async fn is_folder_missing(
+    db: &Db,
+    local_root: &Path,
+    mapping_id: MappingId,
+    path: &str,
+) -> Result<bool> {
     for (end, _) in path.match_indices('/') {
         let folder = &path[..end];
         if !is_there(&local_root.join(folder))
-            && items::get_by_relative_path(db.connection(), item.mapping_id, folder)
+            && items::get_by_relative_path(db.connection(), mapping_id, folder)
                 .await?
                 .is_some_and(|row| !row.is_import_pending())
         {
@@ -821,6 +816,82 @@ async fn is_missing(db: &Db, local_root: &Path, item: &items::SyncItem) -> Resul
         }
     }
     Ok(false)
+}
+
+/// Where an item renamed on Drive goes: into the folder that is there on Drive, wherever a
+/// rename made since on either side has put it.
+async fn path_on_disk(db: &Db, renamed: ops::RenamePayload) -> Result<String> {
+    let path = renamed.new_relative_path;
+    let Some(folder_id) = renamed.folder_id else {
+        return Ok(path);
+    };
+    let folder = items::get_by_remote_id(db.connection(), &folder_id).await?;
+    Ok(
+        match folder.filter(|folder| !renames::is_replaced(folder)) {
+            Some(folder) => format!("{}/{}", folder.relative_path, split_parent(&path).1),
+            None => path,
+        },
+    )
+}
+
+/// Rename `item`, with everything in it, to `new_rel` on disk.
+///
+/// The disk can be ahead of the rows: with `is_settling`, a file or a folder that is not
+/// where its row tells is an error, for the rename or the deletion that explains it to be
+/// reported before the next attempt. Otherwise the rows alone are left to move.
+async fn rename_on_disk(
+    db: &Db,
+    local_root: &Path,
+    item: &items::SyncItem,
+    new_rel: &str,
+    is_settling: bool,
+) -> Result<()> {
+    let old_local = local_root.join(&item.relative_path);
+    let new_local = local_root.join(new_rel);
+
+    let mut renamed = tokio::fs::rename(&old_local, &new_local).await;
+    if is_not_found(&renamed) && is_there(&old_local) {
+        if is_settling && is_folder_missing(db, local_root, item.mapping_id, new_rel).await? {
+            return Err(Error::Mapping(format!(
+                "the folder of {} is gone",
+                new_local.display()
+            )));
+        }
+        if let Some(folder) = new_local.parent() {
+            tokio::fs::create_dir_all(folder).await.map_err(Error::Io)?;
+        }
+        renamed = tokio::fs::rename(&old_local, &new_local).await;
+    }
+    match renamed {
+        Ok(()) => Ok(()),
+        // Already moved, by an attempt that was interrupted or by the user.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if is_settling && !is_there(&new_local) {
+                return Err(Error::Mapping(format!("{} is gone", old_local.display())));
+            }
+            Ok(())
+        }
+        // Destination already exists and is non-empty: under a Drive
+        // eventual-consistency cascade a child can be downloaded into the
+        // *new* path before this rename runs (#19), so a plain rename
+        // would `ENOTEMPTY` forever. Merge the source subtree into the
+        // destination and drop the emptied source instead — the op then
+        // converges. `AlreadyExists` covers backends that report EEXIST.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                || e.kind() == std::io::ErrorKind::AlreadyExists =>
+        {
+            tokio::task::spawn_blocking(move || merge_move_dir(&old_local, &new_local))
+                .await
+                .map_err(|e| Error::Mapping(format!("merge_move_dir join: {e}")))?
+                .map_err(Error::Io)
+        }
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+fn is_not_found(result: &std::io::Result<()>) -> bool {
+    matches!(result, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Walk `parent_rel` segment by segment under `root_id`, creating missing Drive
@@ -1189,6 +1260,78 @@ mod tests {
 
         ops::delete(q.db.connection(), folder).await.unwrap();
         assert_eq!(q.next(1 + MAX_BACKOFF_SECS).await, Some(child));
+    }
+
+    #[tokio::test]
+    async fn an_item_renamed_on_drive_goes_into_its_folder_wherever_it_is() {
+        let q = Queue::new().await;
+        q.push("d/", Operation::Upload, 1).await;
+        let conn = q.db.connection();
+        items::rename_subtree(conn, q.mapping_id, "d", "k/e")
+            .await
+            .unwrap();
+        for (folder_id, expected) in [
+            (Some("d"), "k/e/a.txt"),
+            (Some("not known yet"), "d/a.txt"),
+            (None, "d/a.txt"),
+        ] {
+            let payload = ops::RenamePayload {
+                new_relative_path: "d/a.txt".to_owned(),
+                folder_id: folder_id.map(str::to_owned),
+            };
+            assert_eq!(path_on_disk(&q.db, payload).await.unwrap(), expected);
+        }
+    }
+
+    /// Rename `d/a.txt` to `f/b.txt`, both folders being known, with only `on_disk` there.
+    async fn rename_with_on_disk(on_disk: &[&str], is_settling: bool) -> (bool, Vec<String>) {
+        let q = Queue::new().await;
+        for path in ["d/", "d/a.txt", "f/"] {
+            q.push(path, Operation::Upload, 1).await;
+        }
+        let root = tempfile::tempdir().unwrap();
+        for path in on_disk {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        let item = items::get_by_relative_path(q.db.connection(), q.mapping_id, "d/a.txt")
+            .await
+            .unwrap()
+            .unwrap();
+        let renamed = rename_on_disk(&q.db, root.path(), &item, "f/b.txt", is_settling).await;
+        let mut left = Vec::new();
+        for folder in std::fs::read_dir(root.path()).unwrap() {
+            for file in std::fs::read_dir(folder.unwrap().path()).unwrap() {
+                let path = file.unwrap().path();
+                left.push(
+                    path.strip_prefix(root.path())
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                );
+            }
+        }
+        left.sort();
+        (renamed.is_ok(), left)
+    }
+
+    #[tokio::test]
+    async fn a_local_rename_waits_for_a_folder_that_was_just_renamed() {
+        for (on_disk, is_settling, expected) in [
+            (["d/a.txt", "f/x"], true, (true, ["f/b.txt", "f/x"])),
+            (["e/a.txt", "f/x"], true, (false, ["e/a.txt", "f/x"])),
+            (["e/a.txt", "f/x"], false, (true, ["e/a.txt", "f/x"])),
+            (["d/a.txt", "g/x"], true, (false, ["d/a.txt", "g/x"])),
+            (["d/a.txt", "g/x"], false, (true, ["f/b.txt", "g/x"])),
+            (["f/b.txt", "f/x"], true, (true, ["f/b.txt", "f/x"])),
+        ] {
+            let (done, left) = rename_with_on_disk(&on_disk, is_settling).await;
+            assert_eq!(
+                (done, left),
+                (expected.0, expected.1.map(str::to_owned).to_vec())
+            );
+        }
     }
 
     #[test]
