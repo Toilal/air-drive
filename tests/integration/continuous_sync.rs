@@ -3010,6 +3010,26 @@ async fn us2_15_rename_given_up_is_tried_again_at_start_up() {
         .await;
 }
 
+/// The daemon stops before a file restored on Drive is back on disk.
+#[tokio::test]
+async fn us2_16_file_being_restored_when_the_daemon_stops_is_not_deleted_on_drive() {
+    let mut s = Synced::start(&["a.txt"]).await;
+    let trash = |trashed: bool| {
+        let mut st = s.mock.state.lock().unwrap();
+        st.files.get_mut(&s.ids["a.txt"]).unwrap().trashed = trashed;
+        s.report(&mut st, &s.ids["a.txt"]);
+    };
+    trash(true);
+    let gone = wait_until(T_REMOTE_TO_LOCAL, || async { !s.local("a.txt").exists() });
+    assert!(gone.await);
+    s.cli("pause");
+    trash(false);
+    s.wait_queued("download", 1).await;
+    s.stop().await;
+    s.run().await;
+    s.converges(&[("a.txt", "a.txt", V0)]).await;
+}
+
 // ---------------------------------------------------------------------------
 // Seeding helpers — applied via sync rusqlite using the production schema.
 // ---------------------------------------------------------------------------

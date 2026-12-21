@@ -508,6 +508,7 @@ pub async fn apply_remote(
                 if !revive_tombstone(db, local_root, &item, &rel).await? {
                     return Ok(());
                 }
+                items::set_state(db.connection(), item.id, ItemState::PendingLocal).await?;
                 let payload = ops::encode_payload(&ops::DownloadPayload {
                     remote_id: file.id.clone(),
                     size: remote_size,

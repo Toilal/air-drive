@@ -120,7 +120,7 @@ pub struct SyncItem {
 }
 
 impl SyncItem {
-    /// Whether it is new on Drive and not on disk yet.
+    /// Whether it is new on Drive, or restored there, and not on disk yet.
     pub fn is_import_pending(&self) -> bool {
         self.state == ItemState::PendingLocal && self.remote_id.is_some()
     }

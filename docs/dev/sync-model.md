@@ -222,9 +222,10 @@ does not look at the content: edits not uploaded yet leave with the file, and ar
 the trash.
 
 - **The rows.** A *trashed* file keeps its `sync_item` as a tombstone (`trashed_at`),
-  so that a restore on Drive downloads it back to where Drive has it now. After a permanent
-  deletion or a loss of access, the row is dropped. A tombstone holds the path for its
-  own file only: another Drive item that lands there takes it.
+  so that a restore on Drive downloads it back to where Drive has it now. Until then the
+  row is `pending_local`, like that of a new Drive file: its absence from the disk is not a
+  deletion. After a permanent deletion or a loss of access, the row is dropped. A tombstone
+  holds the path for its own file only: another Drive item that lands there takes it.
 - **A folder** leaves in one move, and the filesystem reports nothing for what it
   contains. The dispatcher settles the rows of the whole subtree at once
   (`items::settle_deleted_subtree`): tombstones for its files, or no row at all. A row
