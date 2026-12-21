@@ -310,29 +310,35 @@ pub async fn local_rename_below(
     .map_err(Into::into)
 }
 
-/// The first pending `RenameRemote` queued before `op`, in the mapping of its item, that
-/// was tried fewer than `max_attempts` times.
-pub async fn remote_rename_before(
+/// The first pending operation that has to reach Drive before `op`, among those queued
+/// before it and tried fewer than `max_attempts` times:
+///
+/// - the deletion of a folder goes after the renames;
+/// - a rename goes after the deletions of folders, as does what is uploaded or created
+///   below the path of the deleted folder.
+pub async fn remote_op_before(
     conn: &Connection,
-    op: &PendingOperation,
+    op: OpId,
     max_attempts: i64,
 ) -> Result<Option<PendingOperation>> {
-    let (id, sync_item_id) = (op.id, op.sync_item_id);
     conn.call(move |c| {
         Ok(c.query_row(
             "SELECT o.id, o.sync_item_id, o.op, o.payload, o.attempts, o.next_attempt_at,
                     o.last_error, o.enqueued_at
-             FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
-             WHERE i.mapping_id = (SELECT mapping_id FROM sync_item WHERE id = ?1)
-               AND o.id < ?2 AND o.op = ?3 AND o.attempts < ?4
+             FROM pending_operation me
+             JOIN sync_item mine ON mine.id = me.sync_item_id
+             JOIN pending_operation o ON o.id < me.id AND o.attempts < ?2
+             JOIN sync_item i ON i.id = o.sync_item_id AND i.mapping_id = mine.mapping_id
+             WHERE me.id = ?1 AND (
+                (me.op = 'delete_remote' AND mine.kind = 'dir' AND o.op = 'rename_remote')
+                OR (o.op = 'delete_remote' AND i.kind = 'dir' AND (
+                    me.op = 'rename_remote'
+                    OR (me.op IN ('upload', 'create_dir_remote')
+                        AND substr(mine.relative_path, 1, length(i.relative_path) + 1)
+                            = i.relative_path || '/'))))
              ORDER BY o.next_attempt_at ASC, o.id ASC
              LIMIT 1",
-            params![
-                sync_item_id.0,
-                id.0,
-                Operation::RenameRemote.as_sql(),
-                max_attempts
-            ],
+            params![op.0, max_attempts],
             row_to_pending,
         )
         .optional()?)
