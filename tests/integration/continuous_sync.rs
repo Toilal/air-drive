@@ -16,7 +16,9 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{DaemonProcess, DriveMock, FsFixture, fs_fixture, wait_until, with_state_db};
+use common::{
+    ChangeEntry, DaemonProcess, DriveMock, FsFixture, fs_fixture, wait_until, with_state_db,
+};
 
 const T_LOCAL_TO_REMOTE: Duration = Duration::from_secs(15);
 const T_REMOTE_TO_LOCAL: Duration = Duration::from_secs(60);
@@ -1934,6 +1936,49 @@ impl Synced {
         assert!(reached.await, "{:?} != {expected:?}", self.remote());
     }
 
+    /// Wait until Drive also holds exactly these paths as new items, out of the trash,
+    /// the local database following.
+    async fn wait_uploaded_again(&self, paths: &[&str]) {
+        let new_items = || -> Vec<String> {
+            self.remote()
+                .into_iter()
+                .filter(|(id, _, trashed)| !trashed && !self.ids.values().any(|i| i == id))
+                .map(|(_, path, _)| path)
+                .collect()
+        };
+        let reached = wait_until(T_LOCAL_TO_REMOTE, || async {
+            new_items() == paths
+                && paths
+                    .iter()
+                    .all(|p| item_state(&self.fx, p).as_deref() == Some("synced"))
+        });
+        assert!(reached.await, "{:?} != {paths:?}", self.remote());
+    }
+
+    /// Have Drive report every item of the start again, and wait until it is applied.
+    async fn report_again(&self) {
+        let reported = {
+            let mut st = self.mock.state.lock().unwrap();
+            for id in self.ids.values() {
+                st.change_log.push(ChangeEntry {
+                    file_id: id.clone(),
+                    removed: false,
+                });
+            }
+            st.change_log.len()
+        };
+        let applied = wait_until(T_REMOTE_TO_LOCAL, || async {
+            with_state_db(&self.fx, |c| {
+                c.query_row("SELECT page_token FROM drive_change_cursor", [], |r| {
+                    r.get::<_, String>(0)
+                })
+            })
+            .unwrap()
+                == reported.to_string()
+        });
+        assert!(applied.await, "the changes should be applied");
+    }
+
     async fn wait_content(&self, was: &str, content: &[u8]) {
         let id = &self.ids[was];
         let reached = wait_until(T_LOCAL_TO_REMOTE, || async {
@@ -2112,6 +2157,120 @@ async fn us2_13_startup_scan_ignores_files_by_name_but_not_folders() {
         .map(|f| f.name.clone())
         .collect();
     assert_eq!(names, ["new~"]);
+}
+
+// ---------------------------------------------------------------------------
+// a folder deleted on Drive takes what it contains along
+// ---------------------------------------------------------------------------
+
+const TREE: [&str; 5] = ["d/", "d/a.txt", "d/empty/", "d/sub/", "d/sub/b.txt"];
+const TREE_PATHS: [&str; 5] = ["d", "d/a.txt", "d/empty", "d/sub", "d/sub/b.txt"];
+
+impl Synced {
+    fn move_out(&self, rel: &str) {
+        std::fs::rename(self.local(rel), self.fx.config_dir.join("moved")).unwrap();
+    }
+
+    fn move_back(&self, rel: &str) {
+        std::fs::rename(self.fx.config_dir.join("moved"), self.local(rel)).unwrap();
+    }
+
+    /// Leave time for something unwanted to happen, then check that what is in `d` is
+    /// all there, on disk and as new items on Drive, and nothing in the desktop trash.
+    async fn settle_uploaded_again(mut self) {
+        tokio::time::sleep(SETTLE).await;
+        self.wait_uploaded_again(&TREE_PATHS).await;
+        assert_eq!(self.mock.upload_count().await, self.uploads + 2);
+        for path in TREE_PATHS {
+            assert!(self.local(path).exists(), "{path} should be on disk");
+        }
+        assert!(!self.fx.data_home.join("Trash").exists());
+        self.stop().await;
+    }
+}
+
+/// The daemon having been stopped meanwhile or not.
+#[tokio::test]
+async fn us2_14_folder_moved_out_then_back_is_uploaded_again() {
+    for restart in [false, true] {
+        let mut s = Synced::start(&TREE).await;
+        s.move_out("d");
+        s.wait_remote(&TREE_PATHS.map(|p| (p, p, true))).await;
+
+        if restart {
+            s.stop().await;
+        }
+        s.move_back("d");
+        if restart {
+            s.run().await;
+        }
+        s.wait_uploaded_again(&TREE_PATHS).await;
+        s.report_again().await;
+        s.settle_uploaded_again().await;
+    }
+}
+
+/// Drive cannot be reached and the deletion is being retried: it still goes through.
+#[tokio::test]
+async fn us2_14_folder_back_while_its_deletion_runs_is_uploaded_again() {
+    let s = Synced::start(&TREE).await;
+    s.mock.fail_next_n(usize::MAX);
+    s.move_out("d");
+    s.wait_queued("delete_remote", 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    s.move_back("d");
+    s.wait_queued("delete_remote", 0).await;
+    s.mock.lift_failures();
+
+    s.wait_uploaded_again(&TREE_PATHS).await;
+    assert!(s.mock.state.lock().unwrap().files[&s.ids["d"]].trashed);
+    s.settle_uploaded_again().await;
+}
+
+#[tokio::test]
+async fn us2_14_folder_removed_from_my_drive_then_back_is_uploaded_again() {
+    let s = Synced::start(&TREE).await;
+    s.mock.set_unowned(&s.ids["d"], true);
+    s.move_out("d");
+    let forgotten = wait_until(T_LOCAL_TO_REMOTE, || async {
+        TREE_PATHS.iter().all(|p| item_state(&s.fx, p).is_none())
+    });
+    assert!(forgotten.await);
+
+    s.move_back("d");
+    s.wait_uploaded_again(&TREE_PATHS).await;
+    s.settle_uploaded_again().await;
+}
+
+#[tokio::test]
+async fn us2_14_file_moved_out_of_a_deleted_folder_keeps_its_drive_id() {
+    for retried in [false, true] {
+        let s = Synced::start(&["d/", "d/a.txt", "d/b.txt"]).await;
+        s.cli("pause");
+        s.rename("d/a.txt", "a.txt");
+        s.wait_queued("rename_remote", 1).await;
+        s.move_out("d");
+        s.wait_queued("delete_remote", 1).await;
+        if retried {
+            with_state_db(&s.fx, |c| {
+                c.execute(
+                    "UPDATE pending_operation
+                     SET attempts = 1, next_attempt_at = next_attempt_at + 5
+                     WHERE op = 'rename_remote'",
+                    [],
+                )
+            })
+            .unwrap();
+        }
+        s.cli("resume");
+        let kept = [
+            ("d/a.txt", "a.txt", false),
+            ("d", "d", true),
+            ("d/b.txt", "d/b.txt", true),
+        ];
+        s.wait_remote(&kept).await;
+        s.settle(&kept).await;
+    }
 }
 
 // ---------------------------------------------------------------------------

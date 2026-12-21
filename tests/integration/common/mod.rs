@@ -170,6 +170,22 @@ impl DriveState {
         id
     }
 
+    /// What a trashed folder contains is in the trash with it.
+    fn trash_below(&mut self, folder_id: &str) {
+        let children: Vec<String> = self
+            .files
+            .values()
+            .filter(|f| f.parent_id.as_deref() == Some(folder_id))
+            .map(|f| f.id.clone())
+            .collect();
+        for id in children {
+            self.trash_below(&id);
+            if let Some(f) = self.files.get_mut(&id) {
+                f.trashed = true;
+            }
+        }
+    }
+
     /// Tracks an upload that arrived via `files.create`. Returns the new ID.
     pub fn record_upload(
         &mut self,
@@ -570,6 +586,7 @@ impl Respond for FilesListResponder {
             Some(pid) => st
                 .children_of(&pid)
                 .into_iter()
+                .filter(|f| !f.trashed)
                 .map(file_to_value)
                 .collect(),
             None => st.files.values().map(file_to_value).collect(),
@@ -742,6 +759,9 @@ impl Respond for FilePatchResponder {
             f.parent_id = None;
         }
         let clone = f.clone();
+        if wants_trash {
+            st.trash_below(&id);
+        }
         st.change_log.push(ChangeEntry {
             file_id: id,
             removed: false,

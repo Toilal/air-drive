@@ -66,8 +66,16 @@ tells what it was. The watcher emits a `DeletedIfDir`, which `apply_local` handl
 
 A `delete_remote` can wait, while the sync is paused or Drive is unreachable. When the
 item is back at its path before it runs, live or at start-up, it is cancelled
-(`ops::cancel_remote_delete`). A file whose deletion was already running is uploaded
-again as a new one.
+(`ops::cancel_remote_delete`). When its deletion was already running, the item is
+uploaded again as a new one, a folder with everything in it.
+
+A **folder deleted on Drive** takes what it contains along. The dispatcher drops the rows
+of the whole subtree with its own (`items::settle_deleted_subtree`): a row left behind
+would tell that the file is still synced, and it would not be uploaded if the folder came
+back. A folder that comes back later is uploaded as a new one, live or at start-up; it is
+not taken out of Drive's trash. A file moved out of the folder before must not leave with
+it: the `delete_remote` of a folder waits for every `rename_remote` queued before it that
+was not given up (`runtime::next_op`), whatever their paths.
 
 A desktop trash can sit **inside** the synced folder: `.Trash` or `.Trash-<uid>` when
 that folder, or a folder below it, is the top of a filesystem, or the home trash when it

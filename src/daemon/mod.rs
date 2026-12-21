@@ -107,6 +107,10 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     // all the operations of a batch or none.
     let batch_gate = Arc::new(tokio::sync::Mutex::new(()));
 
+    // Held while a local event is applied, so that the dispatcher does not settle the
+    // deletion of a folder halfway through the queuing of what is back in it.
+    let local_gate = Arc::new(tokio::sync::Mutex::new(()));
+
     let (raw_tx, raw_rx) = mpsc::channel::<WatchEvent>(1024);
     let (debounced_tx, mut debounced_rx) = mpsc::channel::<WatchEvent>(1024);
     let (remote_tx, mut remote_rx) = mpsc::channel::<RemoteBatch>(1024);
@@ -156,6 +160,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
         let wake_local = wake.clone();
         let cancel_local = cancel.clone();
         let activity_local = activity_tx.clone();
+        let local_gate = local_gate.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -163,7 +168,10 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                     _ = cancel_local.cancelled() => return,
                     maybe = debounced_rx.recv() => {
                         let Some(ev) = maybe else { return; };
-                        if let Err(e) = continuous::apply_local(ev, &db, mapping_id, &local_root, symlinks).await {
+                        let applying = local_gate.lock().await;
+                        let applied = continuous::apply_local(ev, &db, mapping_id, &local_root, symlinks).await;
+                        drop(applying);
+                        if let Err(e) = applied {
                             tracing::warn!(error = %e, "apply_local failed");
                         } else {
                             wake_local.notify_one();
@@ -257,6 +265,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
         let pause_dispatch = pause_state.clone();
         let activity_dispatch = activity_tx.clone();
         let local_deletes = ctx.local_deletes;
+        let symlinks = ctx.symlinks;
         let batch_gate_dispatch = batch_gate.clone();
         tokio::spawn(async move {
             if let Err(e) = runtime::run(
@@ -271,7 +280,9 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                 pause_dispatch,
                 activity_dispatch,
                 local_deletes,
+                symlinks,
                 batch_gate_dispatch,
+                local_gate,
             )
             .await
             {

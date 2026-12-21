@@ -310,6 +310,37 @@ pub async fn local_rename_below(
     .map_err(Into::into)
 }
 
+/// The first pending `RenameRemote` queued before `op`, in the mapping of its item, that
+/// was tried fewer than `max_attempts` times.
+pub async fn remote_rename_before(
+    conn: &Connection,
+    op: &PendingOperation,
+    max_attempts: i64,
+) -> Result<Option<PendingOperation>> {
+    let (id, sync_item_id) = (op.id, op.sync_item_id);
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT o.id, o.sync_item_id, o.op, o.payload, o.attempts, o.next_attempt_at,
+                    o.last_error, o.enqueued_at
+             FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+             WHERE i.mapping_id = (SELECT mapping_id FROM sync_item WHERE id = ?1)
+               AND o.id < ?2 AND o.op = ?3 AND o.attempts < ?4
+             ORDER BY o.next_attempt_at ASC, o.id ASC
+             LIMIT 1",
+            params![
+                sync_item_id.0,
+                id.0,
+                Operation::RenameRemote.as_sql(),
+                max_attempts
+            ],
+            row_to_pending,
+        )
+        .optional()?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Whether `relative_path`, or a folder above it, has a pending `DeleteLocal`.
 pub async fn is_local_delete_pending(
     conn: &Connection,
