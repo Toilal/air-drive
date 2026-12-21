@@ -314,6 +314,32 @@ async fn remove_local(path: PathBuf, kind: items::ItemKind, mode: LocalDeleteMod
     }
 }
 
+/// Settle the rows of the files already erased from a folder whose removal failed
+/// half way, so that they come back if the folder is restored before the next attempt.
+async fn settle_erased_below(
+    db: &Db,
+    local_root: &std::path::Path,
+    folder: &items::SyncItem,
+    tombstone: bool,
+) -> Result<()> {
+    let below = format!("{}/", folder.relative_path);
+    for item in items::list_for_mapping(db.connection(), folder.mapping_id).await? {
+        let erased = item.kind == items::ItemKind::File
+            && item.trashed_at.is_none()
+            && item.relative_path.starts_with(&below)
+            && std::fs::symlink_metadata(local_root.join(&item.relative_path)).is_err();
+        if !erased {
+            continue;
+        }
+        if tombstone && item.remote_id.is_some() {
+            items::mark_trashed(db.connection(), item.id, unix_now()).await?;
+        } else {
+            items::delete(db.connection(), item.id).await?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute(
     db: &Db,
@@ -526,7 +552,13 @@ async fn execute(
             // never a tombstone.
             let tombstone = ops::decode_payload::<ops::DeleteLocalPayload>(&op.payload)?.tombstone;
             let local = local_root.join(&item.relative_path);
-            remove_local(local, item.kind, local_deletes).await?;
+            if let Err(e) = remove_local(local, item.kind, local_deletes).await {
+                if item.kind == items::ItemKind::Dir && local_deletes == LocalDeleteMode::Permanent
+                {
+                    settle_erased_below(db, local_root, &item, tombstone).await?;
+                }
+                return Err(e);
+            }
             match item.kind {
                 items::ItemKind::Dir => {
                     items::settle_deleted_subtree(

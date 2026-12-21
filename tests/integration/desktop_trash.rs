@@ -104,6 +104,13 @@ impl Env {
         self.fx.local_dir.join(rel)
     }
 
+    fn use_permanent_mode(&self) {
+        let config = self.fx.config_dir.join("config.toml");
+        let mut toml = std::fs::read_to_string(&config).unwrap();
+        toml.push_str("\n[sync]\nlocal_deletes = \"permanent\"\n");
+        std::fs::write(&config, toml).unwrap();
+    }
+
     async fn start(&self) -> DaemonProcess {
         DaemonProcess::spawn(&self.fx, &self.mock, &["--remote-poll-interval", "10"]).await
     }
@@ -567,10 +574,7 @@ async fn unusable_trash_keeps_the_file_and_a_pending_deletion() {
 #[tokio::test]
 async fn permanent_mode_erases_without_using_the_trash() {
     let env = Env::new().await;
-    let config = env.fx.config_dir.join("config.toml");
-    let mut toml = std::fs::read_to_string(&config).unwrap();
-    toml.push_str("\n[sync]\nlocal_deletes = \"permanent\"\n");
-    std::fs::write(&config, toml).unwrap();
+    env.use_permanent_mode();
     let file = env.synced_file(None, "doc.txt", b"content");
     let dir = env.synced_dir(None, "docs");
     let unreported = env.synced_file(Some(&dir), "docs/a.txt", b"aaa");
@@ -587,6 +591,51 @@ async fn permanent_mode_erases_without_using_the_trash() {
         env.rows(),
         ["doc.txt", "docs/a.txt"].map(|p| (p.to_owned(), true))
     );
+}
+
+/// `docs/locked` cannot be emptied, so the removal erases a part of `docs` only.
+#[tokio::test]
+async fn a_folder_erased_half_way_comes_back_whole_on_restore() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new().await;
+    env.use_permanent_mode();
+    let dir = env.synced_dir(None, "docs");
+    let locked = env.synced_dir(Some(&dir), "docs/locked");
+    let names = ["docs/a", "docs/b", "docs/c", "docs/d", "docs/e", "docs/z"];
+    let mut ids: Vec<_> = names
+        .iter()
+        .map(|n| env.synced_file(Some(&dir), n, n.as_bytes()))
+        .collect();
+    ids.push(env.synced_file(Some(&locked), "docs/locked/f", b"f"));
+    let set_mode = |mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(env.local("docs/locked"), permissions).unwrap();
+    };
+    set_mode(0o555);
+    let daemon = env.start().await;
+
+    env.set_trashed(&[&dir], true);
+    let tried = wait_until(TIMEOUT, || async {
+        with_state_db(&env.fx, |conn| {
+            conn.query_row("SELECT MAX(attempts) FROM pending_operation", [], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .unwrap()
+                > Some(0)
+        })
+    });
+    assert!(tried.await, "the removal should have failed");
+    let mut all: Vec<&str> = vec![&dir, &locked];
+    all.extend(ids.iter().map(String::as_str));
+    env.set_trashed(&all, false);
+    for name in names {
+        wait_content(&env.local(name), name.as_bytes()).await;
+    }
+    tokio::time::sleep(SETTLE).await;
+    daemon.shutdown().await;
+    set_mode(0o755);
+    assert!(env.drive().iter().all(|(_, trashed)| !trashed));
+    assert!(env.rows().iter().all(|(_, tombstone)| !tombstone));
 }
 
 /// The synced folder holds both the daemon's trash and the one a file manager uses
