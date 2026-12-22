@@ -285,6 +285,8 @@ A `rename_local` can be queued before a local rename and run after it:
 - **It is retried when its name was held by a file that is gone from the disk**
   (`clashes::settle_clashes`), for the deletion or the rename of that file to be reported.
   If its deletion is already queued, the row is set apart like that of a replaced item.
+  Nothing reports a folder deleted while the daemon was stopped: after `SETTLING_ATTEMPTS`,
+  it gives its name up.
 
 The version from Drive of an [edit conflict](#conflicts) keeps the row: the local version,
 which the daemon renames itself, does not take it along and is a new file.

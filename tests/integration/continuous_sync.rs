@@ -4268,6 +4268,22 @@ async fn us2_18_name_taken_on_drive_then_left_is_no_clash() {
         .await;
 }
 
+#[tokio::test]
+async fn us2_18_folder_renamed_on_drive_to_the_name_of_one_deleted_while_stopped() {
+    let mut s = Synced::start(&["d/", "d/a.txt", "e/"]).await;
+    s.wait_first_poll().await;
+    s.stop().await;
+    std::fs::remove_dir(s.local("e")).unwrap();
+    s.move_on_drive("d", "", "e");
+    s.run().await;
+    let is_renamed = wait_until(T_REMOTE_TO_LOCAL, || async {
+        s.fx.walk_local() == [("e/a.txt".to_owned(), b"v0".to_vec())]
+    });
+    assert!(is_renamed.await);
+    s.nothing_waits().await;
+    s.stop().await;
+}
+
 /// Drive reports first the file that takes the name, then the one that gave it up.
 #[tokio::test]
 async fn us2_18_rename_on_drive_to_a_name_just_given_up_there() {

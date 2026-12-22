@@ -237,8 +237,9 @@ fn clash_of(
 /// clashes with, when one of the two is not on disk. The deletion of that one is either on
 /// its way to Drive, by its id, and its row is set apart, or about to be reported.
 ///
-/// The path of a clash that has to wait for that is returned. Those that are both on disk
-/// are left.
+/// The path of a clash that has to wait for that is returned. Without `is_settling`, a
+/// folder, or a file that is no longer synced, does not wait any more and is forgotten.
+/// Those that are both on disk are left.
 pub async fn settle_clashes(
     conn: &Connection,
     item: &SyncItem,
@@ -270,12 +271,11 @@ pub async fn settle_clashes(
             if gone.id == item.id {
                 return Ok(Some(there.relative_path));
             }
+            // What nothing may ever report: the start-up scan looks for missing files only.
+            let is_silent = gone.kind == ItemKind::Dir || gone.state == ItemState::Skipped;
             if is_leaving_drive(&tx, gone)? {
                 replace(&tx, gone, now)?;
-            } else if gone.state == ItemState::Skipped
-                && !is_to_be_written(&tx, gone)?
-                && !is_settling
-            {
+            } else if is_silent && !is_to_be_written(&tx, gone)? && !is_settling {
                 delete(&tx, gone)?;
             } else {
                 return Ok(Some(there.relative_path));
@@ -420,12 +420,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_doc_that_drive_refused_to_delete_gives_its_name_up() {
-        let s = State::new(&["a"]).await;
-        s.add("b", Some("b"), ItemState::Skipped).await;
-        assert!(!s.settle("a", "b", &["b"], true).await);
-        assert!(s.settle("a", "b", &["b"], false).await);
-        assert_eq!(s.rows().await, ["a = a: "]);
+    async fn only_what_may_never_be_reported_gives_its_name_up() {
+        for (from, to, gone, left) in [
+            ("a", "b", "b", false),
+            ("a", "doc", "doc", true),
+            ("d", "e", "e", true),
+            ("a", "e", "e", true),
+        ] {
+            let s = State::new(&["a", "b", "d/", "e/"]).await;
+            s.add("doc", Some("doc"), ItemState::Skipped).await;
+            assert!(!s.settle(from, to, &[gone], true).await, "{from} to {to}");
+            assert_eq!(
+                s.settle(from, to, &[gone], false).await,
+                left,
+                "{from} to {to}"
+            );
+            let is_known = s
+                .rows()
+                .await
+                .iter()
+                .any(|r| r.starts_with(&format!("{gone} =")));
+            assert_eq!(is_known, !left, "{from} to {to}");
+        }
     }
 
     impl State {
