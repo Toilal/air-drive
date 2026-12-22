@@ -287,13 +287,25 @@ fn clash_of(
     Ok(is_clash.then_some(there))
 }
 
+/// Whether an item can be renamed: see [`settle_clashes`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// It can, once the local file at each path is set aside for the item that takes it.
+    Free(Vec<(ItemId, String)>),
+    /// Not until what was at this path is explained.
+    Waits(String),
+}
+
 /// Settle the rows that `item`, about to be renamed to `to` as on Drive, or something in it
 /// clashes with, when one of the two is not on disk. The deletion of that one is either on
 /// its way to Drive, by its id, and its row is set apart, or about to be reported.
 ///
-/// The path of a clash that has to wait for that is returned. Without `is_settling`, a
-/// folder, or a file that is no longer synced, does not wait any more and is forgotten.
-/// Those that are both on disk are left.
+/// A clash [waits](Settled::Waits) for that. Without `is_settling`, a folder, or a file that is
+/// no longer synced, does not wait any more and is forgotten. Those that are both on disk are
+/// left.
+///
+/// A Drive file that is not on disk because it could not be downloaded holds nothing: the
+/// local one is [in the way](Settled::Free) of it.
 pub async fn settle_clashes(
     conn: &Connection,
     item: &SyncItem,
@@ -301,10 +313,11 @@ pub async fn settle_clashes(
     is_settling: bool,
     on_disk: impl Fn(&str) -> bool + Send + 'static,
     now: i64,
-) -> Result<Option<String>> {
+) -> Result<Settled> {
     let (item, to) = (item.clone(), to.to_owned());
     conn.call(move |c| {
         let tx = c.transaction()?;
+        let mut in_the_way = Vec::new();
         for row in subtree(&tx, item.mapping_id, &item.relative_path)? {
             // It leaves with a folder of `item` that was settled just before.
             if item_at(&tx, row.mapping_id, &row.relative_path)?.is_none() {
@@ -322,8 +335,12 @@ pub async fn settle_clashes(
             } else {
                 continue;
             };
+            if gone.id == row.id && there.kind == ItemKind::File && is_to_be_written(&tx, &row)? {
+                in_the_way.push((row.id, there.relative_path));
+                continue;
+            }
             if gone.id == item.id {
-                return Ok(Some(there.relative_path));
+                return Ok(Settled::Waits(there.relative_path));
             }
             // What nothing may ever report: the start-up scan looks for missing files only.
             let is_silent = gone.kind == ItemKind::Dir || gone.state == ItemState::Skipped;
@@ -332,11 +349,11 @@ pub async fn settle_clashes(
             } else if is_silent && !is_to_be_written(&tx, gone)? && !is_settling {
                 delete(&tx, gone)?;
             } else {
-                return Ok(Some(there.relative_path));
+                return Ok(Settled::Waits(there.relative_path));
             }
         }
         tx.commit()?;
-        Ok(None)
+        Ok(Settled::Free(in_the_way))
     })
     .await
     .map_err(Into::into)
@@ -399,13 +416,13 @@ mod tests {
             let gone: Vec<String> = gone.iter().map(|path| (*path).to_owned()).collect();
             let on_disk = move |path: &str| !gone.iter().any(|g| g == path);
             let before = self.rows().await;
-            let clash = settle_clashes(conn, &item.unwrap(), to, settling, on_disk, 1)
+            let settled = settle_clashes(conn, &item.unwrap(), to, settling, on_disk, 1)
                 .await
                 .unwrap();
-            if clash.is_some() {
+            if matches!(settled, Settled::Waits(_)) {
                 assert_eq!(self.rows().await, before);
             }
-            clash.is_none()
+            settled == Settled::Free(Vec::new())
         }
 
         /// The open conflicts, each as `original, copy, held by`.
@@ -453,6 +470,25 @@ mod tests {
                     "{gone} should be set apart"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_downloaded_holds_nothing() {
+        let s = State::new(&["d/", "e/", "e/x", "b"]).await;
+        for path in ["d/x", "a"] {
+            s.add(path, Some(path), ItemState::PendingLocal).await;
+        }
+        let conn = s.db.connection();
+        for (from, new, to, taken) in [("d", "d/x", "e", "e/x"), ("a", "a", "b", "b")] {
+            let item = items::get_by_id(conn, s.id(from).await)
+                .await
+                .unwrap()
+                .unwrap();
+            let on_disk = move |path: &str| path != new;
+            let settled = settle_clashes(conn, &item, to, true, on_disk, 1);
+            let in_the_way = vec![(s.id(new).await, taken.to_owned())];
+            assert_eq!(settled.await.unwrap(), Settled::Free(in_the_way));
         }
     }
 

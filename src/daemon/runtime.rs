@@ -35,7 +35,7 @@ use crate::engine::{RemoteFile, SyncEngine};
 use crate::error::{Error, Result};
 use crate::reconcile::{conflict, continuous, fingerprint};
 use crate::state::Db;
-use crate::state::clashes;
+use crate::state::clashes::{self, Settled};
 use crate::state::items;
 use crate::state::mapping::MappingId;
 use crate::state::meta::{self, BlockedKind};
@@ -988,10 +988,18 @@ async fn rename_on_disk(
         on_disk.clone(),
         unix_now(),
     );
-    if let Some(path) = clash.await? {
-        return Err(Error::Mapping(format!(
-            "what was at {path} is still to be settled"
-        )));
+    match clash.await? {
+        Settled::Waits(path) => {
+            return Err(Error::Mapping(format!(
+                "what was at {path} is still to be settled"
+            )));
+        }
+        Settled::Free(in_the_way) => {
+            for (keeper, path) in in_the_way {
+                let path = local_root.join(path);
+                conflict::move_aside(db, item.mapping_id, local_root, &path, Some(keeper)).await?;
+            }
+        }
     }
     let mut renamed = moves::rename(db, item.mapping_id, local_root, &old_local, &new_local).await;
     if is_not_found(&renamed) && is_there(&old_local) {
@@ -1014,10 +1022,8 @@ async fn rename_on_disk(
     if !is_not_found(&renamed) {
         return renamed;
     }
-    // Already moved, by an attempt that was interrupted or by the user. What is there
-    // before the item was ever written is something else.
-    let is_taken = is_there(&new_local);
-    if (is_taken && item.is_import_pending()) || (!is_taken && is_settling) {
+    // Already moved, by an attempt that was interrupted or by the user.
+    if is_settling && !is_there(&new_local) {
         return Err(Error::Mapping(format!("{} is gone", old_local.display())));
     }
     Ok(())
@@ -2282,23 +2288,50 @@ mod tests {
         }
     }
 
+    /// The local file is known, or the daemon has not seen it yet.
     #[tokio::test]
-    async fn what_is_at_the_new_path_is_not_a_file_still_to_be_downloaded() {
-        let q = Queue::new().await;
-        q.push("a", Operation::Download, 1).await;
-        let conn = q.db.connection();
-        let item = items::get_by_relative_path(conn, q.mapping_id, "a");
-        let id = item.await.unwrap().unwrap().id;
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("b"), b"local").unwrap();
-        for (state, is_done) in [
-            (items::ItemState::PendingLocal, false),
-            (items::ItemState::Synced, true),
-        ] {
-            items::set_state(conn, id, state).await.unwrap();
-            let item = items::get_by_id(conn, id).await.unwrap().unwrap();
-            let renamed = rename_on_disk(&q.db, root.path(), &item, "b", false).await;
-            assert_eq!(renamed.is_ok(), is_done);
+    async fn a_file_that_cannot_be_downloaded_does_not_hold_its_folder() {
+        for is_known in [true, false] {
+            let r = Received::new(None, Some("theirs")).await;
+            let (q, conn, root) = (&r.q, r.q.db.connection(), r.root.path());
+            items::set_state(conn, r.item, items::ItemState::PendingLocal)
+                .await
+                .unwrap();
+            for folder in ["d", "e"] {
+                q.push(&format!("{folder}/"), Operation::CreateDirLocal, 9)
+                    .await;
+                std::fs::create_dir(root.join(folder)).unwrap();
+            }
+            items::set_relative_path(conn, r.item, "d/a.txt")
+                .await
+                .unwrap();
+            std::fs::write(root.join("e/a.txt"), "mine").unwrap();
+            if is_known {
+                q.push("e/a.txt", Operation::Upload, 9).await;
+            }
+
+            let folder = items::get_by_relative_path(conn, q.mapping_id, "d").await;
+            let folder = folder.unwrap().unwrap();
+            rename_on_disk(&q.db, root, &folder, "e", true)
+                .await
+                .unwrap();
+            items::rename_subtree(conn, q.mapping_id, "d", "e")
+                .await
+                .unwrap();
+            assert!(!root.join("d").exists());
+            assert_eq!(root.join("e/a.txt").exists(), !is_known);
+
+            r.place().await;
+            let open = crate::state::conflicts::list_unresolved(conn)
+                .await
+                .unwrap();
+            let [conflict] = &open[..] else {
+                panic!("{open:?}");
+            };
+            assert_eq!(conflict.original_relative_path, "e/a.txt");
+            let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+            assert_eq!(read("e/a.txt"), "theirs");
+            assert_eq!(read(&conflict.conflict_relative_path), "mine");
         }
     }
 

@@ -287,7 +287,8 @@ A `rename_local` can be queued before a local rename and run after it:
   (`clashes::to_run_before`): by an item deleted or renamed on Drive too, whose
   `delete_local` or `rename_local` has not run yet, or by a folder Drive has under another
   name, whose `rename_remote` has not run yet. What is still to be downloaded in the renamed
-  folder and clashes is waited for too, to be compared. Two files that swap their names do
+  folder and clashes is waited for too, to be compared; if it cannot be downloaded, the local
+  file is set aside. Two files that swap their names do
   not wait for each other, and one becomes a conflict copy.
 - **It is retried when its name was held by a file that is gone from the disk**
   (`clashes::settle_clashes`), for the deletion or the rename of that file to be reported.
