@@ -106,6 +106,13 @@ HTTPS endpoint. The interval budget keeps the daemon well under Drive's quota
 (1000 req / 100 s / user). This is still "event-driven" in spirit: the daemon
 reacts to *changes*, not to a full re-scan.
 
+A change is in the synced folder when the parents of its file lead up to the id of that
+folder. "My Drive" also has an alias, `root`, which is never the id of a parent. The mapping
+holds the real id from the moment Drive gives it, at `air-drive map` or at a start. Until
+then (`drive::root::RemoteRoot`), as after a start with Drive unreachable, each poll asks for
+it first: no change is read and the `pageToken` stays where it is, so nothing is missed. The
+operations that need the folder wait for it too.
+
 ## From events to operations
 
 The reconciler (`reconcile::continuous`) has two entry points consumed by the

@@ -58,7 +58,7 @@ One local↔remote folder pair.
 | `id`                 | INTEGER | PK.                                                  |
 | `account_id`         | INTEGER | FK → `account(id)` `ON DELETE CASCADE`.              |
 | `local_path`         | TEXT    | Absolute watched local path.                         |
-| `remote_folder_id`   | TEXT    | Authoritative Drive folder ID.                       |
+| `remote_folder_id`   | TEXT    | Authoritative Drive folder ID. `root`, the alias of "My Drive", only until Drive gives the real one. |
 | `remote_folder_name` | TEXT    | Display name (nullable).                             |
 | `created_at`         | INTEGER | Unix epoch.                                          |
 | `remote_folder_spec` | TEXT    | (v3) Original CLI spec, for re-resolution/recreation. |

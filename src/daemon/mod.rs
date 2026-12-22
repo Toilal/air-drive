@@ -26,6 +26,7 @@ use crate::daemon::in_flight::InFlightOps;
 use crate::daemon::pause::{PauseState, run_control_server};
 use crate::drive::changes::{self, RemoteBatch};
 use crate::drive::http::DriveHttp;
+use crate::drive::root::RemoteRoot;
 use crate::engine::SyncEngine;
 use crate::engine::staging;
 use crate::error::Result;
@@ -46,8 +47,8 @@ pub struct DaemonContext {
     pub mapping_id: MappingId,
     /// Absolute local watched folder.
     pub local_root: PathBuf,
-    /// Drive folder ID that maps to `local_root`.
-    pub remote_root_id: String,
+    /// Drive folder that maps to `local_root`.
+    pub remote_root: Arc<RemoteRoot>,
     /// Poll interval for `changes.list`, clamped to `[10, 60]` upstream.
     pub remote_poll_interval: Duration,
     /// Run the offline-local catch-up scan at startup. Set on a restart (a prior
@@ -196,11 +197,11 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
         let tx = remote_tx.clone();
         let cancel_poll = cancel.clone();
         let mapping_id = ctx.mapping_id;
-        let root_id = ctx.remote_root_id.clone();
+        let root = ctx.remote_root.clone();
         let interval = ctx.remote_poll_interval;
         tokio::spawn(async move {
             if let Err(e) =
-                changes::run(http, db, mapping_id, root_id, tx, interval, cancel_poll).await
+                changes::run(http, db, mapping_id, root, tx, interval, cancel_poll).await
             {
                 tracing::error!(error = %e, "change poller exited with error");
             }
@@ -263,7 +264,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
         let engine = ctx.engine.clone();
         let http = ctx.http.clone();
         let local_root = ctx.local_root.clone();
-        let remote_root_id = ctx.remote_root_id.clone();
+        let remote_root = ctx.remote_root.clone();
         let wake_dispatch = wake.clone();
         let cancel_dispatch = cancel.clone();
         let in_flight_dispatch = in_flight.clone();
@@ -278,7 +279,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                 engine,
                 http,
                 local_root,
-                remote_root_id,
+                remote_root,
                 wake_dispatch,
                 cancel_dispatch,
                 in_flight_dispatch,

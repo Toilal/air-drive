@@ -6,6 +6,7 @@
 //! (`daemon::wait_for_shutdown_signal`).
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -17,6 +18,7 @@ use crate::daemon::{DaemonContext, lock::Lock};
 use crate::drive::auth::AuthMode;
 use crate::drive::http::DriveHttp;
 use crate::drive::metadata;
+use crate::drive::root::RemoteRoot;
 use crate::error::{Error, Result};
 use crate::reconcile;
 use crate::state::cursor;
@@ -165,7 +167,7 @@ pub async fn run(
         http,
         mapping_id: mapping_row.id,
         local_root,
-        remote_root_id,
+        remote_root: Arc::new(RemoteRoot::new(remote_root_id)),
         remote_poll_interval: Duration::from_secs(poll_interval),
         // The offline-local catch-up scan only makes sense on a restart (a prior
         // session already converged the tree). On the very first sync the initial
@@ -292,7 +294,9 @@ fn ensure_local_root(path: &Path, auto_create: bool) -> Result<()> {
 /// folder>` argument was `path:` notation, re-resolve the spec (creating
 /// missing segments when authorised) and persist the refreshed Drive ID.
 ///
-/// - If `remote_folder_id` resolves to a live folder: returns the stored id.
+/// - If `remote_folder_id` resolves to a live folder: returns its id, stored in place
+///   of the alias of "My Drive" if need be.
+/// - If Drive cannot be reached: returns the stored id, which can be that alias.
 /// - If it 404s or comes back trashed AND `remote_folder_spec` uses `path:`:
 ///   gated by `mapping.auto_create_remote_root` (silent) or an interactive
 ///   prompt; on confirmation re-runs `resolve_path` with auto-create, updates
@@ -313,15 +317,11 @@ async fn ensure_remote_root(
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             if !trashed {
-                // Resolve aliases (notably `"root"`) to the concrete folder id.
-                // The remote change feed resolves each file's path by walking
-                // its real parent chain up to this id; seeded with the literal
-                // `"root"` alias it would never match the real root folder id,
-                // so every descendant change would be dropped as "out of scope"
-                // and remote→local sync would fall back to the 5-min safety net
-                // instead of being event-driven. Drive echoes the concrete id
-                // in the `id` field even when queried by alias.
-                return Ok(resolved_root_id(stored_id, &v).to_owned());
+                let root_id = resolved_root_id(stored_id, &v);
+                if root_id != stored_id {
+                    mapping::update_remote_folder_id(db.connection(), stored_id, root_id).await?;
+                }
+                return Ok(root_id.to_owned());
             }
             tracing::warn!(
                 folder_id = %stored_id,
@@ -382,7 +382,7 @@ async fn ensure_remote_root(
     }
 
     let new_id = metadata::resolve_path(http, trimmed_spec, true).await?;
-    mapping::update_remote_folder_id(db.connection(), &new_id).await?;
+    mapping::update_remote_folder_id(db.connection(), stored_id, &new_id).await?;
     tracing::info!(
         spec = %trimmed_spec,
         old_id = %stored_id,
