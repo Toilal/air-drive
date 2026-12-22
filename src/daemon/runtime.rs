@@ -784,11 +784,7 @@ async fn execute(
         }
 
         Operation::CreateDirLocal => {
-            let local = local_root.join(&item.relative_path);
-            let _creating = batch_gate.lock().await;
-            bring_back(db, local_root, item.mapping_id, &item.relative_path).await?;
-            tokio::fs::create_dir_all(&local).await.map_err(Error::Io)?;
-            items::set_state(db.connection(), item.id, items::ItemState::Synced).await?;
+            create_dir_local(db, batch_gate, local_root, item).await?;
         }
 
         Operation::WriteShortcut => {
@@ -953,6 +949,21 @@ async fn apply_skipped(
     }
 }
 
+/// Create a new folder from Drive on disk.
+async fn create_dir_local(
+    db: &Db,
+    batch_gate: &Mutex<()>,
+    local_root: &Path,
+    item: items::SyncItem,
+) -> Result<()> {
+    let item = once_rename_is_seen(db, local_root, item).await?;
+    let _creating = batch_gate.lock().await;
+    bring_back(db, local_root, item.mapping_id, &item.relative_path).await?;
+    let local = local_root.join(&item.relative_path);
+    tokio::fs::create_dir_all(&local).await.map_err(Error::Io)?;
+    items::set_state(db.connection(), item.id, items::ItemState::Synced).await
+}
+
 /// Put the content just received from Drive for the file of `op` where its row is, unless
 /// the local file has it already or was the only one edited.
 ///
@@ -1040,9 +1051,9 @@ async fn item_of(db: &Db, op: &PendingOperation) -> Result<items::SyncItem> {
         .ok_or_else(|| Error::Mapping(format!("sync_item {} vanished", op.sync_item_id.0)))
 }
 
-/// The row of a file about to be written, matching the disk. When the file, or a folder
+/// The row of an item about to be written, matching the disk. When the item, or a folder
 /// above it, is not where its row says, it may just have been renamed: the row is about to
-/// follow. It stays where it is when the file was deleted: a folder moved out of the synced
+/// follow. It stays where it is when the item was deleted: a folder moved out of the synced
 /// folder has its deletion queued by then, but other deletions may not be reported.
 async fn once_rename_is_seen(
     db: &Db,
@@ -1075,7 +1086,7 @@ async fn seen_within(db: &Db, local_root: &Path, item: &items::SyncItem) -> Resu
     )
 }
 
-/// Whether a file, or a folder above it, should be on disk by its row and is not.
+/// Whether an item, or a folder above it, should be on disk by its row and is not.
 async fn is_missing(db: &Db, local_root: &Path, item: &items::SyncItem) -> Result<bool> {
     let path = &item.relative_path;
     if is_there(&local_root.join(path)) {
@@ -2442,6 +2453,33 @@ mod tests {
         tokio::join!(r.place(), report_the_move_out(&r, folder));
         assert!(r.root.path().join("d/a.txt").exists());
         assert_rest_is_deleted(&r, folder).await;
+    }
+
+    #[tokio::test]
+    async fn a_new_folder_waits_for_the_move_out_of_the_one_above_to_be_reported() {
+        let r = Received::new(None, Some("v0")).await;
+        let folder = moved_out(&r).await;
+        let new = new_folder(&r, "d/more").await;
+        tokio::join!(
+            async {
+                create_dir_local(&r.q.db, &r.gate, r.root.path(), new)
+                    .await
+                    .unwrap();
+            },
+            report_the_move_out(&r, folder)
+        );
+        assert!(r.root.path().join("d/more").exists());
+        assert_rest_is_deleted(&r, folder).await;
+    }
+
+    async fn new_folder(r: &Received, path: &str) -> items::SyncItem {
+        r.q.push(&format!("{path}/"), Operation::CreateDirLocal, 9)
+            .await;
+        let id = item_at(r, path).await.id;
+        items::set_state(r.q.db.connection(), id, items::ItemState::PendingLocal)
+            .await
+            .unwrap();
+        item_at(r, path).await
     }
 
     #[tokio::test]

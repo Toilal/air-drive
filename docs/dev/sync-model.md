@@ -268,7 +268,8 @@ on the computer, in the same Drive file.
   changed, and the rest is deleted. Downloads given up get another round of attempts.
 - **What is written first.** A `download` or a `create_dir_local` can run before the
   `delete_remote` of the same file, or of a folder above it. It cancels that deletion in the
-  same way before it writes anything. Otherwise the deletion would take the new version for
+  same way before it writes anything, once the move of a missing folder had the time to be
+  reported. Otherwise the deletion would take the new version for
   the one synced, or the watcher would see the folder come back and keep on Drive files that
   are not on the computer any more.
 
