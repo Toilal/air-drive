@@ -279,13 +279,15 @@ A `rename_local` can be queued before a local rename and run after it:
     (`clashes::stays_aside`).
 - **A folder joins a local one of the same name**, file by file, as above. The local folder
   is that of the renamed one from then on. If it was being deleted, as the parent folder the
-  renamed one was moved out of, what else it contains still is. If the former was on Drive too, Drive keeps the
-  two folders of that name, each with its files.
+  renamed one was moved out of, what else it contains still is
+  (`ops::delete_local_all_but`). If it was on Drive too, Drive keeps the two folders of that
+  name, each with its files.
 - **It waits for a name that is being given up**, without counting an attempt
   (`clashes::to_run_before`): by an item deleted or renamed on Drive too, whose
   `delete_local` or `rename_local` has not run yet, or by a folder Drive has under another
-  name, whose `rename_remote` has not run yet. Two files that swap their names do not wait
-  for each other, and one becomes a conflict copy.
+  name, whose `rename_remote` has not run yet. What is still to be downloaded in the renamed
+  folder and clashes is waited for too, to be compared. Two files that swap their names do
+  not wait for each other, and one becomes a conflict copy.
 - **It is retried when its name was held by a file that is gone from the disk**
   (`clashes::settle_clashes`), for the deletion or the rename of that file to be reported.
   If its deletion is already queued, the row is set apart like that of a replaced item.

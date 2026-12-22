@@ -1585,6 +1585,47 @@ mod tests {
         assert_eq!(d.blocked().await, Some(BlockedKind::Transient));
     }
 
+    /// What it leaves to do on Drive waits, and holds nothing else.
+    #[tokio::test]
+    async fn a_rename_made_on_drive_keeps_every_file_while_drive_is_unreachable() {
+        for (mine, left_to_do) in [
+            ("content", vec![Operation::DeleteRemote]),
+            ("mine", vec![Operation::RenameRemote, Operation::Upload]),
+        ] {
+            let d = Dispatch::new(503, unreachable).await;
+            let conn = d.q.db.connection();
+            for (path, to) in [("a", "b"), ("b", ""), ("c", "e")] {
+                let id = d.push(path, Operation::Upload).await;
+                ops::delete(conn, id).await.unwrap();
+                if !to.is_empty() {
+                    let payload = format!(r#"{{"new_relative_path": "{to}"}}"#);
+                    let item = items::get_by_relative_path(conn, d.q.mapping_id, path);
+                    let id = item.await.unwrap().unwrap().id;
+                    ops::enqueue(conn, id, Operation::RenameLocal, Some(&payload), 1)
+                        .await
+                        .unwrap();
+                }
+            }
+            std::fs::write(d.root.path().join("b"), mine).unwrap();
+
+            let is_renamed = |path: &str| d.root.path().join(path).exists();
+            d.run_until(async || is_renamed("e") && d.nothing_is_due().await)
+                .await;
+            assert!(!is_renamed("a") && !is_renamed("c"));
+            let mut contents: Vec<_> = std::fs::read_dir(d.root.path())
+                .unwrap()
+                .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+                .collect();
+            contents.sort();
+            let copies: &[&str] = if mine == "mine" { &[mine] } else { &[] };
+            assert_eq!(contents, [&["content", "content"], copies].concat());
+            let queued = d.queued().await;
+            let kinds: Vec<_> = queued.iter().map(|op| op.op).collect();
+            assert_eq!(kinds, left_to_do);
+            assert!(queued.iter().all(|op| op.attempts == 0));
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_account_counts_no_attempt() {
         let d = Dispatch::new(200, |_: &str| Err(Error::Oauth("revoked".into()))).await;
