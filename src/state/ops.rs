@@ -617,6 +617,37 @@ pub(super) fn local_renames_below(
     .collect()
 }
 
+/// Have what is directly in `folder` deleted instead of it when its `DeleteLocal` is queued:
+/// `moving`, renamed on Drive, takes its place.
+pub(super) fn delete_local_all_but(
+    conn: &rusqlite::Connection,
+    folder: &SyncItem,
+    moving: ItemId,
+) -> rusqlite::Result<()> {
+    let never_sent = encode_payload(&DeleteLocalPayload { tombstone: false });
+    conn.execute(
+        "INSERT INTO pending_operation
+            (sync_item_id, op, payload, attempts, next_attempt_at, last_error, enqueued_at)
+         SELECT i.id, o.op, CASE WHEN i.remote_id IS NULL THEN ?1 ELSE o.payload END,
+                0, o.next_attempt_at, NULL, o.enqueued_at
+         FROM pending_operation o JOIN sync_item i ON i.mapping_id = ?2
+          AND substr(i.relative_path, 1, length(?3)) = ?3
+          AND instr(substr(i.relative_path, length(?3) + 1), '/') = 0
+         WHERE o.sync_item_id = ?4 AND o.op = ?5 AND i.id != ?6 AND i.trashed_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM pending_operation
+                           WHERE sync_item_id = i.id AND op = ?5)",
+        params![
+            never_sent,
+            folder.mapping_id.0,
+            format!("{}/", folder.relative_path),
+            folder.id.0,
+            Operation::DeleteLocal.as_sql(),
+            moving.0
+        ],
+    )?;
+    Ok(())
+}
+
 /// Drop the pending `DeleteLocal` of an item, if any.
 pub async fn cancel_local_delete(conn: &Connection, sync_item_id: ItemId) -> Result<()> {
     conn.call(move |c| {

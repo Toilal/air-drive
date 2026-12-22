@@ -13,6 +13,7 @@ use crate::error::{Error, Result};
 use crate::state::clashes;
 use crate::state::conflicts;
 use crate::state::mapping::MappingId;
+use crate::state::ops;
 use crate::state::renames;
 
 /// Strongly-typed primary key for a [`SyncItem`] row.
@@ -311,7 +312,8 @@ pub async fn set_relative_path(conn: &Connection, id: ItemId, new_path: &str) ->
 ///   cascade (#19) a child can be imported at the *new* path before its folder is renamed.
 ///   It wins, and the moving row is dropped;
 /// - a tombstone only holds the path for its own file, and gives way;
-/// - a folder gives way to a moving one: they are a single one on disk;
+/// - a folder gives way to a moving one: they are a single one on disk. If it was to be
+///   deleted, what else it contains still is;
 /// - anything else is another file, and an error: nothing is changed.
 pub async fn rename_subtree(
     conn: &Connection,
@@ -337,6 +339,7 @@ pub async fn rename_subtree(
                         renames::delete(&tx, &row)?;
                         continue;
                     } else if are_folders {
+                        ops::delete_local_all_but(&tx, &there, row.id)?;
                         renames::delete(&tx, &there)?;
                     } else {
                         return Ok(Some(path));
@@ -956,6 +959,56 @@ mod tests {
                 "{set_there}"
             );
         }
+    }
+
+    /// `e` was trashed on Drive, once `e/k` was moved out of it under its name.
+    #[tokio::test]
+    async fn a_folder_that_takes_the_place_of_its_parent_leaves_the_rest_to_be_deleted() {
+        let (_tmp, db, mapping_id) = open_temp_with_mapping().await;
+        let conn = db.connection();
+        for (path, kind, remote_id) in [
+            ("e", ItemKind::Dir, Some("e")),
+            ("e/new", ItemKind::File, None),
+            ("e/old", ItemKind::File, Some("old")),
+            ("e/k", ItemKind::Dir, Some("k")),
+            ("e/k/s", ItemKind::Dir, Some("k/s")),
+            ("e/k/x", ItemKind::File, Some("k/x")),
+            ("e/s", ItemKind::Dir, Some("s")),
+            ("e/s/deep", ItemKind::File, Some("s/deep")),
+            ("e2", ItemKind::File, Some("e2")),
+        ] {
+            let row = NewSyncItem {
+                kind,
+                remote_id: remote_id.map(str::to_owned),
+                ..sample(mapping_id, path)
+            };
+            insert(conn, &row).await.unwrap();
+        }
+        let e = get_by_relative_path(conn, mapping_id, "e").await.unwrap();
+        let payload = Some(r#"{"tombstone":true}"#);
+        ops::enqueue(conn, e.unwrap().id, ops::Operation::DeleteLocal, payload, 1)
+            .await
+            .unwrap();
+        rename_subtree(conn, mapping_id, "e/k", "e").await.unwrap();
+
+        let deletions = conn.call(|c| {
+            let sql = "SELECT i.relative_path || ' ' || o.op || ' ' || o.payload
+                       FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+                       ORDER BY 1";
+            Ok(c.prepare(sql)?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?)
+        });
+        assert_eq!(
+            deletions.await.unwrap(),
+            [
+                r#"e/new delete_local {"tombstone":false}"#,
+                r#"e/old delete_local {"tombstone":true}"#,
+                r#"e/s/deep delete_local {"tombstone":true}"#,
+            ]
+        );
+        let e = get_by_relative_path(conn, mapping_id, "e").await.unwrap();
+        assert_eq!(e.unwrap().remote_id.as_deref(), Some("k"));
     }
 
     /// The path of each row, by Drive id, after renaming `from`. Each path is its own id.

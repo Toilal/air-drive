@@ -4269,6 +4269,25 @@ async fn us2_18_name_taken_on_drive_then_left_is_no_clash() {
 }
 
 #[tokio::test]
+async fn us2_18_folder_that_takes_the_place_of_its_trashed_parent() {
+    let paths = ["d/", "d/old.txt", "d/k/", "d/k/a.txt", "d/a.txt"];
+    let s = Synced::start(&paths).await;
+    s.wait_first_poll().await;
+    s.cli("pause");
+    s.move_on_drive("d/k", "", "d");
+    {
+        let mut st = s.mock.state.lock().unwrap();
+        st.files.get_mut(&s.ids["d"]).unwrap().trashed = true;
+        st.trash_below(&s.ids["d"]);
+        s.report(&mut st, &s.ids["d"]);
+    }
+    s.wait_queued("delete_local", 1).await;
+    s.release(Held::Paused);
+    s.converges(&[("d", "d/k", FOLDER), ("d/a.txt", "d/k/a.txt", V0)])
+        .await;
+}
+
+#[tokio::test]
 async fn us2_18_folder_renamed_on_drive_to_the_name_of_one_deleted_while_stopped() {
     let mut s = Synced::start(&["d/", "d/a.txt", "e/"]).await;
     s.wait_first_poll().await;
