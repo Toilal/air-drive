@@ -372,6 +372,8 @@ parent path:
   the emptied old directory and let the watcher re-upload it as a duplicate
   folder. So the daemon enqueues the `rename_local` for the **directory** — an
   idempotent subtree move that carries every child and removes the old path.
+  What Drive reports of the child itself is applied too: its own `rename_local` when its
+  name changed, and a `download` when its md5 did.
 - **Different parent id** → a genuine move into another folder → per-file
   `rename_local`.
 

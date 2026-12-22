@@ -511,10 +511,9 @@ pub async fn apply_remote(
                 // new folder (#19). So if the file's current parent id still
                 // matches the directory we track at its OLD parent path, the
                 // *directory* was renamed: enqueue the subtree rename for that
-                // directory instead. It is idempotent across siblings and carries
-                // every child, so the old directory is removed rather than left
-                // behind. A genuine move (parent id differs) falls through to the
-                // per-file rename below.
+                // directory. It is idempotent across siblings and carries every
+                // child, so the old directory is removed rather than left behind.
+                // The file is then only renamed when its own name changed too.
                 let old_parent = parent_dir(&item.relative_path);
                 let new_parent = parent_dir(&rel);
                 if old_parent != new_parent
@@ -526,9 +525,12 @@ pub async fn apply_remote(
                 {
                     let above = change.folders.split_last().map_or(&[][..], |(_, f)| f);
                     enqueue_local_rename(db, &dir, new_parent, above).await?;
-                    return Ok(());
+                    if file_name(&rel) != file_name(&item.relative_path) {
+                        enqueue_local_rename(db, &item, &rel, &change.folders).await?;
+                    }
+                } else {
+                    enqueue_local_rename(db, &item, &rel, &change.folders).await?;
                 }
-                enqueue_local_rename(db, &item, &rel, &change.folders).await?;
                 // Rename + content edit: also pull the new bytes. A pure rename
                 // (unchanged md5) skips the Download.
                 if item.md5.as_deref() != Some(remote_md5.as_str())
@@ -845,6 +847,11 @@ fn strip_root(absolute: &Path, root: &Path) -> Result<String> {
 /// root-level entry (`"a/b/c.txt"` → `"a/b"`, `"c.txt"` → `""`).
 fn parent_dir(rel: &str) -> &str {
     rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("")
+}
+
+/// The last component of a `/`-separated relative path (`"a/b/c.txt"` → `"c.txt"`).
+fn file_name(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or(rel, |(_, name)| name)
 }
 
 #[cfg(test)]
