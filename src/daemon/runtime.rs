@@ -1019,7 +1019,7 @@ async fn place(
         if found.as_ref() == Some(&version.md5) {
             // Nothing to write.
         } else if is_edited && synced == Some(version.md5.as_str()) {
-            // The start-up scan may have left the edit to this download.
+            // The upload of the edit is gone when it is what queued this download.
             ops::enqueue(conn, item.id, Operation::Upload, None, unix_now()).await?;
         } else {
             let mut replaces = state;

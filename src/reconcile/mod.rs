@@ -33,7 +33,7 @@ use crate::engine::{BulkDownload, BulkUpload, SyncEngine};
 use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::cursor;
-use crate::state::items::{self, ItemKind, ItemState, NewSyncItem, SyncItem};
+use crate::state::items::{self, ItemKind, ItemState, NewSyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops;
 use crate::state::renames;
@@ -392,17 +392,14 @@ pub async fn resume_local_renames(db: &Db, mapping_id: MappingId, local_root: &P
 /// The change cursor is intentionally **not** touched — remote-side offline
 /// changes are recovered by the change poller from the persisted cursor.
 ///
-/// A local modify/delete is only propagated when the **remote** is still at the
-/// last-synced fingerprint, or at that of an upload whose answer was lost (verified with
-/// one `files.get`). If both sides
-/// drifted while down it is left to the change poller's conflict handler, so the
-/// scan can never overwrite a concurrent remote edit.
+/// Drive is not asked anything, so that the changes are queued even when it is unreachable.
+/// What it has is compared just before it is replaced or deleted ([`SyncEngine::update`],
+/// [`SyncEngine::delete_remote`]), so a concurrent remote edit is never overwritten.
 ///
 /// Runs on every daemon start. On the very first start it is a near-no-op: the
 /// initial reconciliation already converged every path. Returns the number of
 /// replayed events (for logging).
 pub async fn startup_local_scan(
-    http: &DriveHttp,
     db: &Db,
     mapping_id: MappingId,
     local_root: &Path,
@@ -467,13 +464,12 @@ pub async fn startup_local_scan(
                 replayed += 1;
             }
             // Tracked file: replay only if its content actually drifted from the
-            // last-synced fingerprint, AND the remote hasn't drifted too (else
-            // it's a both-sides conflict — leave it to the poller).
+            // last-synced fingerprint.
             Some(item) => {
                 let (size, md5) = fingerprint::compute_local(&abs).await?;
                 let changed_locally =
                     item.md5.as_deref() != Some(md5.as_str()) || item.size != Some(size);
-                if changed_locally && remote_matches_synced(http, db, &item).await? {
+                if changed_locally {
                     continuous::apply_local(
                         WatchEvent::Modified(abs),
                         db,
@@ -483,11 +479,6 @@ pub async fn startup_local_scan(
                     )
                     .await?;
                     replayed += 1;
-                } else if changed_locally {
-                    tracing::info!(
-                        relative_path = %item.relative_path,
-                        "startup scan: local edit + remote drift — deferring to conflict handler"
-                    );
                 } else if item.kind == ItemKind::File {
                     // Back as it was while its deletion is still queued.
                     ops::cancel_remote_delete(db.connection(), &item).await?;
@@ -508,8 +499,7 @@ pub async fn startup_local_scan(
         }
     }
 
-    // Files we had synced that vanished locally while down → Deleted events,
-    // unless the remote moved on (delete-vs-edit conflict → defer to the poller).
+    // Files we had synced that vanished locally while down → Deleted events.
     for item in items::list_for_mapping(db.connection(), mapping_id).await? {
         let abs = local_root.join(&item.relative_path);
         if item.remote_id.is_none() && std::fs::symlink_metadata(&abs).is_err() {
@@ -525,13 +515,6 @@ pub async fn startup_local_scan(
         {
             continue;
         }
-        if !remote_matches_synced(http, db, &item).await? {
-            tracing::info!(
-                relative_path = %item.relative_path,
-                "startup scan: local delete + remote drift — deferring to conflict handler"
-            );
-            continue;
-        }
         continuous::apply_local(
             WatchEvent::Deleted(abs),
             db,
@@ -544,22 +527,6 @@ pub async fn startup_local_scan(
     }
 
     Ok(replayed)
-}
-
-/// Is `item`'s remote file still at the last-synced md5, or at one an upload still queued
-/// tried to send (the remote side hasn't changed since we last synced)? A missing/404 remote, a fetch error, or a
-/// missing id all return `false` — meaning "can't confirm the remote is
-/// unchanged", so the caller defers to the change poller instead of acting.
-async fn remote_matches_synced(http: &DriveHttp, db: &Db, item: &SyncItem) -> Result<bool> {
-    let Some(remote_id) = item.remote_id.as_deref() else {
-        return Ok(false);
-    };
-    let Ok(file) = metadata::get_file_raw(http, remote_id, "md5Checksum").await else {
-        return Ok(false);
-    };
-    let on_drive = file.get("md5Checksum").and_then(|x| x.as_str());
-    let sent = ops::maybe_sent(db.connection(), item.id).await?;
-    Ok(on_drive == item.md5.as_deref() || sent.iter().any(|md5| Some(md5.as_str()) == on_drive))
 }
 
 /// Walk the local tree, returning every file and directory beneath `root` (excluding
