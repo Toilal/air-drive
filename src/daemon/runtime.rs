@@ -33,7 +33,7 @@ use crate::drive::changes::RemoteChange;
 use crate::drive::http::DriveHttp;
 use crate::drive::root::RemoteRoot;
 use crate::engine::staging::{FileState, Staged, is_there};
-use crate::engine::{RemoteFile, SyncEngine, Updated};
+use crate::engine::{Deleted, RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
 use crate::reconcile::{conflict, continuous, fingerprint};
 use crate::state::Db;
@@ -44,7 +44,7 @@ use crate::state::meta::{self, BlockedKind};
 use crate::state::ops::{self, MAX_ATTEMPTS, OpId, Operation, PARKED_FOREVER, PendingOperation};
 use crate::state::renames;
 use crate::state::unix_now;
-use crate::watch::{WatchEvent, debounce};
+use crate::watch::{RENAME_CORRELATION_TTL, WatchEvent, debounce};
 
 /// How often the dispatcher checks for due ops when idle.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -61,6 +61,9 @@ const MAX_BACKOFF_SECS: i64 = 60;
 
 /// How long a local rename may take to reach the rows, with a wide margin.
 const RENAME_SEEN_WITHIN: Duration = debounce::DEFAULT_WINDOW.saturating_mul(5);
+
+/// How long a move out of the synced folder may take to be queued as a deletion.
+const MOVE_OUT_SEEN_WITHIN: Duration = RENAME_CORRELATION_TTL.saturating_add(RENAME_SEEN_WITHIN);
 
 /// How many times a file that changes while it is compared is looked at again at once.
 const PLACING_TRIES: usize = 5;
@@ -655,18 +658,35 @@ async fn execute(
         }
 
         Operation::DeleteRemote => {
+            if item.kind == items::ItemKind::Dir
+                && keep_for_downloads(db, batch_gate, local_root, op).await?
+            {
+                return Ok(());
+            }
             if let Some(rid) = &item.remote_id {
                 // Mark in-flight so the poller's `removed`/`trashed` echo doesn't
                 // re-enqueue a `DeleteLocal` for the item we're already
                 // deleting end-to-end.
-                let _guard = in_flight.mark(rid);
+                let guard = in_flight.mark(rid);
                 let left = renames::on_drive_in(db.connection(), item.id).await?;
                 let res = match item.kind {
-                    items::ItemKind::Dir => engine.remove_dir_remote(rid).await,
-                    items::ItemKind::File => engine.delete_remote(rid).await,
+                    items::ItemKind::Dir => {
+                        engine.remove_dir_remote(rid).await.map(|()| Deleted::Done)
+                    }
+                    items::ItemKind::File => {
+                        let versions = deleted_versions(db, &item).await?;
+                        engine.delete_remote(rid, versions.as_deref()).await
+                    }
                 };
                 match res {
-                    Ok(()) => {
+                    Ok(Deleted::OtherVersion(version)) => {
+                        let _applying = batch_gate.lock().await;
+                        if let Some(change) = guard.into_skipped() {
+                            apply_skipped(db, &item, local_root, in_flight, change).await;
+                        }
+                        fetch_version(db, item.id, version).await?;
+                    }
+                    Ok(Deleted::Done) => {
                         let _settling = batch_gate.lock().await;
                         settle_remote_deletion(db, local_root, symlinks, &item, left).await?;
                     }
@@ -764,9 +784,7 @@ async fn execute(
         }
 
         Operation::CreateDirLocal => {
-            let local = local_root.join(&item.relative_path);
-            tokio::fs::create_dir_all(&local).await.map_err(Error::Io)?;
-            items::set_state(db.connection(), item.id, items::ItemState::Synced).await?;
+            create_dir_local(db, batch_gate, local_root, op).await?;
         }
 
         Operation::WriteShortcut => {
@@ -850,8 +868,51 @@ async fn execute(
     Ok(())
 }
 
-/// Queue the download of a version found on Drive instead of the one an edit was made on:
-/// once the bytes are there, [`place`] keeps both.
+/// The md5 of the versions of a file that its deletion is about. `None` stands for any: the
+/// file was replaced or trashed, or is not synced.
+async fn deleted_versions(db: &Db, item: &items::SyncItem) -> Result<Option<Vec<String>>> {
+    if item.trashed_at.is_some() || item.state == items::ItemState::Skipped {
+        return Ok(None);
+    }
+    let mut versions = ops::maybe_sent(db.connection(), item.id).await?;
+    versions.extend(item.synced_md5().map(str::to_owned));
+    Ok(Some(versions))
+}
+
+/// Whether a folder deleted locally stays on Drive, for the files below it whose download
+/// waits. What else it contained is deleted by itself instead.
+async fn keep_for_downloads(
+    db: &Db,
+    batch_gate: &Mutex<()>,
+    local_root: &Path,
+    op: &PendingOperation,
+) -> Result<bool> {
+    let conn = db.connection();
+    let _settling = batch_gate.lock().await;
+    let folder = item_of(db, op).await?;
+    let (mapping_id, path) = (folder.mapping_id, &folder.relative_path);
+    let Some(file) = renames::download_below(conn, mapping_id, path).await? else {
+        return Ok(false);
+    };
+    bring_back(db, local_root, mapping_id, &file).await?;
+    ops::retry_downloads_below(conn, mapping_id, path, unix_now()).await?;
+    Ok(true)
+}
+
+/// [`renames::bring_back`], for something about to be written at `path`.
+async fn bring_back(db: &Db, local_root: &Path, mapping_id: MappingId, path: &str) -> Result<bool> {
+    let on_disk = on_disk_in(local_root);
+    renames::bring_back(db.connection(), mapping_id, path, on_disk, unix_now()).await
+}
+
+/// Tells whether there is something at a relative path.
+fn on_disk_in(local_root: &Path) -> impl Fn(&str) -> bool + Send + 'static {
+    let root = local_root.to_owned();
+    move |path| is_there(&root.join(path))
+}
+
+/// Queue the download of a version found on Drive instead of the one a file was edited or
+/// deleted from: [`place`] keeps it along with the edit.
 async fn fetch_version(db: &Db, item: items::ItemId, version: RemoteFile) -> Result<()> {
     let conn = db.connection();
     if ops::download_of(conn, item, MAX_ATTEMPTS, &[])
@@ -870,7 +931,8 @@ async fn fetch_version(db: &Db, item: items::ItemId, version: RemoteFile) -> Res
     Ok(())
 }
 
-/// Apply a change of `item` that was taken for the echo of an update that sent nothing.
+/// Apply a change of `item` that was taken for the echo of an update or a deletion that
+/// changed nothing on Drive.
 async fn apply_skipped(
     db: &Db,
     item: &items::SyncItem,
@@ -886,6 +948,25 @@ async fn apply_skipped(
             "a change made on Drive could not be applied"
         );
     }
+}
+
+/// Create a new folder from Drive on disk.
+async fn create_dir_local(
+    db: &Db,
+    batch_gate: &Mutex<()>,
+    local_root: &Path,
+    op: &PendingOperation,
+) -> Result<()> {
+    once_rename_is_seen(db, local_root, item_of(db, op).await?).await?;
+    let _creating = batch_gate.lock().await;
+    let item = item_of(db, op).await?;
+    if item.trashed_at.is_some() {
+        return Ok(());
+    }
+    bring_back(db, local_root, item.mapping_id, &item.relative_path).await?;
+    let local = local_root.join(&item.relative_path);
+    tokio::fs::create_dir_all(&local).await.map_err(Error::Io)?;
+    items::set_state(db.connection(), item.id, items::ItemState::Synced).await
 }
 
 /// Put the content just received from Drive for the file of `op` where its row is, unless
@@ -931,6 +1012,8 @@ async fn place(
         {
             continue;
         }
+        // It is on disk from here on, and neither it nor its folders are to leave Drive.
+        bring_back(db, local_root, item.mapping_id, &item.relative_path).await?;
         let synced = item.synced_md5();
         let is_edited = found.is_some() && found.as_deref() != synced;
         if found.as_ref() == Some(&version.md5) {
@@ -973,18 +1056,19 @@ async fn item_of(db: &Db, op: &PendingOperation) -> Result<items::SyncItem> {
         .ok_or_else(|| Error::Mapping(format!("sync_item {} vanished", op.sync_item_id.0)))
 }
 
-/// The row of a file about to be written, matching the disk. When the file, or a folder
+/// The row of an item about to be written, matching the disk. When the item, or a folder
 /// above it, is not where its row says, it may just have been renamed: the row is about to
-/// follow. It stays where it is when the file was deleted, which may not be reported.
+/// follow. It stays where it is when the item was deleted: a folder moved out of the synced
+/// folder has its deletion queued by then, but other deletions may not be reported.
 async fn once_rename_is_seen(
     db: &Db,
     local_root: &Path,
     mut item: items::SyncItem,
 ) -> Result<items::SyncItem> {
-    let deadline = Instant::now() + RENAME_SEEN_WITHIN;
+    let start = Instant::now();
     while item.trashed_at.is_none()
         && is_missing(db, local_root, &item).await?
-        && Instant::now() < deadline
+        && start.elapsed() < seen_within(db, local_root, &item).await?
     {
         tokio::time::sleep(RENAME_SEEN_WITHIN / 20).await;
         item = items::get_by_id(db.connection(), item.id)
@@ -994,7 +1078,20 @@ async fn once_rename_is_seen(
     Ok(item)
 }
 
-/// Whether a file, or a folder above it, should be on disk by its row and is not.
+/// How long what explains that `item` is missing may take to reach the rows. Writing a file
+/// again before its own deletion is reported costs nothing, but a folder that comes back
+/// hides what else was deleted with it.
+async fn seen_within(db: &Db, local_root: &Path, item: &items::SyncItem) -> Result<Duration> {
+    let path = &item.relative_path;
+    Ok(
+        match is_folder_missing(db, local_root, item.mapping_id, path).await? {
+            true => MOVE_OUT_SEEN_WITHIN,
+            false => RENAME_SEEN_WITHIN,
+        },
+    )
+}
+
+/// Whether an item, or a folder above it, should be on disk by its row and is not.
 async fn is_missing(db: &Db, local_root: &Path, item: &items::SyncItem) -> Result<bool> {
     let path = &item.relative_path;
     if is_there(&local_root.join(path)) {
@@ -1044,15 +1141,13 @@ async fn rename_on_disk(
     let old_local = local_root.join(&item.relative_path);
     let new_local = local_root.join(new_rel);
     let conn = db.connection();
-    let root = local_root.to_owned();
-    let on_disk = move |path: &str| is_there(&root.join(path));
 
     let clash = clashes::settle_clashes(
         conn,
         item,
         new_rel,
         is_settling,
-        on_disk.clone(),
+        on_disk_in(local_root),
         unix_now(),
     );
     match clash.await? {
@@ -1070,8 +1165,7 @@ async fn rename_on_disk(
     }
     let mut renamed = moves::rename(db, item.mapping_id, local_root, &old_local, &new_local).await;
     if is_not_found(&renamed) && is_there(&old_local) {
-        let was_deleted =
-            renames::bring_back(conn, item.mapping_id, new_rel, on_disk, unix_now()).await?;
+        let was_deleted = bring_back(db, local_root, item.mapping_id, new_rel).await?;
         if is_settling
             && !was_deleted
             && is_folder_missing(db, local_root, item.mapping_id, new_rel).await?
@@ -1352,8 +1446,12 @@ mod tests {
         async fn move_remote(&self, id: &str, _: &str, _: &str) -> Result<()> {
             self.answer(id).map(drop)
         }
-        async fn delete_remote(&self, id: &str) -> Result<()> {
-            self.answer(id).map(drop)
+        /// Drive has another version of any file whose version matters.
+        async fn delete_remote(&self, id: &str, of: Option<&[String]>) -> Result<Deleted> {
+            self.answer(id).map(|file| match of {
+                Some([_, ..]) => Deleted::OtherVersion(file),
+                _ => Deleted::Done,
+            })
         }
         async fn create_dir_remote(&self, _: &str, name: &str) -> Result<RemoteFile> {
             self.answer(name)
@@ -1669,36 +1767,45 @@ mod tests {
         assert_eq!(d.blocked().await, Some(BlockedKind::Transient));
     }
 
-    /// Nothing sent, Drive will not report the file again.
+    /// Nothing changed there, Drive will not report the file again.
     #[tokio::test]
-    async fn a_change_read_while_an_update_is_refused_is_applied() {
-        let in_flight = InFlightOps::new();
-        let polled = in_flight.clone();
-        let mut d = Dispatch::new(200, move |target: &str| {
-            let file = crate::drive::changes::FileSnapshot {
-                id: target.to_owned(),
-                name: target.to_owned(),
-                mime_type: "text/plain".into(),
-                size: Some(1),
-                md5: Some("md5".into()),
-                parents: vec!["root".into()],
-                trashed: true,
-            };
-            assert!(polled.skips(&RemoteChange {
-                file_id: target.to_owned(),
-                removed: false,
-                file: Some(file),
-                relative_path: Some(target.to_owned()),
-                folders: Vec::new(),
-            }));
-            Err(Error::Drive("in the trash".into()))
-        })
-        .await;
-        d.in_flight = in_flight;
-        d.push("a.txt", Operation::Upload).await;
-        d.run_until(async || d.queued().await.is_empty()).await;
-        assert_eq!(d.engine.calls(), 1);
-        assert!(!d.root.path().join("a.txt").exists());
+    async fn a_change_read_while_an_update_or_a_deletion_is_refused_is_applied() {
+        for op in [Operation::Upload, Operation::DeleteRemote] {
+            let in_flight = InFlightOps::new();
+            let polled = in_flight.clone();
+            let mut d = Dispatch::new(200, move |target: &str| {
+                let file = crate::drive::changes::FileSnapshot {
+                    id: target.to_owned(),
+                    name: target.to_owned(),
+                    mime_type: "text/plain".into(),
+                    size: Some(1),
+                    md5: Some("md5".into()),
+                    parents: vec!["root".into()],
+                    trashed: true,
+                };
+                assert!(polled.skips(&RemoteChange {
+                    file_id: target.to_owned(),
+                    removed: false,
+                    file: Some(file),
+                    relative_path: Some(target.to_owned()),
+                    folders: Vec::new(),
+                }));
+                match op {
+                    Operation::Upload => Err(Error::Drive("in the trash".into())),
+                    _ => Ok(()),
+                }
+            })
+            .await;
+            d.in_flight = in_flight;
+            d.push("a.txt", op).await;
+            let item = d.queued().await[0].sync_item_id;
+            items::update_fingerprint(d.q.db.connection(), item, Some(1), Some("v0"), 1)
+                .await
+                .unwrap();
+            d.run_until(async || d.queued().await.is_empty()).await;
+            assert_eq!(d.engine.calls(), 1, "{op:?}");
+            assert!(!d.root.path().join("a.txt").exists(), "{op:?}");
+        }
     }
 
     /// What it leaves to do on Drive waits, and holds nothing else.
@@ -2288,6 +2395,131 @@ mod tests {
             assert_eq!(std::fs::read(path("e/a.txt")).unwrap(), b"theirs");
             assert!(!path("d").exists());
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_folder_is_given_the_time_of_a_move_out() {
+        let q = Queue::new().await;
+        for path in ["d/", "d/a.txt", "k/", "k/b.txt"] {
+            q.push(path, Operation::Upload, 9).await;
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("k")).unwrap();
+        for (path, expected) in [
+            ("d/a.txt", MOVE_OUT_SEEN_WITHIN),
+            ("k/b.txt", RENAME_SEEN_WITHIN),
+        ] {
+            let item = items::get_by_relative_path(q.db.connection(), q.mapping_id, path);
+            let item = item.await.unwrap().unwrap();
+            let within = seen_within(&q.db, root.path(), &item).await.unwrap();
+            assert_eq!(within, expected, "{path}");
+        }
+    }
+
+    /// `d`, with `a.txt` and `b.txt`, moved out of the synced folder. It takes more than a
+    /// second to be reported.
+    async fn moved_out(r: &Received) -> items::ItemId {
+        let conn = r.q.db.connection();
+        for path in ["d/", "d/b.txt"] {
+            let op = r.q.push(path, Operation::Upload, 9).await;
+            ops::delete(conn, op).await.unwrap();
+        }
+        items::set_relative_path(conn, r.item, "d/a.txt")
+            .await
+            .unwrap();
+        item_at(r, "d").await.id
+    }
+
+    async fn item_at(r: &Received, path: &str) -> items::SyncItem {
+        let item = items::get_by_relative_path(r.q.db.connection(), r.q.mapping_id, path);
+        item.await.unwrap().unwrap()
+    }
+
+    async fn report_the_move_out(r: &Received, folder: items::ItemId) {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let conn = r.q.db.connection();
+        ops::enqueue(conn, folder, Operation::DeleteRemote, None, 9)
+            .await
+            .unwrap();
+    }
+
+    /// The folder comes back with what is written only.
+    async fn assert_rest_is_deleted(r: &Received, folder: items::ItemId) {
+        let conn = r.q.db.connection();
+        let is_deleted = async |id| ops::is_queued(conn, id, Operation::DeleteRemote).await;
+        assert!(!is_deleted(folder).await.unwrap());
+        assert!(is_deleted(item_at(r, "d/b.txt").await.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_file_waits_for_the_move_out_of_its_folder_to_be_reported() {
+        let r = Received::new(None, Some("v0")).await;
+        let folder = moved_out(&r).await;
+        tokio::join!(r.place(), report_the_move_out(&r, folder));
+        assert!(r.root.path().join("d/a.txt").exists());
+        assert_rest_is_deleted(&r, folder).await;
+    }
+
+    #[tokio::test]
+    async fn a_new_folder_waits_for_the_move_out_of_the_one_above_to_be_reported() {
+        let r = Received::new(None, Some("v0")).await;
+        let folder = moved_out(&r).await;
+        let new = new_folder(&r, "d/more").await;
+        tokio::join!(
+            async {
+                create_dir_local(&r.q.db, &r.gate, r.root.path(), &new)
+                    .await
+                    .unwrap();
+            },
+            report_the_move_out(&r, folder)
+        );
+        assert!(r.root.path().join("d/more").exists());
+        assert_rest_is_deleted(&r, folder).await;
+    }
+
+    /// The rows follow a rename while an operation waits for the gate.
+    #[tokio::test]
+    async fn the_folder_of_an_operation_is_looked_up_once_the_rows_are_still() {
+        let r = Received::new(None, Some("v0")).await;
+        let (db, root) = (&r.q.db, r.root.path());
+        let folder = moved_out(&r).await;
+        std::fs::create_dir(root.join("d")).unwrap();
+        let new = new_folder(&r, "d/more").await;
+        let deletion = PendingOperation {
+            sync_item_id: folder,
+            ..new.clone()
+        };
+        let held = r.gate.lock().await;
+        let rename = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::fs::rename(root.join("d"), root.join("e")).unwrap();
+            renames::follow_local(db.connection(), folder, "e", 2)
+                .await
+                .unwrap();
+            drop(held);
+        };
+        let (created, kept, ()) = tokio::join!(
+            create_dir_local(db, &r.gate, root, &new),
+            keep_for_downloads(db, &r.gate, root, &deletion),
+            rename
+        );
+        created.unwrap();
+        assert!(kept.unwrap());
+        assert!(root.join("e/more").exists());
+        assert!(!root.join("d").exists());
+    }
+
+    async fn new_folder(r: &Received, path: &str) -> PendingOperation {
+        let op =
+            r.q.push(&format!("{path}/"), Operation::CreateDirLocal, 9)
+                .await;
+        let conn = r.q.db.connection();
+        let id = item_at(r, path).await.id;
+        items::set_state(conn, id, items::ItemState::PendingLocal)
+            .await
+            .unwrap();
+        let queued = ops::all(conn).await.unwrap();
+        queued.into_iter().find(|queued| queued.id == op).unwrap()
     }
 
     #[tokio::test]

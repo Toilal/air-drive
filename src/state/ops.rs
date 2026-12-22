@@ -358,6 +358,34 @@ pub async fn retry_given_up(conn: &Connection, now: i64) -> Result<usize> {
     .map_err(Into::into)
 }
 
+/// [`retry_given_up`], for the downloads of files below `folder` only.
+pub async fn retry_downloads_below(
+    conn: &Connection,
+    mapping_id: MappingId,
+    folder: &str,
+    now: i64,
+) -> Result<()> {
+    let below = format!("{folder}/");
+    conn.call(move |c| {
+        c.execute(
+            "UPDATE pending_operation SET attempts = 0, next_attempt_at = ?1
+             WHERE attempts >= ?2 AND op = ?3 AND sync_item_id IN (
+                SELECT id FROM sync_item
+                WHERE mapping_id = ?4 AND substr(relative_path, 1, length(?5)) = ?5)",
+            params![
+                now,
+                MAX_ATTEMPTS,
+                Operation::Download.as_sql(),
+                mapping_id.0,
+                below
+            ],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Whether an operation of the same kind was queued after `op` for its item.
 pub async fn is_superseded(conn: &Connection, op: &PendingOperation) -> Result<bool> {
     let (id, item, kind) = (op.id, op.sync_item_id, op.op);

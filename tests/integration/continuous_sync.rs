@@ -3678,7 +3678,7 @@ async fn us2_16_file_deleted_while_its_new_version_is_downloaded_comes_back() {
     s.wait_download_started().await;
     std::fs::remove_file(s.local("a.txt")).unwrap();
     s.downloads(|d| d.delay = Duration::ZERO);
-    s.converges(&[("a.txt", "new", V1)]).await;
+    s.converges(&[("a.txt", "a.txt", V1)]).await;
 }
 
 /// The watcher tells nothing about a file with an ignored name.
@@ -3738,6 +3738,288 @@ async fn us2_16_download_queued_by_an_earlier_version_is_carried_out() {
     s.run().await;
     s.converges(&[("e", "d", FOLDER), ("e/a.txt", "d/a.txt", V1)])
         .await;
+}
+
+// ---------------------------------------------------------------------------
+// what is deleted locally while Drive has a new version of it
+// ---------------------------------------------------------------------------
+
+/// How something leaves the synced folder.
+#[derive(Clone, Copy)]
+enum Gone {
+    /// To the desktop trash, for instance: a single event.
+    MovedOut,
+    /// Each item is reported.
+    Erased,
+}
+
+const GONE: [Gone; 2] = [Gone::MovedOut, Gone::Erased];
+
+impl Synced {
+    fn remove(&self, rel: &str, gone: Gone) {
+        let path = self.local(rel);
+        match gone {
+            Gone::MovedOut => self.move_out(rel),
+            Gone::Erased if path.is_dir() => std::fs::remove_dir_all(path).unwrap(),
+            Gone::Erased => std::fs::remove_file(path).unwrap(),
+        }
+    }
+
+    async fn wait_deletion_of(&self, rel: &str) {
+        let queued = wait_until(T_LOCAL_TO_REMOTE, || async {
+            with_state_db(&self.fx, |c| {
+                c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pending_operation o
+                                    JOIN sync_item i ON i.id = o.sync_item_id
+                                    WHERE o.op = 'delete_remote' AND i.relative_path = ?1)",
+                    [rel],
+                    |r| r.get::<_, bool>(0),
+                )
+            })
+            .unwrap()
+        });
+        assert!(queued.await, "the deletion of {rel} should be queued");
+    }
+
+    /// Remove something and have its deletion run, the downloads still failing.
+    async fn remove_while_downloads_fail(&self, rel: &str, gone: Gone) {
+        self.cli("pause");
+        self.remove(rel, gone);
+        self.wait_deletion_of(rel).await;
+        self.cli("resume");
+        self.wait_queued("delete_remote", 0).await;
+    }
+
+    async fn wait_given_up(&self, count: usize) {
+        self.one_attempt_left();
+        let given_up = wait_until(T_LOCAL_TO_REMOTE, || async {
+            self.status()["failed"]["count"] == count
+        });
+        assert!(given_up.await, "{:#}", self.status());
+    }
+
+    /// The requests about files, out of the changes, as `METHOD id`.
+    async fn requests_about(&self, ids: &[&str]) -> Vec<String> {
+        let requests = self.mock.server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .filter_map(|r| {
+                let id = r.url.path().strip_prefix("/drive/v3/files/")?;
+                let was = ids.iter().find(|was| self.ids[**was] == id)?;
+                Some(format!("{} {was}", r.method))
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn us2_21_file_deleted_while_the_download_of_its_new_version_waits_comes_back() {
+    for given_up in [false, true] {
+        let s = Synced::start(&["a.txt"]).await;
+        s.wait_first_poll().await;
+        s.downloads(|d| d.failing = true);
+        s.edit_on_drive("a.txt", b"v1");
+        s.wait_downloads(1, 1).await;
+        if given_up {
+            s.wait_given_up(1).await;
+        }
+        s.remove_while_downloads_fail("a.txt", Gone::Erased).await;
+        s.downloads(|d| d.failing = false);
+        s.converges(&[("a.txt", "a.txt", V1)]).await;
+    }
+}
+
+#[tokio::test]
+async fn us2_21_file_deleted_before_its_change_on_drive_is_read_comes_back() {
+    for gone in GONE {
+        let s = Synced::start(&["a.txt"]).await;
+        s.wait_first_poll().await;
+        s.edit_on_drive_unread("a.txt", b"v1");
+        s.remove("a.txt", gone);
+        let back = wait_until(T_LOCAL_TO_REMOTE, || async { s.local("a.txt").exists() });
+        assert!(back.await, "{:?}", s.remote());
+        s.report_again().await;
+        s.converges(&[("a.txt", "a.txt", V1)]).await;
+    }
+}
+
+#[tokio::test]
+async fn us2_21_file_changed_on_drive_and_deleted_while_paused_comes_back() {
+    for deleted_first in [false, true] {
+        let s = Synced::start(&["a.txt"]).await;
+        s.wait_first_poll().await;
+        s.cli("pause");
+        if deleted_first {
+            s.remove("a.txt", Gone::Erased);
+            s.wait_deletion_of("a.txt").await;
+        }
+        s.edit_on_drive("a.txt", b"v1");
+        s.wait_downloads(1, 0).await;
+        if !deleted_first {
+            s.remove("a.txt", Gone::Erased);
+            s.wait_deletion_of("a.txt").await;
+        }
+        s.cli("resume");
+        s.converges(&[("a.txt", "a.txt", V1)]).await;
+    }
+}
+
+const NESTED: [&str; 8] = [
+    "d/",
+    "d/a.txt",
+    "d/b.txt",
+    "d/k/",
+    "d/k/c.txt",
+    "d/sub/",
+    "d/sub/e.txt",
+    "d/sub/f.txt",
+];
+
+/// What a folder is left with, once deleted while the downloads of files in it waited.
+const LEFT: [&[Live<'static>]; 3] = [
+    &[("d", "d", FOLDER), ("d/a.txt", "d/a.txt", V1)],
+    &[
+        ("d", "d", FOLDER),
+        ("d/k", "d/k", FOLDER),
+        ("d/k/c.txt", "d/k/c.txt", V1),
+        ("d/sub", "d/sub", FOLDER),
+        ("d/sub/e.txt", "d/sub/e.txt", V1),
+    ],
+    &[
+        ("d", "d", FOLDER),
+        ("d/sub", "d/sub", FOLDER),
+        ("d/sub/new.txt", "new", V1),
+    ],
+];
+
+impl Synced {
+    /// Have Drive hold `left`, and wait until the downloads are queued.
+    async fn change_on_drive(&self, left: &[Live<'_>], attempts: i64) {
+        let files: Vec<_> = left
+            .iter()
+            .filter(|(_, _, content)| content.is_some())
+            .collect();
+        for (path, was, _) in &files {
+            match *was {
+                "new" => {
+                    let (folder, name) = path.rsplit_once('/').unwrap();
+                    self.mock.insert_file(Some(&self.ids[folder]), name, b"v1");
+                }
+                was => self.edit_on_drive(was, b"v1"),
+            }
+        }
+        self.wait_downloads(files.len(), attempts).await;
+    }
+}
+
+#[tokio::test]
+async fn us2_21_folder_deleted_while_downloads_in_it_wait_comes_back_with_these_files_only() {
+    for (left, gone, given_up) in [
+        (LEFT[0], Gone::MovedOut, false),
+        (LEFT[1], Gone::Erased, false),
+        (LEFT[2], Gone::MovedOut, false),
+        (LEFT[1], Gone::MovedOut, true),
+        (LEFT[2], Gone::Erased, true),
+    ] {
+        let s = Synced::start(&NESTED).await;
+        s.wait_first_poll().await;
+        s.downloads(|d| d.failing = true);
+        s.change_on_drive(left, 1).await;
+        if given_up {
+            let files = left.iter().filter(|(_, _, content)| content.is_some());
+            s.wait_given_up(files.count()).await;
+        }
+        s.remove_while_downloads_fail("d", gone).await;
+        s.downloads(|d| d.failing = false);
+        s.converges(left).await;
+    }
+}
+
+#[tokio::test]
+async fn us2_21_folder_deleted_after_a_change_read_while_paused_comes_back_with_these_files_only() {
+    for (left, gone) in [
+        (LEFT[0], Gone::MovedOut),
+        (LEFT[1], Gone::Erased),
+        (LEFT[2], Gone::MovedOut),
+    ] {
+        let s = Synced::start(&NESTED).await;
+        s.wait_first_poll().await;
+        s.cli("pause");
+        s.change_on_drive(left, 0).await;
+        s.remove("d", gone);
+        s.wait_deletion_of("d").await;
+        s.cli("resume");
+        s.converges(left).await;
+    }
+}
+
+#[tokio::test]
+async fn us2_21_folder_deleted_before_a_change_read_while_paused_comes_back_with_these_files_only()
+{
+    for (left, gone) in [
+        (LEFT[0], Gone::Erased),
+        (LEFT[1], Gone::MovedOut),
+        (LEFT[2], Gone::Erased),
+    ] {
+        let s = Synced::start(&NESTED).await;
+        s.wait_first_poll().await;
+        s.cli("pause");
+        s.remove("d", gone);
+        s.wait_deletion_of("d").await;
+        s.change_on_drive(left, 0).await;
+        s.cli("resume");
+        s.converges(left).await;
+    }
+}
+
+/// The new folder is created on disk while the deletion waits for a retry.
+#[tokio::test]
+async fn us2_21_new_folder_in_a_deleted_one_brings_back_nothing_else() {
+    let s = Synced::start(&["d/", "d/a.txt"]).await;
+    s.wait_first_poll().await;
+    s.cli("pause");
+    s.downloads(|d| d.failing = true);
+    let more = s.mock.insert_folder(Some(&s.ids["d"]), "more");
+    s.mock.insert_file(Some(&more), "new.txt", b"v0");
+    s.wait_downloads(1, 0).await;
+    s.move_out("d");
+    s.wait_deletion_of("d").await;
+    s.retry_later("delete_remote");
+    s.cli("resume");
+    s.wait_downloads(1, 2).await;
+    s.downloads(|d| d.failing = false);
+    s.converges(&[
+        ("d", "d", FOLDER),
+        ("d/more", "new", FOLDER),
+        ("d/more/new.txt", "new", V0),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn us2_21_what_has_no_newer_version_on_drive_is_deleted_there() {
+    let mut s = Synced::start(&["a.txt", "b.txt", "d/", "d/c.txt", "d/sub/", "d/sub/e.txt"]).await;
+    s.wait_first_poll().await;
+    s.updates(|u| u.answer_lost = true);
+    s.write("b.txt", b"v1");
+    s.wait_failed("upload", "HTTP 400").await;
+    let before = s.requests_about(&["a.txt"]).await;
+    for path in ["a.txt", "b.txt"] {
+        s.remove(path, Gone::Erased);
+    }
+    s.move_out("d");
+    let all = ["a.txt", "b.txt", "d", "d/c.txt", "d/sub", "d/sub/e.txt"];
+    s.wait_remote(&all.map(|path| (path, path, true))).await;
+    s.nothing_waits().await;
+    assert_eq!(before, [""; 0]);
+    assert_eq!(
+        s.requests_about(&["a.txt"]).await,
+        ["GET a.txt", "PATCH a.txt"]
+    );
+    let folder = ["d", "d/c.txt", "d/sub", "d/sub/e.txt"];
+    assert_eq!(s.requests_about(&folder).await, ["PATCH d"]);
+    assert_eq!(s.fx.walk_local(), []);
+    s.stop().await;
 }
 
 // ---------------------------------------------------------------------------

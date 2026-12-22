@@ -55,6 +55,15 @@ pub enum Updated {
     OtherVersion(RemoteFile),
 }
 
+/// What became of the file given to [`SyncEngine::delete_remote`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Deleted {
+    /// It is deleted.
+    Done,
+    /// Nothing was deleted: Drive has this version, which was not meant to be.
+    OtherVersion(RemoteFile),
+}
+
 /// One file to fetch in a bootstrap [`SyncEngine::bulk_download`]. Carries both
 /// the Drive id (so an id-addressed engine like [`http::HttpEngine`] can fetch
 /// directly) and the path relative to the remote root (so a path-addressed
@@ -114,7 +123,13 @@ pub trait SyncEngine: Send + Sync + 'static {
     -> Result<()>;
 
     /// Delete (trash) a remote file.
-    async fn delete_remote(&self, remote_id: &str) -> Result<()>;
+    ///
+    /// `versions` holds the md5 of those that may be deleted, `None` meaning any. The
+    /// implementation MUST compare them with the version Drive has just before it deletes the
+    /// file, and delete nothing when Drive has another one. The file is deleted when it is in
+    /// Drive's trash already, when Drive does not tell the md5, or refuses to for a reason
+    /// about the file.
+    async fn delete_remote(&self, remote_id: &str, versions: Option<&[String]>) -> Result<Deleted>;
 
     /// Create an empty folder on Drive under `remote_parent_id` and return its
     /// metadata (the `size`/`md5` of the returned [`RemoteFile`] are not
@@ -246,6 +261,74 @@ mod tests {
             let (updated, sent) = update(engine, ResponseTemplate::new(401)).await;
             assert!(updated.unwrap_err().is_access_failure());
             assert!(!sent);
+
+            let unreadable = ResponseTemplate::new(200).set_body_string("<html>");
+            let (updated, sent) = update(engine, unreadable).await;
+            updated.unwrap_err();
+            assert!(!sent);
+        }
+    }
+
+    /// The outcome of the deletion of a file, `answer` being what Drive tells of it, and the
+    /// methods of the requests received.
+    async fn delete(
+        engine: usize,
+        answer: ResponseTemplate,
+        versions: Option<&[String]>,
+    ) -> (Result<Deleted>, String) {
+        let drive = MockServer::start().await;
+        let done = ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": "f" }));
+        for (verb, answer) in [("GET", answer), ("PATCH", done)] {
+            let mock = Mock::given(method(verb)).respond_with(answer);
+            mock.mount(&drive).await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let deleted = engines(&drive, dir.path())[engine]
+            .delete_remote("f", versions)
+            .await;
+        let requests = drive.received_requests().await.unwrap();
+        let methods: Vec<_> = requests.iter().map(|r| r.method.as_str()).collect();
+        (deleted, methods.join(" "))
+    }
+
+    #[tokio::test]
+    async fn a_deletion_is_of_the_versions_it_is_told_only() {
+        let version = |fields: serde_json::Value| ResponseTemplate::new(200).set_body_json(fields);
+        let known = ["v1".to_owned(), "v2".to_owned()];
+        for engine in 0..2 {
+            for expected in [
+                version(serde_json::json!({ "id": "f", "md5Checksum": "v1", "trashed": false })),
+                version(serde_json::json!({ "id": "f", "md5Checksum": "v2" })),
+                version(serde_json::json!({ "id": "f" })),
+                version(serde_json::json!({ "id": "f", "md5Checksum": "v3", "trashed": true })),
+                ResponseTemplate::new(403),
+            ] {
+                let (deleted, methods) = delete(engine, expected, Some(&known)).await;
+                assert_eq!(deleted.unwrap(), Deleted::Done);
+                assert_eq!(methods, "GET PATCH");
+            }
+
+            let other = serde_json::json!({ "id": "f", "md5Checksum": "v3", "size": "7" });
+            let (deleted, methods) = delete(engine, version(other.clone()), Some(&known)).await;
+            let Deleted::OtherVersion(file) = deleted.unwrap() else {
+                panic!("nothing should be deleted");
+            };
+            assert_eq!((file.md5.as_deref(), file.size), (Some("v3"), 7));
+            assert_eq!(methods, "GET");
+
+            let (deleted, methods) = delete(engine, version(other), None).await;
+            assert_eq!(deleted.unwrap(), Deleted::Done);
+            assert_eq!(methods, "PATCH");
+
+            let refused = ResponseTemplate::new(401);
+            let (deleted, methods) = delete(engine, refused, Some(&known)).await;
+            assert!(deleted.unwrap_err().is_access_failure());
+            assert_eq!(methods, "GET");
+
+            let unreadable = ResponseTemplate::new(200).set_body_string("<html>");
+            let (deleted, methods) = delete(engine, unreadable, Some(&known)).await;
+            deleted.unwrap_err();
+            assert_eq!(methods, "GET");
         }
     }
 }

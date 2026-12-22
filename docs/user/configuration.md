@@ -121,6 +121,12 @@ the remote object, bypassing the trash and reclaiming Drive storage immediately;
 this is **not recoverable**. The policy applies to both files and folders, and
 to both the `rclone` and native HTTP engines.
 
+A file changed on Drive since it was last synced is not deleted there: its new version comes
+back on the computer. A folder that holds such a file, already read from Drive and still to be
+downloaded, comes back with it only, and the rest is deleted. A change of a file made on Drive
+less than a minute before its folder is moved out of the synced folder can still be missed: the
+new version then follows `remote_deletes`.
+
 In the other direction, a file or folder deleted on Drive, or that you no longer
 have access to, leaves the synced folder. By default (`local_deletes = "trash"`)
 the local copy is moved to the **desktop trash**, including any edit not uploaded

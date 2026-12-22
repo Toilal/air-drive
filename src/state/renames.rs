@@ -317,9 +317,33 @@ pub async fn on_drive_in(conn: &Connection, id: ItemId) -> Result<Vec<ItemId>> {
     .map_err(Into::into)
 }
 
-/// Cancel the deletion on Drive of the folders above `path`, for something to go there.
-/// What else they contained and is not `on_disk` any more is deleted by itself instead.
-/// `false` when none of them is being deleted.
+/// The path of a file below `folder` that waits to be downloaded, given up or not: Drive has
+/// a version of it that was never on disk.
+pub async fn download_below(
+    conn: &Connection,
+    mapping_id: MappingId,
+    folder: &str,
+) -> Result<Option<String>> {
+    let below = format!("{folder}/");
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT i.relative_path
+             FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+             WHERE o.op = ?1 AND i.mapping_id = ?2 AND i.trashed_at IS NULL
+               AND substr(i.relative_path, 1, length(?3)) = ?3
+             ORDER BY i.relative_path LIMIT 1",
+            params![Operation::Download.as_sql(), mapping_id.0, below],
+            |r| r.get(0),
+        )
+        .optional()?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Cancel the deletion on Drive of what is at `path` and of the folders above, for something
+/// to go there. What else they contained and is not `on_disk` any more is deleted by itself
+/// instead. `false` when none of them is being deleted.
 pub async fn bring_back(
     conn: &Connection,
     mapping_id: MappingId,
@@ -331,11 +355,12 @@ pub async fn bring_back(
     conn.call(move |c| {
         let tx = c.transaction()?;
         let mut deleted = None;
-        for (end, _) in path.match_indices('/') {
-            if let Some(folder) = item_at(&tx, mapping_id, &path[..end])?
-                && has_op(&tx, &folder, Operation::DeleteRemote)?
+        let above = path.match_indices('/').map(|(end, _)| &path[..end]);
+        for path in above.chain([path.as_str()]) {
+            if let Some(item) = item_at(&tx, mapping_id, path)?
+                && has_op(&tx, &item, Operation::DeleteRemote)?
             {
-                deleted = Some(folder);
+                deleted = Some(item);
                 break;
             }
         }
@@ -343,7 +368,7 @@ pub async fn bring_back(
             return Ok(false);
         };
         for row in subtree(&tx, mapping_id, &deleted.relative_path)? {
-            if path.starts_with(&format!("{}/", row.relative_path)) {
+            if format!("{path}/").starts_with(&format!("{}/", row.relative_path)) {
                 tx.execute(
                     "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2",
                     params![row.id.0, Operation::DeleteRemote.as_sql()],
@@ -796,6 +821,50 @@ pub(super) mod tests {
                 "k/y = k/y: ",
             ]
         );
+    }
+
+    /// Deleted before the folder or not.
+    #[tokio::test]
+    async fn a_file_brought_back_is_not_deleted_itself() {
+        for deleted in [false, true] {
+            let s = State::new(&["g/", "g/a", "g/ab", "h"]).await;
+            for path in ["g/a", "h"] {
+                if deleted {
+                    s.queue(path, Operation::DeleteRemote).await;
+                }
+            }
+            s.queue("g", Operation::DeleteRemote).await;
+            for path in ["g/a", "h"] {
+                let conn = s.db.connection();
+                let brought_back = bring_back(conn, s.mapping_id, path, |_: &str| false, 1).await;
+                assert_eq!(brought_back.unwrap(), deleted || path == "g/a");
+            }
+            assert_eq!(
+                s.rows().await,
+                [
+                    "g = g/: ",
+                    "g/a = g/a: ",
+                    "g/ab = g/ab: delete_remote",
+                    "h = h: "
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_download_below_the_folder_keeps_it_on_drive() {
+        let s = State::new(&["d/", "d/a", "d/gone", "d/sub/", "d/sub/b", "d2/", "d2/c"]).await;
+        let conn = s.db.connection();
+        let below = async || download_below(conn, s.mapping_id, "d").await.unwrap();
+        s.queue("d/a", Operation::Upload).await;
+        s.queue("d/gone", Operation::Download).await;
+        items::mark_trashed(conn, s.id("d/gone").await, 1)
+            .await
+            .unwrap();
+        s.queue("d2/c", Operation::Download).await;
+        assert_eq!(below().await, None);
+        s.queue("d/sub/b", Operation::Download).await;
+        assert_eq!(below().await.as_deref(), Some("d/sub/b"));
     }
 
     #[tokio::test]
