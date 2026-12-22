@@ -115,9 +115,9 @@ operations that need the folder wait for it too.
 
 A change only names the parent of its file. To place it, the poller walks the folders above
 up to the synced one, with one `files.get` for each it does not know yet. A folder that is
-not accessible (404, 403) is the end of the walk: the file is out of the synced folder, and
-its change is skipped. One that Drive fails on tells nothing, and the changes
-[wait](#a-folder-drive-fails-on).
+not accessible (`Error::is_not_accessible`: 404, or 403 but for a limit reached) is the end of
+the walk: the file is out of the synced folder, and its change is skipped. Any other failure
+tells nothing about the folder, and the changes [wait](#a-folder-drive-fails-on).
 
 ## From events to operations
 
@@ -555,16 +555,16 @@ reports healthy again on its own once Drive recovers.
 
 ### A folder Drive fails on
 
-`changes.list` can answer while the `files.get` of a folder above a changed file fails, for
-one of the reasons that tell nothing about the folder (`Error::is_access_failure`):
+`changes.list` can answer while the `files.get` of a folder above a changed file fails
+without telling whether the folder is accessible:
 
 - **The account is refused**: the poll ends there and sets the `auth` block, as when
   `changes.list` is refused.
-- **Drive fails on the folder**: the changes of a poll are applied together, as what was
-  moved out of a deleted folder has to be moved first. So none is applied, the cursor does
-  not move, and the next poll reads them all again. No block is set, since Drive is not
-  unreachable. The folder is asked for once at each poll, without the retries of the HTTP
-  layer.
+- **Drive fails on the folder** (unreachable, 5xx, an answer that is not that of Drive): the
+  changes of a poll are applied together, as what was moved out of a deleted folder has to be
+  moved first. So none is applied, the cursor does not move, and the next poll reads them all
+  again. No block is set, since Drive is not unreachable. The folder is asked for once at each
+  poll, without the retries of the HTTP layer.
 
 A folder that has failed for `MAX_FAILED_POLLS` (10) polls in a row does not hold the other
 changes any longer. They are applied without those of the files in it, nor the deletion of a
