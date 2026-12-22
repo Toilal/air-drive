@@ -292,7 +292,10 @@ pub async fn run(
         let new_token = if held.is_empty() {
             Some(new_token)
         } else {
-            hold_deletions_above(&db, &held, &mut batch).await?;
+            if let Err(e) = hold_deletions_above(&db, &held, &mut batch).await {
+                tracing::warn!(error = %e, "failed to look up the items held back, will retry next tick");
+                continue;
+            }
             None
         };
 
@@ -901,6 +904,27 @@ mod tests {
             p.apply_next().await;
         }
         assert_eq!(p.queued(Operation::Download).await, 2);
+    }
+
+    #[tokio::test]
+    async fn an_error_of_the_database_while_changes_are_held_does_not_stop_the_polls() {
+        let changes = vec![live("in-broken", "broken", "text/plain")];
+        let broken = ResponseTemplate::new(503);
+        let mut p = Polled::start(changes, &[("broken", broken)], &[]).await;
+        let execute = |sql: &'static str| {
+            let conn = p.db.connection().clone();
+            async move { conn.call(move |c| Ok(c.execute_batch(sql)?)).await.unwrap() }
+        };
+        execute("ALTER TABLE sync_item RENAME TO broken_item").await;
+        let failing = async {
+            while p.polls() < MAX_FAILED_POLLS as usize + 3 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let polled = tokio::time::timeout(Duration::from_secs(20), failing).await;
+        assert!(polled.is_ok(), "{} polls", p.polls());
+        execute("ALTER TABLE broken_item RENAME TO sync_item").await;
+        assert_eq!(p.apply_next().await, (vec![], true));
     }
 
     #[test]
