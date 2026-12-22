@@ -151,7 +151,7 @@ pub async fn run(
                 // status surface reports "re-link account" and stop polling
                 // until the user resolves it. The dispatcher follows the same
                 // code path on the next op attempt.
-                tracing::error!(error = %msg, "auth failure on changes.list — daemon blocked");
+                tracing::error!(error = %msg, "auth failure while polling Drive — daemon blocked");
                 let _ = crate::state::meta::set_blocked(
                     db.connection(),
                     crate::state::meta::BlockedKind::Auth,
@@ -168,7 +168,7 @@ pub async fn run(
                 // state as a *recoverable* `transient` block so `status` shows
                 // "Drive unreachable" rather than a silent stall. The next
                 // successful tick clears it.
-                tracing::warn!(error = %e, "changes.list failed; marking transient block, will retry next tick");
+                tracing::warn!(error = %e, "poll of Drive failed; marking transient block, will retry next tick");
                 let _ =
                     crate::state::meta::set_transient(db.connection(), &e.to_string(), unix_now())
                         .await;
