@@ -4253,6 +4253,21 @@ async fn us2_18_rename_on_drive_to_a_name_just_given_up_locally() {
     }
 }
 
+#[tokio::test]
+async fn us2_18_name_taken_on_drive_then_left_is_no_clash() {
+    let mut s = Synced::start(&["a.txt", "b.txt"]).await;
+    s.write_sent("b.txt", b"v1").await;
+    s.wait_first_poll().await;
+    s.cli("pause");
+    s.move_on_drive("a.txt", "", "b.txt");
+    s.wait_queued("rename_local", 1).await;
+    s.move_on_drive("a.txt", "", "c.txt");
+    s.wait_queued("rename_local", 2).await;
+    s.release(Held::Paused);
+    s.converges(&[("b.txt", "b.txt", V1), ("c.txt", "a.txt", V0)])
+        .await;
+}
+
 /// Drive reports first the file that takes the name, then the one that gave it up.
 #[tokio::test]
 async fn us2_18_rename_on_drive_to_a_name_just_given_up_there() {

@@ -342,6 +342,21 @@ pub async fn retry_given_up(conn: &Connection, now: i64) -> Result<usize> {
     .map_err(Into::into)
 }
 
+/// Whether an operation of the same kind was queued after `op` for its item.
+pub async fn is_superseded(conn: &Connection, op: &PendingOperation) -> Result<bool> {
+    let (id, item, kind) = (op.id, op.sync_item_id, op.op);
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pending_operation
+                            WHERE sync_item_id = ?1 AND op = ?2 AND id > ?3)",
+            params![item.0, kind.as_sql(), id.0],
+            |r| r.get(0),
+        )?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Drop the operations of the same kind queued before `op` for its item.
 pub async fn drop_older(conn: &Connection, op: &PendingOperation) -> Result<()> {
     let (id, item, kind) = (op.id, op.sync_item_id, op.op);

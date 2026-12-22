@@ -779,6 +779,9 @@ async fn execute(
 
         Operation::RenameLocal => {
             let payload: ops::RenamePayload = ops::decode_payload(&op.payload)?;
+            if ops::is_superseded(db.connection(), op).await? {
+                return Ok(());
+            }
             ops::drop_older(db.connection(), op).await?;
             let new_rel = clashes::path_on_disk(db.connection(), payload).await?;
             if renames::stays_out(db.connection(), &item, &new_rel, unix_now()).await? {
