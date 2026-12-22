@@ -4268,6 +4268,29 @@ async fn us2_18_name_taken_on_drive_then_left_is_no_clash() {
         .await;
 }
 
+#[tokio::test]
+async fn us2_18_ignored_files_of_a_folder_renamed_onto_a_local_one_are_kept_here() {
+    let s = Synced::start(&["d/", "d/a.txt", "e/", "e/b.txt"]).await;
+    s.wait_first_poll().await;
+    s.write("d/Thumbs.db", b"of d");
+    s.write("e/Thumbs.db", b"of e");
+    s.move_on_drive("d", "", "e");
+    let is_merged = wait_until(T_REMOTE_TO_LOCAL, || async { !s.local("d").exists() });
+    assert!(is_merged.await);
+    s.nothing_waits().await;
+    let mut contents: Vec<_> = s.fx.walk_local().into_iter().map(|(_, c)| c).collect();
+    contents.sort();
+    let expected: [&[u8]; 4] = [b"of d", b"of e", b"v0", b"v0"];
+    assert_eq!(contents, expected);
+    let on_drive = [
+        ("d", "e", false),
+        ("e", "e", false),
+        ("d/a.txt", "e/a.txt", false),
+        ("e/b.txt", "e/b.txt", false),
+    ];
+    s.settle(&on_drive).await;
+}
+
 /// The names of the documents on Drive stay what they are there.
 #[tokio::test]
 async fn us2_18_google_doc_renamed_on_drive_to_the_name_of_another_one() {

@@ -63,6 +63,19 @@ pub fn conflict_path_for(canonical: &Path, unix_now: i64) -> PathBuf {
     parent.join(format!("{}{mark}{ext}", &stem[..end]))
 }
 
+/// The name of the file that `name`, given by [`conflict_path_for`], is a copy of: the
+/// former one, unless it was cut. `None` when it is not such a name.
+pub fn original_name(name: &str) -> Option<String> {
+    let (stem, rest) = name.rsplit_once(".conflict-")?;
+    let (time, ext) = rest.split_at_checked("YYYYMMDDTHHMMSSZ".len())?;
+    let is_time = time.bytes().enumerate().all(|(i, byte)| match i {
+        8 => byte == b'T',
+        15 => byte == b'Z',
+        _ => byte.is_ascii_digit(),
+    });
+    (is_time && (ext.is_empty() || ext.starts_with('.'))).then(|| format!("{stem}{ext}"))
+}
+
 /// Rename the canonical local file to its conflict path and record the pair
 /// in `conflict_record`. Returns the conflict path so the caller can also
 /// update the corresponding `sync_item` if needed.
@@ -277,6 +290,29 @@ mod tests {
         let canonical = Path::new("/x/.env");
         let got = conflict_path_for(canonical, TS_FIXED);
         assert_eq!(got.to_string_lossy(), format!("/x/.env.conflict-{TS_STR}"));
+    }
+
+    #[test]
+    fn a_copy_tells_the_name_of_its_original() {
+        for name in ["doc.txt", "README", ".env", "a.b.c", "a.conflict-1.txt"] {
+            let copy = conflict_path_for(Path::new(name), TS_FIXED);
+            let copy = copy.to_str().unwrap();
+            assert_eq!(original_name(copy).as_deref(), Some(name));
+            let again = conflict_path_for(Path::new(copy), TS_FIXED);
+            assert_eq!(
+                original_name(again.to_str().unwrap()).as_deref(),
+                Some(copy)
+            );
+        }
+        for name in [
+            "doc.txt",
+            "a.conflict-20240506T125320.txt",
+            "a.conflict-20240506T125320Ztxt",
+            "a.conflict-2024-506T125320Z.txt",
+            "a.conflict-é",
+        ] {
+            assert_eq!(original_name(name), None, "{name}");
+        }
     }
 
     #[test]
