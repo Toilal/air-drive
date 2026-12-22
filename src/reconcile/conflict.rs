@@ -37,21 +37,30 @@ use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
 use crate::state::{clashes, unix_now};
 
+/// The longest file name that the usual filesystems take.
+const MAX_NAME_BYTES: usize = 255;
+
 /// Compute the conflict-renamed sibling for a local path:
 /// `doc.txt` → `doc.conflict-20260518T093000Z.txt`. Extension-less files get
-/// the suffix appended directly (`README` → `README.conflict-...`).
+/// the suffix appended directly (`README` → `README.conflict-...`). A long name is cut to
+/// leave room for it.
 pub fn conflict_path_for(canonical: &Path, unix_now: i64) -> PathBuf {
     let parent = canonical.parent().unwrap_or_else(|| Path::new(""));
     let file_name = canonical
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
-    let ts = format_iso_z(unix_now);
-    let new_name = match file_name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => format!("{stem}.conflict-{ts}.{ext}"),
-        _ => format!("{file_name}.conflict-{ts}"),
+    let mark = format!(".conflict-{}", format_iso_z(unix_now));
+    let room = MAX_NAME_BYTES - mark.len();
+    let (stem, ext) = match file_name.rfind('.') {
+        Some(dot) if dot > 0 && file_name.len() - dot < room => file_name.split_at(dot),
+        _ => (file_name, ""),
     };
-    parent.join(new_name)
+    let mut end = stem.len().min(room - ext.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    parent.join(format!("{}{mark}{ext}", &stem[..end]))
 }
 
 /// Rename the canonical local file to its conflict path and record the pair
@@ -268,6 +277,35 @@ mod tests {
         let canonical = Path::new("/x/.env");
         let got = conflict_path_for(canonical, TS_FIXED);
         assert_eq!(got.to_string_lossy(), format!("/x/.env.conflict-{TS_STR}"));
+    }
+
+    #[test]
+    fn a_long_name_leaves_room_for_the_mark() {
+        let mark = format!(".conflict-{TS_STR}");
+        let room = 255 - mark.len();
+        let name = |stem: &str, ext: &str| format!("{stem}{mark}{ext}");
+        for (file, expected) in [
+            (
+                "a".repeat(room - 4) + ".txt",
+                name(&"a".repeat(room - 4), ".txt"),
+            ),
+            (
+                "a".repeat(room - 3) + ".txt",
+                name(&"a".repeat(room - 4), ".txt"),
+            ),
+            ("a".repeat(255), name(&"a".repeat(room), "")),
+            (
+                "é".repeat(125) + ".txt",
+                name(&"é".repeat((room - 4) / 2), ".txt"),
+            ),
+            (
+                format!("a.{}", "b".repeat(250)),
+                name(&format!("a.{}", "b".repeat(room - 2)), ""),
+            ),
+        ] {
+            let copy = conflict_path_for(Path::new(&file), TS_FIXED);
+            assert_eq!(copy.to_string_lossy(), expected);
+        }
     }
 
     #[tokio::test]
