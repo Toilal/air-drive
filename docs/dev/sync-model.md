@@ -197,9 +197,9 @@ file may have been renamed or edited since the operation was queued, while it wa
 retry, or while the bytes arrived, and the disk can be ahead of the row:
 
 - **Where**: when the file, or a folder above it, is not where its row says, the
-  dispatcher gives the row two seconds to follow a rename
-  (`runtime::once_rename_is_seen`), as long as a move out of the synced folder may take to be
-  reported. Past that the file was deleted, and it is written again: its `delete_remote` and
+  dispatcher gives the row one second to follow a rename
+  (`runtime::once_rename_is_seen`), or two when a folder is missing, for a move out of the
+  synced folder to be reported. Past that the file was deleted, and it is written again: its `delete_remote` and
   those of the folders above it are cancelled (see
   [below](#a-new-version-on-drive-of-what-is-deleted-locally)).
 - **What**: the content of the local file is compared with the last version synced and with

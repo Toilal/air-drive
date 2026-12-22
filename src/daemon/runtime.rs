@@ -1042,17 +1042,17 @@ async fn item_of(db: &Db, op: &PendingOperation) -> Result<items::SyncItem> {
 
 /// The row of a file about to be written, matching the disk. When the file, or a folder
 /// above it, is not where its row says, it may just have been renamed: the row is about to
-/// follow. It stays where it is when the file was deleted: what was moved out of the synced
-/// folder has its deletion queued by then, but others may not be reported.
+/// follow. It stays where it is when the file was deleted: a folder moved out of the synced
+/// folder has its deletion queued by then, but other deletions may not be reported.
 async fn once_rename_is_seen(
     db: &Db,
     local_root: &Path,
     mut item: items::SyncItem,
 ) -> Result<items::SyncItem> {
-    let deadline = Instant::now() + MOVE_OUT_SEEN_WITHIN;
+    let start = Instant::now();
     while item.trashed_at.is_none()
         && is_missing(db, local_root, &item).await?
-        && Instant::now() < deadline
+        && start.elapsed() < seen_within(db, local_root, &item).await?
     {
         tokio::time::sleep(RENAME_SEEN_WITHIN / 20).await;
         item = items::get_by_id(db.connection(), item.id)
@@ -1060,6 +1060,19 @@ async fn once_rename_is_seen(
             .ok_or_else(|| Error::Mapping(format!("{} is gone", item.relative_path)))?;
     }
     Ok(item)
+}
+
+/// How long what explains that `item` is missing may take to reach the rows. Writing a file
+/// again before its own deletion is reported costs nothing, but a folder that comes back
+/// hides what else was deleted with it.
+async fn seen_within(db: &Db, local_root: &Path, item: &items::SyncItem) -> Result<Duration> {
+    let path = &item.relative_path;
+    Ok(
+        match is_folder_missing(db, local_root, item.mapping_id, path).await? {
+            true => MOVE_OUT_SEEN_WITHIN,
+            false => RENAME_SEEN_WITHIN,
+        },
+    )
 }
 
 /// Whether a file, or a folder above it, should be on disk by its row and is not.
@@ -2365,6 +2378,25 @@ mod tests {
             tokio::join!(r.place(), rename);
             assert_eq!(std::fs::read(path("e/a.txt")).unwrap(), b"theirs");
             assert!(!path("d").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_folder_is_given_the_time_of_a_move_out() {
+        let q = Queue::new().await;
+        for path in ["d/", "d/a.txt", "k/", "k/b.txt"] {
+            q.push(path, Operation::Upload, 9).await;
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("k")).unwrap();
+        for (path, expected) in [
+            ("d/a.txt", MOVE_OUT_SEEN_WITHIN),
+            ("k/b.txt", RENAME_SEEN_WITHIN),
+        ] {
+            let item = items::get_by_relative_path(q.db.connection(), q.mapping_id, path);
+            let item = item.await.unwrap().unwrap();
+            let within = seen_within(&q.db, root.path(), &item).await.unwrap();
+            assert_eq!(within, expected, "{path}");
         }
     }
 
