@@ -99,6 +99,10 @@ pub struct DriveState {
     /// The folder Drive's alias `root` stands for.
     pub my_drive: Option<String>,
     pub updates: Updates,
+    /// The status answered to a request for the metadata of these items.
+    pub metadata_errors: HashMap<String, u16>,
+    /// How many times `changes.list` was asked for.
+    pub polls: usize,
 }
 
 /// How the mock answers the updates of file contents, all of which it carries out.
@@ -140,6 +144,8 @@ impl DriveState {
             downloads: Downloads::default(),
             updates: Updates::default(),
             my_drive: None,
+            metadata_errors: HashMap::new(),
+            polls: 0,
         }
     }
 
@@ -533,6 +539,12 @@ impl DriveMock {
         }
     }
 
+    /// Answer `status` to the requests for the metadata of `id`.
+    pub fn set_metadata_error(&self, id: String, status: u16) {
+        let mut st = self.state.lock().unwrap();
+        st.metadata_errors.insert(id, status);
+    }
+
     /// Count of `files.create` (multipart upload) calls observed so far.
     pub async fn upload_count(&self) -> usize {
         self.server
@@ -646,6 +658,9 @@ impl Respond for FileMetadataResponder {
     fn respond(&self, req: &Request) -> ResponseTemplate {
         let st = self.0.lock().unwrap();
         let id = st.real_id(last_path_segment(req.url.path()));
+        if let Some(status) = st.metadata_errors.get(&id) {
+            return ResponseTemplate::new(*status);
+        }
         match st.files.get(&id) {
             Some(f) => ResponseTemplate::new(200).set_body_json(file_to_value(f)),
             None => ResponseTemplate::new(404).set_body_json(json!({
@@ -892,7 +907,8 @@ impl Respond for ChangesListResponder {
             .find(|(k, _)| k == "pageToken")
             .and_then(|(_, v)| v.parse().ok())
             .unwrap_or(0);
-        let st = self.0.lock().unwrap();
+        let mut st = self.0.lock().unwrap();
+        st.polls += 1;
         let entries: Vec<Value> = st
             .change_log
             .iter()

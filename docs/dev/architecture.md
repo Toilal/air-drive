@@ -12,7 +12,7 @@ design, see [`../../CLAUDE.md`](../../CLAUDE.md).
             │                                                                   │
   local FS  │   watch (notify)  ──debounce──▶                                   │
   ─────────▶│                                  reconcile::continuous            │
-            │                                  (apply_local / apply_remote)     │
+            │                                  (apply_local / apply_batch)      │
   Drive API │   drive::changes  ──poll──────▶        │                          │
   ─────────▶│   (changes.list + pageToken)           ▼                          │
             │                                  pending_operation (SQLite)       │
@@ -41,7 +41,7 @@ completes inside systemd's stop timeout.
 | `daemon/`     | Orchestration: the event loop (`mod.rs`), the op dispatcher (`runtime.rs`), the renames on disk that keep what is at the destination (`moves.rs`), single-instance lock (`lock.rs`), the control socket (`pause.rs`: pause/resume + `status-path` per-file status + `subscribe` live-activity stream), per-file status derivation for the shell overlay (`file_status.rs`), in-flight op tracking (`in_flight.rs`). |
 | `drive/`      | Google Drive REST client: OAuth (`auth.rs`, plus the daemon's refresh-only provider in `refresh.rs`), HTTP plumbing (`http.rs`), `changes.list` polling (`changes.rs`), metadata helpers (`metadata.rs`), the id of the synced folder (`root.rs`). |
 | `engine/`     | The `SyncEngine` trait (`mod.rs`) and its implementations: `RcloneEngine` (`rclone.rs`), an HTTP-based engine (`http.rs`), rclone binary resolution (`rclone_path.rs`), verified auto-download (`rclone_download.rs`), staging dirs (`staging.rs`). |
-| `reconcile/`  | Turns events into operations: the one-shot initial pass (`mod.rs`), continuous `apply_local`/`apply_remote` (`continuous.rs`), conflict handling (`conflict.rs`), content fingerprinting (`fingerprint.rs`), native-doc shortcut files (`shortcut.rs`). |
+| `reconcile/`  | Turns events into operations: the one-shot initial pass (`mod.rs`), continuous `apply_local`/`apply_batch` (`continuous.rs`), conflict handling (`conflict.rs`), content fingerprinting (`fingerprint.rs`), native-doc shortcut files (`shortcut.rs`). |
 | `state/`      | SQLite persistence: schema + migrations (`schema.rs`), and typed accessors per table (`accounts.rs`, `mapping.rs`, `items.rs`, `ops.rs`, `cursor.rs`, `conflicts.rs`, `meta.rs`), what a local rename does to the rows (`renames.rs`), and what one made on Drive does to the item at its new path (`clashes.rs`). |
 | `trash.rs`    | Moves an item to the desktop trash (freedesktop.org Trash specification), and recognises a trash that sits inside the synced folder. |
 | `watch/`      | Local filesystem watcher (`notify`) and debouncer (`debounce.rs`).                              |
@@ -55,11 +55,13 @@ completes inside systemd's stop timeout.
 1. **Watcher** (`watch`) — receives `notify` events, debounces them, and emits
    `WatchEvent`s.
 2. **Change poller** (`drive::changes`) — polls Drive `changes.list` every
-   `remote_poll_interval` (clamped `[10, 60] s`) and emits `RemoteChange`s.
+   `remote_poll_interval` (clamped `[10, 60] s`) and emits a
+   `RemoteBatch` of changes for each poll.
 3. **Reconciler** (`reconcile::continuous`) — consumes both event streams,
    consults `sync_item` to suppress echoes, and writes rows into
-   `pending_operation`. It is stateless beyond the database; it never talks to
-   the engine.
+   `pending_operation`. It is stateless beyond the database, but for what was
+   applied of a batch that [comes again](sync-model.md#a-folder-drive-fails-on);
+   it never talks to the engine.
 4. **Dispatcher** (`daemon::runtime`) — pulls due rows from `pending_operation`
    and executes them via the `SyncEngine`. On success the row is deleted; on
    failure it applies exponential back-off (1 s → 60 s, ±20 % jitter, max 10

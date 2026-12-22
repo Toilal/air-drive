@@ -139,6 +139,16 @@ impl Error {
         self.is_transient() || matches!(self, Error::Oauth(_))
     }
 
+    /// Whether Drive tells that the item does not exist for this account, or may not be seen
+    /// by it. Any other error, a limit reached included, tells nothing about the item.
+    pub fn is_not_accessible(&self) -> bool {
+        match self {
+            Error::DriveHttp { status: 404, .. } => true,
+            Error::DriveHttp { status: 403, body } => !body.contains("LimitExceeded"),
+            _ => false,
+        }
+    }
+
     /// True for a Drive `403` whose body carries the `insufficientFilePermissions`
     /// reason: the authenticated user may not mutate this file (typically because
     /// they are not its owner — e.g. trying to trash a file merely shared with
@@ -180,6 +190,30 @@ mod tests {
         };
         assert!(!not_found.is_insufficient_permissions());
         assert!(!Error::Network("down".into()).is_insufficient_permissions());
+    }
+
+    #[test]
+    fn only_an_answer_about_the_item_tells_that_it_is_not_accessible() {
+        let http = |status: u16, reason: &str| Error::DriveHttp {
+            status,
+            body: format!(r#"{{"error":{{"errors":[{{"reason":"{reason}"}}]}}}}"#),
+        };
+        for (error, expected) in [
+            (http(404, "notFound"), true),
+            (http(403, "insufficientFilePermissions"), true),
+            (http(403, "userRateLimitExceeded"), false),
+            (http(403, "dailyLimitExceeded"), false),
+            (http(400, "badRequest"), false),
+            (http(408, ""), false),
+            (http(429, ""), false),
+            (http(503, ""), false),
+            (Error::Network("timeout".into()), false),
+            (Error::Oauth("revoked".into()), false),
+            (Error::Drive("response is not valid JSON".into()), false),
+            (Error::Io(std::io::Error::other("disk")), false),
+        ] {
+            assert_eq!(error.is_not_accessible(), expected, "{error:?}");
+        }
     }
 
     #[test]

@@ -11,9 +11,11 @@
 //! Descendant filtering walks the file's `parents` chain until it either hits the
 //! mapped root or exhausts the chain. The name and the parent of each folder come from
 //! a small in-memory cache, kept up to date by the changes themselves, or from one
-//! `files.get`. No change is read as long as the id of the mapped root is not known.
+//! `files.get`. No change is read as long as the id of the mapped root is not known. While
+//! Drive fails on a folder, the delta is read again at the next tick, and nothing of it is
+//! emitted until [`MAX_FAILED_POLLS`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,17 +24,22 @@ use tokio::sync::mpsc;
 use crate::drive::http::DriveHttp;
 use crate::drive::metadata;
 use crate::drive::root::RemoteRoot;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::cursor;
+use crate::state::items::{self, ItemKind};
 use crate::state::mapping::MappingId;
 use crate::state::unix_now;
+
+/// How many polls in a row Drive may fail on a folder before the changes that do not
+/// depend on it are emitted without the others.
+const MAX_FAILED_POLLS: u32 = 10;
 
 /// One Drive change that reached the daemon — emitted by the poller, consumed
 /// by `reconcile_remote`. `removed = true` means the file was **permanently
 /// deleted or access was lost** (`file` is `None`). A *trash* is NOT a removal:
 /// it surfaces as a normal change with `file` present and `file.trashed = true`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteChange {
     /// Drive file ID the change refers to.
     pub file_id: String,
@@ -67,6 +74,27 @@ struct CachedFolder {
     parent: Option<String>,
 }
 
+/// Where a changed file is.
+enum Place {
+    /// In the watched root, below these folders, outermost first.
+    Inside(Vec<FolderRef>),
+    Outside,
+    /// Drive fails on a folder above it.
+    Unknown,
+    /// Drive refuses the account, for this reason.
+    AccountRefused(String),
+}
+
+/// What the poller knows of the folders of the Drive.
+#[derive(Default)]
+struct Folders {
+    cache: HashMap<String, CachedFolder>,
+    /// Folders Drive failed on during the current poll.
+    failed: HashSet<String>,
+    /// Folders Drive failed on during the last poll, with the number of polls in a row.
+    failing: HashMap<String, u32>,
+}
+
 /// One fully-drained poll delta: the in-scope changes plus the
 /// `newStartPageToken` to persist *after* they are durably applied. The consumer
 /// owns cursor advancement so a failed apply re-fetches the batch next tick
@@ -76,14 +104,15 @@ struct CachedFolder {
 pub struct RemoteBatch {
     /// In-scope changes for this tick, in feed order.
     pub changes: Vec<RemoteChange>,
-    /// Cursor to persist once every change above has been applied.
-    pub new_token: String,
+    /// Cursor to persist once every change above has been applied. `None` when other
+    /// changes are held back: the cursor stays, and these come again with the next batch.
+    pub new_token: Option<String>,
 }
 
 /// Snapshot of a Drive file as returned by `changes.list`. Mirrors the relevant
 /// subset of [`crate::drive::metadata::DriveFileMeta`] plus the parents list
 /// (needed for descendant filtering).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileSnapshot {
     /// Drive file ID.
     pub id: String,
@@ -122,9 +151,9 @@ pub async fn run(
     interval: Duration,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    let mut folder_cache: HashMap<String, CachedFolder> = HashMap::new();
+    let mut known = Folders::default();
 
-    loop {
+    'poll: loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
@@ -146,19 +175,8 @@ pub async fn run(
         };
         let (root_id, changes, new_token) = match polled.await {
             Ok(v) => v,
-            Err(crate::error::Error::Oauth(msg)) => {
-                // OAuth refresh / 401 — persist the blocked flag so the
-                // status surface reports "re-link account" and stop polling
-                // until the user resolves it. The dispatcher follows the same
-                // code path on the next op attempt.
-                tracing::error!(error = %msg, "auth failure while polling Drive — daemon blocked");
-                let _ = crate::state::meta::set_blocked(
-                    db.connection(),
-                    crate::state::meta::BlockedKind::Auth,
-                    &msg,
-                    unix_now(),
-                )
-                .await;
+            Err(Error::Oauth(msg)) => {
+                block_on_auth(&db, &msg).await;
                 continue;
             }
             Err(e) => {
@@ -193,7 +211,7 @@ pub async fn run(
             .filter(FileSnapshot::is_folder)
         {
             let parent = folder.parents.into_iter().next();
-            folder_cache.insert(
+            known.cache.insert(
                 folder.id,
                 CachedFolder {
                     name: folder.name,
@@ -203,6 +221,8 @@ pub async fn run(
         }
 
         let mut batch: Vec<RemoteChange> = Vec::new();
+        let mut held: Vec<String> = Vec::new();
+        known.failed.clear();
         for c in changes {
             let file_id = c
                 .get("fileId")
@@ -237,9 +257,17 @@ pub async fn run(
                 // Always forward, the reconciler filters by sync_item lookup.
                 (None, Vec::new())
             } else if let Some(f) = &file {
-                let Some(folders) = folders_above(&http, f, root_id, &mut folder_cache).await
-                else {
-                    continue; // out of scope
+                let folders = match known.place(&http, f, root_id).await {
+                    Place::Inside(folders) => folders,
+                    Place::Outside => continue,
+                    Place::Unknown => {
+                        held.push(file_id);
+                        continue;
+                    }
+                    Place::AccountRefused(msg) => {
+                        block_on_auth(&db, &msg).await;
+                        continue 'poll;
+                    }
                 };
                 let Some(rel) = path_in(&folders, &f.name) else {
                     continue;
@@ -257,6 +285,19 @@ pub async fn run(
                 folders,
             });
         }
+
+        if !known.settle_failures() {
+            continue;
+        }
+        let new_token = if held.is_empty() {
+            Some(new_token)
+        } else {
+            if let Err(e) = hold_deletions_above(&db, &held, &mut batch).await {
+                tracing::warn!(error = %e, "failed to look up the items held back, will retry next tick");
+                continue;
+            }
+            None
+        };
 
         // Hand the whole tick to the consumer, which advances the cursor only
         // after every change is applied. The cursor is NOT persisted here, so a
@@ -321,47 +362,123 @@ async fn fetch_changes_since(
     }
 }
 
-/// Walk `file`'s parent chain (one `files.get` per hop not cached) until we either
-/// reach `root_id` (file is in scope) or exhaust the chain (out of scope). Returns the
-/// folders between the root and the file, outermost first, when in scope.
-async fn folders_above(
-    http: &DriveHttp,
-    file: &FileSnapshot,
-    root_id: &str,
-    cache: &mut HashMap<String, CachedFolder>,
-) -> Option<Vec<FolderRef>> {
-    let mut chain: Vec<FolderRef> = Vec::new();
-    let mut current_id = file.parents.first()?.clone();
-    while current_id != root_id {
-        if chain.iter().any(|f| f.id == current_id) {
-            return None;
-        }
-        let folder = match cache.get(&current_id) {
-            Some(cached) => cached.clone(),
-            None => {
-                let raw = metadata::get_file_raw(http, &current_id, "id,name,parents")
-                    .await
-                    .ok()?;
-                let fetched = CachedFolder {
-                    name: raw.get("name").and_then(|v| v.as_str())?.to_owned(),
-                    parent: raw
-                        .pointer("/parents/0")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned),
-                };
-                cache.insert(current_id.clone(), fetched.clone());
-                fetched
+/// The account is refused: persist the blocked flag so that the status surface reports
+/// "re-link account".
+async fn block_on_auth(db: &Db, msg: &str) {
+    tracing::error!(error = %msg, "auth failure while polling Drive — daemon blocked");
+    let _ = crate::state::meta::set_blocked(
+        db.connection(),
+        crate::state::meta::BlockedKind::Auth,
+        msg,
+        unix_now(),
+    )
+    .await;
+}
+
+impl Folders {
+    /// Walk `file`'s parent chain (one `files.get` per hop not cached) until we either
+    /// reach `root_id` or exhaust the chain. A folder that is not accessible is the end of
+    /// the chain; any other failure tells nothing.
+    async fn place(&mut self, http: &DriveHttp, file: &FileSnapshot, root_id: &str) -> Place {
+        let mut chain: Vec<FolderRef> = Vec::new();
+        let mut parent = file.parents.first().cloned();
+        while let Some(id) = parent {
+            if id == root_id {
+                chain.reverse();
+                return Place::Inside(chain);
             }
-        };
-        chain.push(FolderRef {
-            id: current_id,
-            name: folder.name,
-        });
-        // Walked off the top without hitting `root_id` → out of scope.
-        current_id = folder.parent?;
+            if chain.iter().any(|f| f.id == id) {
+                return Place::Outside;
+            }
+            if self.failed.contains(&id) {
+                return Place::Unknown;
+            }
+            let folder = match self.cache.get(&id) {
+                Some(cached) => cached.clone(),
+                None => match fetch_folder(http, &id).await {
+                    Ok(fetched) => {
+                        self.cache.insert(id.clone(), fetched.clone());
+                        fetched
+                    }
+                    Err(Error::Oauth(msg)) => return Place::AccountRefused(msg),
+                    Err(e) if e.is_not_accessible() => return Place::Outside,
+                    Err(e) => {
+                        tracing::warn!(folder = %id, error = %e, "Drive fails on a folder above a change");
+                        self.failed.insert(id);
+                        return Place::Unknown;
+                    }
+                },
+            };
+            chain.push(FolderRef {
+                id,
+                name: folder.name,
+            });
+            parent = folder.parent;
+        }
+        Place::Outside
     }
-    chain.reverse();
-    Some(chain)
+
+    /// Count the poll for the folders Drive failed on. Whether the changes that do not
+    /// depend on them may be emitted.
+    fn settle_failures(&mut self) -> bool {
+        self.failing = self
+            .failed
+            .drain()
+            .map(|id| {
+                let polls = self.failing.get(&id).map_or(1, |n| n + 1);
+                (id, polls)
+            })
+            .collect();
+        self.failing.values().all(|n| *n >= MAX_FAILED_POLLS)
+    }
+}
+
+/// Asked once: the poll itself is tried again, and what it read must not get old meanwhile.
+async fn fetch_folder(http: &DriveHttp, id: &str) -> Result<CachedFolder> {
+    let raw = http
+        .get_json_once(&format!("files/{id}"), &[("fields", "id,name,parents")])
+        .await?;
+    let Some(name) = raw.get("name").and_then(|v| v.as_str()) else {
+        return Err(Error::Drive(format!("folder {id} has no name")));
+    };
+    Ok(CachedFolder {
+        name: name.to_owned(),
+        parent: raw
+            .pointer("/parents/0")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+    })
+}
+
+/// Take out of `batch` the deletion of each folder that contains an item of `held` here:
+/// the item may have been moved out of it, and would be deleted along.
+async fn hold_deletions_above(
+    db: &Db,
+    held: &[String],
+    batch: &mut Vec<RemoteChange>,
+) -> Result<()> {
+    let mut paths = Vec::new();
+    for id in held {
+        if let Some(item) = items::get_by_remote_id(db.connection(), id).await? {
+            paths.push(item.relative_path);
+        }
+    }
+    let mut kept = Vec::with_capacity(batch.len());
+    for change in batch.drain(..) {
+        let deleted = change.removed || change.file.as_ref().is_some_and(|f| f.trashed);
+        if deleted
+            && let Some(row) = items::get_by_remote_id(db.connection(), &change.file_id).await?
+            && row.kind == ItemKind::Dir
+        {
+            let below = format!("{}/", row.relative_path);
+            if paths.iter().any(|p| p.starts_with(&below)) {
+                continue;
+            }
+        }
+        kept.push(change);
+    }
+    *batch = kept;
+    Ok(())
 }
 
 /// The path of an item called `name` in `folders`. `None` when a name, which anyone
@@ -424,14 +541,24 @@ fn parse_snapshot(v: &serde_json::Value) -> Option<FileSnapshot> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     use super::*;
+    use crate::daemon::in_flight::InFlightOps;
+    use crate::drive::auth::StaticToken;
+    use crate::reconcile::continuous::{self, Applied};
+    use crate::state::items::{ItemState, NewSyncItem};
+    use crate::state::ops::{self, Operation};
+    use crate::state::{accounts, mapping};
 
     #[tokio::test]
     async fn fetch_changes_since_follows_next_page_token() {
-        use crate::drive::auth::StaticToken;
-        use wiremock::matchers::{method, query_param};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
         let server = MockServer::start().await;
         // Page 1 (pageToken=start): one change + a nextPageToken, NO newStartPageToken.
         Mock::given(method("GET"))
@@ -471,12 +598,6 @@ mod tests {
 
     #[tokio::test]
     async fn no_change_is_read_until_drive_gives_the_id_of_my_drive() {
-        use wiremock::matchers::path;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        use crate::drive::auth::StaticToken;
-        use crate::state::{accounts, mapping};
-
         let tmp = tempfile::tempdir().unwrap();
         let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
         let conn = db.connection();
@@ -539,6 +660,312 @@ mod tests {
         );
         let mapped = mapping::get_single(conn).await.unwrap().unwrap();
         assert_eq!(mapped.remote_folder_id, "my-drive");
+    }
+
+    /// A Drive polled by [`run`], whose batches are applied as the daemon does.
+    struct Polled {
+        _tmp: tempfile::TempDir,
+        db: Db,
+        mapping_id: MappingId,
+        drive: Arc<Mutex<FakeDrive>>,
+        batches: mpsc::Receiver<RemoteBatch>,
+        applied: Applied,
+        cancel: CancellationToken,
+        _server: MockServer,
+    }
+
+    #[derive(Default)]
+    struct FakeDrive {
+        /// The entries of `changes.list` since the token `start`.
+        changes: Vec<Value>,
+        /// What is answered for the folders reported by no change.
+        folders: HashMap<String, ResponseTemplate>,
+        polls: usize,
+    }
+
+    impl FakeDrive {
+        fn answer(&mut self, req: &wiremock::Request) -> ResponseTemplate {
+            let id = req.url.path().rsplit('/').next().unwrap();
+            if id == "changes" {
+                self.polls += 1;
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "newStartPageToken": "end",
+                    "changes": self.changes,
+                }));
+            }
+            self.folders[id].clone()
+        }
+    }
+
+    fn live(id: &str, parent: &str, mime: &str) -> Value {
+        json!({ "fileId": id, "removed": false, "file": {
+            "id": id, "name": id, "mimeType": mime, "size": "1", "md5Checksum": "m",
+            "parents": [parent],
+        }})
+    }
+
+    fn trashed(id: &str) -> Value {
+        let mut change = live(id, "top", metadata::FOLDER_MIME);
+        change["file"]["trashed"] = json!(true);
+        change
+    }
+
+    impl Polled {
+        /// `synced` are the items already here, as `(id, path, kind)`.
+        async fn start(
+            changes: Vec<Value>,
+            folders: &[(&str, ResponseTemplate)],
+            synced: &[(&str, &str, ItemKind)],
+        ) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+            let conn = db.connection();
+            let account = accounts::upsert(conn, "a@x", 1).await.unwrap();
+            let mapping_id = mapping::upsert(conn, account, "/x", "top", None, None, 1)
+                .await
+                .unwrap();
+            cursor::set(conn, mapping_id, "start", 1).await.unwrap();
+            for (id, path, kind) in synced {
+                let item = NewSyncItem {
+                    mapping_id,
+                    relative_path: (*path).to_owned(),
+                    kind: *kind,
+                    remote_id: Some((*id).to_owned()),
+                    size: Some(1),
+                    md5: Some("m".to_owned()),
+                    local_inode: None,
+                    last_synced_at: 1,
+                    state: ItemState::Synced,
+                };
+                items::insert(conn, &item).await.unwrap();
+            }
+
+            let drive = Arc::new(Mutex::new(FakeDrive {
+                changes,
+                folders: folders
+                    .iter()
+                    .map(|(f, a)| ((*f).into(), a.clone()))
+                    .collect(),
+                polls: 0,
+            }));
+            let server = MockServer::start().await;
+            let answering = drive.clone();
+            Mock::given(method("GET"))
+                .respond_with(move |req: &wiremock::Request| answering.lock().unwrap().answer(req))
+                .mount(&server)
+                .await;
+            let token = Arc::new(StaticToken::new("t"));
+            let http = DriveHttp::with_bases(token, server.uri(), server.uri()).unwrap();
+            let (tx, batches) = mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            tokio::spawn(run(
+                http,
+                db.clone(),
+                mapping_id,
+                Arc::new(RemoteRoot::new("top".to_owned())),
+                tx,
+                Duration::from_millis(1),
+                cancel.clone(),
+            ));
+            Self {
+                _tmp: tmp,
+                db,
+                mapping_id,
+                drive,
+                batches,
+                applied: Applied::default(),
+                cancel,
+                _server: server,
+            }
+        }
+
+        /// Drive answers for the folder from now on.
+        fn answer_for(&self, id: &str) {
+            let folder = json!({ "id": id, "name": id, "parents": ["top"] });
+            let answer = ResponseTemplate::new(200).set_body_json(folder);
+            let mut drive = self.drive.lock().unwrap();
+            drive.folders.insert(id.to_owned(), answer);
+        }
+
+        fn polls(&self) -> usize {
+            self.drive.lock().unwrap().polls
+        }
+
+        /// Apply the next batch. Returns the ids of its changes, and whether others are held.
+        async fn apply_next(&mut self) -> (Vec<String>, bool) {
+            let batch = tokio::time::timeout(Duration::from_secs(20), self.batches.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let ids = batch.changes.iter().map(|c| c.file_id.clone()).collect();
+            let is_held = batch.new_token.is_none();
+            let root = Path::new("/nonexistent");
+            let in_flight = InFlightOps::new();
+            continuous::apply_batch(
+                batch,
+                &mut self.applied,
+                &self.db,
+                self.mapping_id,
+                root,
+                &in_flight,
+            )
+            .await;
+            (ids, is_held)
+        }
+
+        /// Apply the batches until nothing is held. Returns the ids of the last one.
+        async fn apply_until_complete(&mut self) -> Vec<String> {
+            loop {
+                let (ids, is_held) = self.apply_next().await;
+                if !is_held {
+                    return ids;
+                }
+            }
+        }
+
+        async fn cursor(&self) -> String {
+            let token = cursor::get(self.db.connection(), self.mapping_id).await;
+            token.unwrap().unwrap()
+        }
+
+        async fn queued(&self, op: Operation) -> i64 {
+            let counts = ops::count_by_op(self.db.connection()).await.unwrap();
+            counts.get(&op).copied().unwrap_or(0)
+        }
+    }
+
+    impl Drop for Polled {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_drive_keeps_failing_on_holds_the_other_changes_for_ten_polls_only() {
+        let changes = vec![
+            live("in-broken", "broken", "text/plain"),
+            live("other", "top", "text/plain"),
+        ];
+        let mut p = Polled::start(changes, &[("broken", ResponseTemplate::new(503))], &[]).await;
+
+        assert_eq!(p.apply_next().await, (vec!["other".to_owned()], true));
+        assert!(p.polls() >= 10, "{} polls", p.polls());
+        for _ in 0..3 {
+            assert_eq!(p.apply_next().await, (vec!["other".to_owned()], true));
+        }
+        assert_eq!(p.queued(Operation::Download).await, 1);
+        assert_eq!(p.cursor().await, "start");
+
+        p.answer_for("broken");
+        assert_eq!(p.apply_until_complete().await, ["in-broken", "other"]);
+        assert_eq!(p.cursor().await, "end");
+        let row = items::get_by_remote_id(p.db.connection(), "in-broken").await;
+        assert_eq!(row.unwrap().unwrap().relative_path, "broken/in-broken");
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_about_the_folder_tells_that_a_change_is_out_of_scope() {
+        let limit = json!({ "error": { "errors": [{ "reason": "dailyLimitExceeded" }] } });
+        for (answer, is_held) in [
+            (ResponseTemplate::new(404), false),
+            (ResponseTemplate::new(403), false),
+            (ResponseTemplate::new(403).set_body_json(limit), true),
+            (ResponseTemplate::new(408), true),
+            (ResponseTemplate::new(503), true),
+            (ResponseTemplate::new(200).set_body_string("<html>"), true),
+            (ResponseTemplate::new(200).set_body_json(json!({})), true),
+        ] {
+            let case = format!("{answer:?}");
+            let changes = vec![live("in-folder", "folder", "text/plain")];
+            let mut p = Polled::start(changes, &[("folder", answer)], &[]).await;
+            assert_eq!(p.apply_next().await, (vec![], is_held), "{case}");
+            if is_held {
+                p.answer_for("folder");
+                assert_eq!(p.apply_until_complete().await, ["in-folder"], "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_made_while_others_are_held_is_applied() {
+        let held = live("in-broken", "broken", "text/plain");
+        let mut other = live("other", "top", "text/plain");
+        let mut p = Polled::start(
+            vec![held.clone(), other.clone()],
+            &[("broken", ResponseTemplate::new(503))],
+            &[],
+        )
+        .await;
+        p.apply_next().await;
+
+        other["file"]["md5Checksum"] = json!("m2");
+        p.drive.lock().unwrap().changes = vec![held, other];
+        for _ in 0..4 {
+            p.apply_next().await;
+        }
+        assert_eq!(p.queued(Operation::Download).await, 2);
+    }
+
+    #[tokio::test]
+    async fn an_error_of_the_database_while_changes_are_held_does_not_stop_the_polls() {
+        let changes = vec![live("in-broken", "broken", "text/plain")];
+        let broken = ResponseTemplate::new(503);
+        let mut p = Polled::start(changes, &[("broken", broken)], &[]).await;
+        let execute = |sql: &'static str| {
+            let conn = p.db.connection().clone();
+            async move { conn.call(move |c| Ok(c.execute_batch(sql)?)).await.unwrap() }
+        };
+        execute("ALTER TABLE sync_item RENAME TO broken_item").await;
+        let failing = async {
+            while p.polls() < MAX_FAILED_POLLS as usize + 3 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let polled = tokio::time::timeout(Duration::from_secs(20), failing).await;
+        assert!(polled.is_ok(), "{} polls", p.polls());
+        execute("ALTER TABLE broken_item RENAME TO sync_item").await;
+        assert_eq!(p.apply_next().await, (vec![], true));
+    }
+
+    #[test]
+    fn a_folder_that_answers_in_between_is_counted_from_the_start_again() {
+        let mut known = Folders::default();
+        let mut poll = |fails: bool| {
+            if fails {
+                known.failed.insert("f".to_owned());
+            }
+            known.settle_failures()
+        };
+        for _ in 0..MAX_FAILED_POLLS - 1 {
+            assert!(!poll(true));
+        }
+        assert!(poll(false));
+        for _ in 0..MAX_FAILED_POLLS - 1 {
+            assert!(!poll(true));
+        }
+        assert!(poll(true));
+    }
+
+    /// What was moved out of the deleted folder would be deleted along here.
+    #[tokio::test]
+    async fn the_deletion_of_a_folder_waits_for_what_was_moved_out_of_it() {
+        let changes = vec![
+            live("moved", "broken", metadata::FOLDER_MIME),
+            trashed("old"),
+            trashed("unrelated"),
+        ];
+        let synced = [
+            ("old", "old", ItemKind::Dir),
+            ("moved", "old/moved", ItemKind::Dir),
+            ("unrelated", "old2", ItemKind::Dir),
+        ];
+        let mut p =
+            Polled::start(changes, &[("broken", ResponseTemplate::new(503))], &synced).await;
+
+        assert_eq!(p.apply_next().await, (vec!["unrelated".to_owned()], true));
+        p.answer_for("broken");
+        let all = p.apply_until_complete().await;
+        assert_eq!(all, ["moved", "old", "unrelated"]);
     }
 
     #[test]
