@@ -11,15 +11,17 @@
 //! Descendant filtering walks the file's `parents` chain until it either hits the
 //! mapped root or exhausts the chain. The name and the parent of each folder come from
 //! a small in-memory cache, kept up to date by the changes themselves, or from one
-//! `files.get`.
+//! `files.get`. No change is read as long as the id of the mapped root is not known.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 
 use crate::drive::http::DriveHttp;
 use crate::drive::metadata;
+use crate::drive::root::RemoteRoot;
 use crate::error::Result;
 use crate::state::Db;
 use crate::state::cursor;
@@ -115,7 +117,7 @@ pub async fn run(
     http: DriveHttp,
     db: Db,
     mapping_id: MappingId,
-    root_id: String,
+    root: Arc<RemoteRoot>,
     tx: mpsc::Sender<RemoteBatch>,
     interval: Duration,
     cancel: tokio_util::sync::CancellationToken,
@@ -137,14 +139,19 @@ pub async fn run(
         // Drain every page of the delta in this tick. `newStartPageToken` only
         // appears on the LAST page; a multi-page burst that stopped after one
         // page would re-fetch the same first page forever and never advance.
-        let (changes, new_token) = match fetch_changes_since(&http, &token).await {
+        let polled = async {
+            let root_id = root.id(&http, &db).await?;
+            let (changes, new_token) = fetch_changes_since(&http, &token).await?;
+            Ok((root_id, changes, new_token))
+        };
+        let (root_id, changes, new_token) = match polled.await {
             Ok(v) => v,
             Err(crate::error::Error::Oauth(msg)) => {
                 // OAuth refresh / 401 — persist the blocked flag so the
                 // status surface reports "re-link account" and stop polling
                 // until the user resolves it. The dispatcher follows the same
                 // code path on the next op attempt.
-                tracing::error!(error = %msg, "auth failure on changes.list — daemon blocked");
+                tracing::error!(error = %msg, "auth failure while polling Drive — daemon blocked");
                 let _ = crate::state::meta::set_blocked(
                     db.connection(),
                     crate::state::meta::BlockedKind::Auth,
@@ -161,7 +168,7 @@ pub async fn run(
                 // state as a *recoverable* `transient` block so `status` shows
                 // "Drive unreachable" rather than a silent stall. The next
                 // successful tick clears it.
-                tracing::warn!(error = %e, "changes.list failed; marking transient block, will retry next tick");
+                tracing::warn!(error = %e, "poll of Drive failed; marking transient block, will retry next tick");
                 let _ =
                     crate::state::meta::set_transient(db.connection(), &e.to_string(), unix_now())
                         .await;
@@ -230,7 +237,7 @@ pub async fn run(
                 // Always forward, the reconciler filters by sync_item lookup.
                 (None, Vec::new())
             } else if let Some(f) = &file {
-                let Some(folders) = folders_above(&http, f, &root_id, &mut folder_cache).await
+                let Some(folders) = folders_above(&http, f, root_id, &mut folder_cache).await
                 else {
                     continue; // out of scope
                 };
@@ -421,8 +428,6 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_changes_since_follows_next_page_token() {
-        use std::sync::Arc;
-
         use crate::drive::auth::StaticToken;
         use wiremock::matchers::{method, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -462,6 +467,78 @@ mod tests {
             new_token, "final",
             "cursor must be the last page's newStartPageToken"
         );
+    }
+
+    #[tokio::test]
+    async fn no_change_is_read_until_drive_gives_the_id_of_my_drive() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::drive::auth::StaticToken;
+        use crate::state::{accounts, mapping};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let alias = metadata::ROOT_PLACEHOLDER;
+        let mapping_id = mapping::upsert(conn, account, "/l", alias, None, None, 1)
+            .await
+            .unwrap();
+        cursor::set(conn, mapping_id, "1", 1).await.unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(path("/files/root"))
+            .respond_with(ResponseTemplate::new(400))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/files/root"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "my-drive", "name": "My Drive", "mimeType": metadata::FOLDER_MIME,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(path("/changes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "newStartPageToken": "2",
+                "changes": [{
+                    "fileId": "a",
+                    "file": { "id": "a", "name": "a.txt", "parents": ["my-drive"] },
+                }],
+            })))
+            .mount(&server)
+            .await;
+
+        let http =
+            DriveHttp::with_bases(Arc::new(StaticToken::new("t")), server.uri(), server.uri())
+                .unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let poller = tokio::spawn(run(
+            http,
+            db.clone(),
+            mapping_id,
+            Arc::new(RemoteRoot::new(alias.to_owned())),
+            tx,
+            Duration::from_millis(10),
+            cancel.clone(),
+        ));
+        let batch = rx.recv().await.unwrap();
+        cancel.cancel();
+        drop(rx);
+        poller.await.unwrap().unwrap();
+
+        let paths: Vec<_> = batch.changes.iter().map(|c| &c.relative_path).collect();
+        assert_eq!(paths, [&Some("a.txt".to_owned())]);
+        let requests = server.received_requests().await.unwrap();
+        let first: Vec<_> = requests.iter().take(4).map(|r| r.url.path()).collect();
+        assert_eq!(
+            first,
+            ["/files/root", "/files/root", "/files/root", "/changes"]
+        );
+        let mapped = mapping::get_single(conn).await.unwrap().unwrap();
+        assert_eq!(mapped.remote_folder_id, "my-drive");
     }
 
     #[test]

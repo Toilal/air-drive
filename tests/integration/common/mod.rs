@@ -96,6 +96,8 @@ pub struct DriveState {
     /// `changes.list` can replay them. The cursor (page token) indexes into this list.
     pub change_log: Vec<ChangeEntry>,
     pub downloads: Downloads,
+    /// The folder Drive's alias `root` stands for.
+    pub my_drive: Option<String>,
 }
 
 /// How the mock answers the downloads of file contents.
@@ -124,6 +126,15 @@ impl DriveState {
             next_token: 1,
             change_log: Vec::new(),
             downloads: Downloads::default(),
+            my_drive: None,
+        }
+    }
+
+    /// The id a request means by `id`, which can be Drive's alias `root`.
+    fn real_id(&self, id: String) -> String {
+        match &self.my_drive {
+            Some(my_drive) if id == "root" => my_drive.clone(),
+            _ => id,
         }
     }
 
@@ -603,7 +614,7 @@ impl Respond for FilesListResponder {
             .map(|(_, v)| v.into_owned())
             .unwrap_or_default();
         let st = self.0.lock().unwrap();
-        let parent = parse_parent_clause(&q);
+        let parent = parse_parent_clause(&q).map(|id| st.real_id(id));
         let files: Vec<Value> = match parent {
             Some(pid) => st
                 .children_of(&pid)
@@ -620,8 +631,8 @@ impl Respond for FilesListResponder {
 struct FileMetadataResponder(Arc<Mutex<DriveState>>);
 impl Respond for FileMetadataResponder {
     fn respond(&self, req: &Request) -> ResponseTemplate {
-        let id = last_path_segment(req.url.path());
         let st = self.0.lock().unwrap();
+        let id = st.real_id(last_path_segment(req.url.path()));
         match st.files.get(&id) {
             Some(f) => ResponseTemplate::new(200).set_body_json(file_to_value(f)),
             None => ResponseTemplate::new(404).set_body_json(json!({
@@ -680,6 +691,7 @@ impl Respond for MultipartUploadResponder {
             .and_then(|a| a.first())
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let parent = parent.map(|id| st.real_id(id));
         let id = st.record_upload(parent, name, mime, content);
         let f = st.files.get(&id).cloned().expect("just inserted");
         ResponseTemplate::new(200).set_body_json(file_to_value(&f))
@@ -710,6 +722,7 @@ impl Respond for FilesCreateResponder {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let mut st = self.0.lock().unwrap();
+        let parent = parent.map(|id| st.real_id(id));
         let id = if mime == "application/vnd.google-apps.folder" {
             st.insert_folder(parent.as_deref(), &name)
         } else {
@@ -747,8 +760,13 @@ impl Respond for FilePatchResponder {
         let id = last_path_segment(req.url.path());
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
         let mut st = self.0.lock().unwrap();
-        let new_parent = req.url.query_pairs().find(|(k, _)| k == "addParents");
-        if new_parent.is_some_and(|(_, parent)| st.is_in(&parent, &id)) {
+        let new_parent = req
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "addParents")
+            .and_then(|(_, parents)| parents.split(',').next().map(str::to_owned))
+            .map(|parent| st.real_id(parent));
+        if new_parent.as_ref().is_some_and(|p| st.is_in(p, &id)) {
             return ResponseTemplate::new(403);
         }
         let Some(f) = st.files.get_mut(&id) else {
@@ -777,11 +795,9 @@ impl Respond for FilePatchResponder {
             f.trashed = trashed;
         }
         // `addParents` / `removeParents` come as query params, comma-separated.
-        let has_add_parents = req.url.query_pairs().any(|(k, _)| k == "addParents");
-        if let Some((_, parents)) = req.url.query_pairs().find(|(k, _)| k == "addParents") {
-            if let Some(p) = parents.split(',').next() {
-                f.parent_id = Some(p.to_owned());
-            }
+        let has_add_parents = new_parent.is_some();
+        if has_add_parents {
+            f.parent_id = new_parent;
         }
         // A *pure* `removeParents` (no `addParents`) is "Remove from My Drive":
         // clear the parent, unlinking the file (the mock tracks a single

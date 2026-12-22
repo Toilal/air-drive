@@ -77,10 +77,11 @@ pub async fn run(
         tracing::error!("no linked account — run `air-drive link` first");
         return Ok(ExitCode::GenericError);
     };
-    let remote_name = metadata::get_file(&http, &remote_id)
-        .await
-        .ok()
-        .map(|m| m.name);
+    // Drive also gives the real id of "My Drive", which is resolved to its alias.
+    let (remote_id, remote_name) = match metadata::get_file(&http, &remote_id).await {
+        Ok(folder) => (folder.id, Some(folder.name)),
+        Err(_) => (remote_id, None),
+    };
     persist_mapping(
         &db,
         account.id,

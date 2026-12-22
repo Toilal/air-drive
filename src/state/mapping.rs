@@ -77,16 +77,19 @@ pub async fn upsert(
     .map_err(Into::into)
 }
 
-/// Update only the `remote_folder_id` of the singleton mapping. Used after the
-/// daemon recreates a missing remote root and needs to persist the new Drive
-/// ID without touching the other fields (especially `remote_folder_spec`,
-/// which is the source of truth for future re-resolutions).
-pub async fn update_remote_folder_id(conn: &Connection, new_id: &str) -> Result<()> {
+/// Update only the `remote_folder_id` of the singleton mapping, from `old_id`. Used
+/// after the daemon recreates a missing remote root, or learns the Drive ID of "My
+/// Drive", without touching the other fields (especially `remote_folder_spec`, which is
+/// the source of truth for future re-resolutions). Does nothing when `air-drive map`
+/// has pointed the mapping at another folder meanwhile.
+pub async fn update_remote_folder_id(conn: &Connection, old_id: &str, new_id: &str) -> Result<()> {
+    let old_id = old_id.to_owned();
     let new_id = new_id.to_owned();
     conn.call(move |c| {
         c.execute(
-            "UPDATE folder_mapping SET remote_folder_id = ?1 WHERE id = 1",
-            params![new_id],
+            "UPDATE folder_mapping SET remote_folder_id = ?1
+             WHERE id = 1 AND remote_folder_id = ?2",
+            params![new_id, old_id],
         )?;
         Ok(())
     })
@@ -202,9 +205,11 @@ mod tests {
         .await
         .unwrap();
 
-        update_remote_folder_id(db.connection(), "new-id")
-            .await
-            .unwrap();
+        for (old_id, new_id) in [("old-id", "new-id"), ("old-id", "late-id")] {
+            update_remote_folder_id(db.connection(), old_id, new_id)
+                .await
+                .unwrap();
+        }
 
         let m = get_single(db.connection()).await.unwrap().unwrap();
         assert_eq!(m.remote_folder_id, "new-id");

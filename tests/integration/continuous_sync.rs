@@ -23,6 +23,8 @@ use common::{
 const T_LOCAL_TO_REMOTE: Duration = Duration::from_secs(15);
 const T_REMOTE_TO_LOCAL: Duration = Duration::from_secs(60);
 const T_RECOVERY: Duration = Duration::from_secs(60);
+/// The retries of the start, then those of the first poll.
+const T_OFFLINE_START: Duration = Duration::from_secs(120);
 
 /// Longer than a deletion reported late (1 s) takes to be debounced and executed.
 const SETTLE: Duration = Duration::from_secs(3);
@@ -4573,6 +4575,96 @@ async fn us2_18_files_that_swap_their_names_on_drive_are_both_kept() {
         assert_eq!(contents, [of("a.txt", b"v0"), of("b.txt", content)]);
         s.stop().await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// "My Drive" itself is synced: Drive has an alias for its id, `root`
+// ---------------------------------------------------------------------------
+
+impl Synced {
+    /// `(remote_folder_id, blocked_kind)`.
+    fn stored_root_and_block(&self) -> (String, Option<String>) {
+        with_state_db(&self.fx, |c| {
+            c.query_row(
+                "SELECT remote_folder_id, blocked_kind FROM folder_mapping, state_meta",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap()
+    }
+
+    fn map_by_alias(&self) {
+        with_state_db(&self.fx, |c| {
+            c.execute("UPDATE folder_mapping SET remote_folder_id = 'root'", [])
+        })
+        .unwrap();
+    }
+
+    /// Start again with Drive unreachable, until a poll has failed. Once Drive is back,
+    /// changes go both ways.
+    async fn syncs_after_an_offline_start(mut self) {
+        self.mock.fail_next_n(usize::MAX);
+        self.run().await;
+        let is_unreachable = wait_until(T_OFFLINE_START, || async {
+            self.stored_root_and_block().1.as_deref() == Some("transient")
+        });
+        assert!(is_unreachable.await);
+        self.rename("b.txt", "c.txt");
+        self.mock.lift_failures();
+        self.edit_on_drive("a.txt", b"v1");
+        let is_downloaded = wait_until(T_REMOTE_TO_LOCAL, || async {
+            std::fs::read(self.local("a.txt")).unwrap() == b"v1"
+        });
+        assert!(is_downloaded.await, "a.txt should be downloaded");
+        assert_eq!(self.stored_root_and_block().0, self.root_id);
+        let is_renamed = wait_until(T_REMOTE_TO_LOCAL, || async {
+            self.remote() == self.expect(&[("a.txt", "a.txt", false), ("b.txt", "c.txt", false)])
+        });
+        assert!(is_renamed.await, "{:?}", self.remote());
+        let requests = self.mock.server.received_requests().await.unwrap();
+        let moved = |r: &wiremock::Request| r.url.query().unwrap_or_default().contains("Parents=");
+        assert!(!requests.iter().any(moved), "c.txt stays in its folder");
+        self.stop().await;
+    }
+}
+
+async fn synced_my_drive_stopped() -> Synced {
+    let mut s = Synced::start(&["a.txt", "b.txt"]).await;
+    s.mock.state.lock().unwrap().my_drive = Some(s.root_id.clone());
+    s.wait_first_poll().await;
+    s.stop().await;
+    s
+}
+
+#[tokio::test]
+async fn us2_20_my_drive_is_synced_after_an_offline_start() {
+    let s = synced_my_drive_stopped().await;
+    let out = common::air_drive_cmd(&s.fx, &s.mock)
+        .arg("map")
+        .arg(&s.fx.local_dir)
+        .arg("path:My Drive")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(s.stored_root_and_block().0, s.root_id);
+    s.syncs_after_an_offline_start().await;
+}
+
+#[tokio::test]
+async fn us2_20_my_drive_mapped_by_its_alias_is_synced_after_an_offline_start() {
+    let s = synced_my_drive_stopped().await;
+    s.map_by_alias();
+    s.syncs_after_an_offline_start().await;
+}
+
+#[tokio::test]
+async fn us2_20_a_start_replaces_the_alias_of_my_drive() {
+    let mut s = synced_my_drive_stopped().await;
+    s.map_by_alias();
+    s.run().await;
+    assert_eq!(s.stored_root_and_block().0, s.root_id);
+    s.stop().await;
 }
 
 // ---------------------------------------------------------------------------

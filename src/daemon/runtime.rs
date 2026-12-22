@@ -30,6 +30,7 @@ use crate::daemon::in_flight::InFlightOps;
 use crate::daemon::moves;
 use crate::daemon::pause::PauseState;
 use crate::drive::http::DriveHttp;
+use crate::drive::root::RemoteRoot;
 use crate::engine::staging::{FileState, Staged, is_there};
 use crate::engine::{RemoteFile, SyncEngine};
 use crate::error::{Error, Result};
@@ -73,7 +74,7 @@ pub async fn run(
     engine: Arc<dyn SyncEngine>,
     http: DriveHttp,
     local_root: PathBuf,
-    remote_root_id: String,
+    remote_root: Arc<RemoteRoot>,
     wake: Arc<Notify>,
     cancel: CancellationToken,
     in_flight: InFlightOps,
@@ -149,7 +150,7 @@ pub async fn run(
                 &engine,
                 &http,
                 &local_root,
-                &remote_root_id,
+                &remote_root,
                 &in_flight,
                 local_deletes,
                 symlinks,
@@ -493,7 +494,7 @@ async fn execute(
     engine: &Arc<dyn SyncEngine>,
     http: &DriveHttp,
     local_root: &Path,
-    remote_root_id: &str,
+    remote_root: &RemoteRoot,
     in_flight: &InFlightOps,
     local_deletes: LocalDeleteMode,
     symlinks: SymlinkPolicy,
@@ -578,7 +579,7 @@ async fn execute(
                         db,
                         item.mapping_id,
                         local_root,
-                        remote_root_id,
+                        remote_root,
                         parent_rel,
                     )
                     .await?;
@@ -728,7 +729,7 @@ async fn execute(
                 db,
                 item.mapping_id,
                 local_root,
-                remote_root_id,
+                remote_root,
                 &item.relative_path,
             )
             .await?;
@@ -775,7 +776,7 @@ async fn execute(
                         db,
                         item.mapping_id,
                         local_root,
-                        remote_root_id,
+                        remote_root,
                         parent_rel,
                     )
                     .await?
@@ -1033,7 +1034,7 @@ fn is_not_found(result: &Result<()>) -> bool {
     matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// Walk `parent_rel` segment by segment under `root_id`, creating missing Drive
+/// Walk `parent_rel` segment by segment under `root`, creating missing Drive
 /// folders via the engine and persisting each as a `kind='dir'` `sync_item`.
 ///
 /// This is the single, idempotent folder-creation path: an existing segment is
@@ -1053,13 +1054,10 @@ async fn ensure_remote_folder(
     db: &Db,
     mapping_id: MappingId,
     local_root: &Path,
-    root_id: &str,
+    root: &RemoteRoot,
     parent_rel: &str,
 ) -> Result<String> {
-    if parent_rel.is_empty() {
-        return Ok(root_id.to_owned());
-    }
-    let mut current = root_id.to_owned();
+    let mut current = root.id(http, db).await?.to_owned();
     let mut cumulative = String::new();
     for seg in parent_rel.split('/').filter(|s| !s.is_empty()) {
         cumulative = if cumulative.is_empty() {
@@ -1396,7 +1394,7 @@ mod tests {
                 self.engine.clone(),
                 http,
                 self.root.path().to_owned(),
-                "root".to_owned(),
+                Arc::new(RemoteRoot::new("root-id".to_owned())),
                 Arc::new(Notify::new()),
                 cancel.clone(),
                 InFlightOps::new(),

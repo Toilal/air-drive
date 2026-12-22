@@ -5,3 +5,4 @@ pub mod changes;
 pub mod http;
 pub mod metadata;
 pub mod refresh;
+pub mod root;
