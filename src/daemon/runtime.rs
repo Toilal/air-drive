@@ -355,7 +355,9 @@ async fn next_op(db: &Db, now: i64, stalled: &[OpId]) -> Result<Option<PendingOp
         let Some(item) = items::get_by_id(conn, op.sync_item_id).await? else {
             return Ok(Some(op));
         };
-        let above = ops::local_delete_above(conn, item.mapping_id, &item.relative_path).await?;
+        let above =
+            ops::local_delete_above(conn, item.mapping_id, &item.relative_path, MAX_ATTEMPTS)
+                .await?;
         let (op, path) = match above {
             None => (op, item.relative_path),
             Some((folder, path)) if folder.next_attempt_at <= now => (folder, path),
@@ -1761,14 +1763,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_child_is_not_stuck_behind_an_abandoned_folder() {
+    async fn a_child_does_not_wait_for_a_folder_given_up() {
         let q = Queue::new().await;
+        let conn = q.db.connection();
         let child = q.push("d/a.txt", Operation::DeleteLocal, 1).await;
-        let folder = q.push("d", Operation::DeleteLocal, PARKED_FOREVER).await;
-        assert_eq!(q.next(1).await, None);
-
-        ops::delete(q.db.connection(), folder).await.unwrap();
-        assert_eq!(q.next(1 + MAX_BACKOFF_SECS).await, Some(child));
+        let folder = q.push("d", Operation::DeleteLocal, 1).await;
+        for _ in 0..MAX_ATTEMPTS {
+            assert_eq!(q.next(1).await, Some(folder));
+            ops::mark_attempt(conn, folder, None, 1).await.unwrap();
+        }
+        ops::postpone(conn, folder, PARKED_FOREVER).await.unwrap();
+        assert_eq!(q.next(1).await, Some(child));
+        // What the child's deletion reports is still an echo.
+        for path in ["d", "d/a.txt"] {
+            let pending = ops::is_local_delete_pending(conn, q.mapping_id, path).await;
+            assert!(pending.unwrap(), "{path}");
+        }
     }
 
     #[tokio::test]
