@@ -3972,7 +3972,7 @@ async fn us2_21_folder_deleted_before_a_change_read_while_paused_comes_back_with
     }
 }
 
-/// The new folder is created on disk before the download starts.
+/// The new folder is created on disk while the deletion waits for a retry.
 #[tokio::test]
 async fn us2_21_new_folder_in_a_deleted_one_brings_back_nothing_else() {
     let s = Synced::start(&["d/", "d/a.txt"]).await;
@@ -3984,6 +3984,7 @@ async fn us2_21_new_folder_in_a_deleted_one_brings_back_nothing_else() {
     s.wait_downloads(1, 0).await;
     s.move_out("d");
     s.wait_deletion_of("d").await;
+    s.retry_later("delete_remote");
     s.cli("resume");
     s.wait_downloads(1, 2).await;
     s.downloads(|d| d.failing = false);
