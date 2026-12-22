@@ -177,8 +177,8 @@ update.
 An answer can be lost although Drive got everything, when the daemon is killed for instance.
 The md5 of what is about to be sent is therefore kept in the payload of the `upload` first
 (`ops::record_sending`). As long as an `upload` of the file is queued, a version it tried to
-send is the daemon's own (`ops::maybe_sent`): a later edit may replace it, and `apply_remote`
-takes it for an echo.
+send is the daemon's own (`ops::maybe_sent`): a later edit may replace it, `apply_remote`
+takes it for an echo, and the [startup local scan](#startup-catch-up) for a synced one.
 
 An `upload` whose file is missing is retried: the file was just deleted, which drops the
 row and its operations, or renamed, which gives the row its new path.
@@ -587,8 +587,8 @@ made while it was stopped is recovered at the next start, from both sides:
   **not** touch the change cursor. It runs on every **restart** (when a change
   cursor already exists); it is skipped on the first sync, where the initial
   reconciliation has just converged everything. A local modify/delete is only
-  replayed when the remote is still at the last-synced fingerprint (one
-  `files.get`); if both sides drifted while down it is deferred to the change
+  replayed when the remote is still at the last-synced fingerprint, or at that of an
+  `upload` still queued whose answer was lost (one `files.get`); if both sides drifted while down it is deferred to the change
   poller's conflict handler, or to the download still queued when the change was read
   before the stop, so the scan never overwrites a concurrent edit.
 

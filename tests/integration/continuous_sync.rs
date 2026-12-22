@@ -3334,15 +3334,42 @@ async fn us2_20_edit_made_after_an_upload_whose_answer_was_lost_is_sent() {
     }
 }
 
+impl Synced {
+    /// `a.txt` in sync, the daemon killed while `v1` was being sent: Drive has it.
+    async fn killed_during_an_upload() -> Self {
+        let mut s = Self::start(&["a.txt"]).await;
+        s.wait_first_poll().await;
+        s.updates(|u| u.delay = Duration::from_secs(60));
+        s.write("a.txt", b"v1");
+        s.wait_content("a.txt", b"v1").await;
+        s.daemon.take().unwrap().kill().await;
+        s.updates(|u| u.delay = Duration::ZERO);
+        s
+    }
+}
+
+#[tokio::test]
+async fn us2_20_file_deleted_after_the_daemon_was_killed_during_an_upload_is_deleted_on_drive() {
+    let mut s = Synced::killed_during_an_upload().await;
+    std::fs::remove_file(s.local("a.txt")).unwrap();
+    s.run().await;
+    s.wait_remote(&[("a.txt", "a.txt", true)]).await;
+    s.nothing_waits().await;
+    s.converges(&[]).await;
+}
+
+#[tokio::test]
+async fn us2_20_file_deleted_while_stopped_comes_back_with_a_change_made_on_drive() {
+    let mut s = Synced::killed_during_an_upload().await;
+    std::fs::remove_file(s.local("a.txt")).unwrap();
+    s.edit_on_drive("a.txt", b"theirs");
+    s.run().await;
+    s.converges(&[("a.txt", "a.txt", Some(b"theirs"))]).await;
+}
+
 #[tokio::test]
 async fn us2_20_edit_made_after_the_daemon_was_killed_during_an_upload_is_sent() {
-    let mut s = Synced::start(&["a.txt"]).await;
-    s.wait_first_poll().await;
-    s.updates(|u| u.delay = Duration::from_secs(60));
-    s.write("a.txt", b"v1");
-    s.wait_content("a.txt", b"v1").await;
-    s.daemon.take().unwrap().kill().await;
-    s.updates(|u| u.delay = Duration::ZERO);
+    let mut s = Synced::killed_during_an_upload().await;
     s.write("a.txt", b"v2");
     s.run().await;
     s.wait_content("a.txt", b"v2").await;
