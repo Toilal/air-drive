@@ -135,7 +135,6 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     crate::reconcile::resume_local_renames(&ctx.db, ctx.mapping_id, &ctx.local_root).await?;
     if ctx.catch_up_offline_local {
         match crate::reconcile::startup_local_scan(
-            &ctx.http,
             &ctx.db,
             ctx.mapping_id,
             &ctx.local_root,

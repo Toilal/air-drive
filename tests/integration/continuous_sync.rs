@@ -5232,15 +5232,19 @@ impl Synced {
         .unwrap();
     }
 
-    /// Start again with Drive unreachable, until a poll has failed. Once Drive is back,
-    /// changes go both ways.
-    async fn syncs_after_an_offline_start(mut self) {
+    /// Start again with Drive unreachable, until the daemon has found out.
+    async fn run_unreachable(&mut self) {
         self.mock.fail_next_n(usize::MAX);
         self.run().await;
         let is_unreachable = wait_until(T_OFFLINE_START, || async {
             self.stored_root_and_block().1.as_deref() == Some("transient")
         });
         assert!(is_unreachable.await);
+    }
+
+    /// Start again with Drive unreachable. Once Drive is back, changes go both ways.
+    async fn syncs_after_an_offline_start(mut self) {
+        self.run_unreachable().await;
         self.rename("b.txt", "c.txt");
         self.mock.lift_failures();
         self.edit_on_drive("a.txt", b"v1");
@@ -5296,6 +5300,188 @@ async fn us2_20_a_start_replaces_the_alias_of_my_drive() {
     s.run().await;
     assert_eq!(s.stored_root_and_block().0, s.root_id);
     s.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// changes made while the daemon is stopped, which it then starts with or without network
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum Start {
+    Online,
+    /// Drive is unreachable for more than a minute.
+    Offline,
+}
+
+const STARTS: [Start; 2] = [Start::Online, Start::Offline];
+
+impl Synced {
+    async fn stopped(paths: &[&str]) -> Self {
+        let mut s = Self::start(paths).await;
+        s.wait_first_poll().await;
+        s.stop().await;
+        s
+    }
+
+    async fn run_as(&mut self, start: Start) {
+        match start {
+            Start::Online => self.run().await,
+            Start::Offline => {
+                let over_a_minute = tokio::time::Instant::now() + Duration::from_secs(61);
+                self.run_unreachable().await;
+                tokio::time::sleep_until(over_a_minute).await;
+                self.mock.lift_failures();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn us2_22_changes_made_while_stopped_are_sent() {
+    for start in STARTS {
+        let mut s = Synced::stopped(&["changed.txt", "gone.txt"]).await;
+        s.write("changed.txt", b"v1");
+        s.write("created.txt", b"v1");
+        std::fs::remove_file(s.local("gone.txt")).unwrap();
+        s.run_as(start).await;
+        s.converges(&[
+            ("changed.txt", "changed.txt", V1),
+            ("created.txt", "new", V1),
+        ])
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn us2_22_file_edited_on_both_sides_while_stopped_keeps_both() {
+    for start in STARTS {
+        let mut s = Synced::stopped(&["a.txt"]).await;
+        s.write("a.txt", b"mine");
+        s.edit_on_drive("a.txt", b"theirs");
+        s.run_as(start).await;
+        s.keeps_both_edits("a.txt").await;
+    }
+}
+
+#[tokio::test]
+async fn us2_22_file_deleted_while_stopped_comes_back_with_a_change_made_on_drive() {
+    for start in STARTS {
+        let mut s = Synced::stopped(&["a.txt"]).await;
+        std::fs::remove_file(s.local("a.txt")).unwrap();
+        s.edit_on_drive("a.txt", b"theirs");
+        s.run_as(start).await;
+        s.takes_the_version_from_drive().await;
+    }
+}
+
+#[tokio::test]
+async fn us2_22_file_deleted_while_stopped_with_its_download_queued_comes_back() {
+    let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    s.edit_on_drive("a.txt", b"theirs");
+    s.wait_downloads(1, 0).await;
+    s.stop().await;
+    std::fs::remove_file(s.local("a.txt")).unwrap();
+    s.run().await;
+    s.takes_the_version_from_drive().await;
+}
+
+/// Only the file that waits: the rest of its folder is deleted.
+#[tokio::test]
+async fn us2_22_folder_deleted_while_stopped_with_a_download_queued_keeps_that_file() {
+    let mut s = Synced::start_held(&["d/", "d/a.txt", "d/b.txt"], Held::Paused).await;
+    s.edit_on_drive("d/a.txt", b"theirs");
+    s.wait_downloads(1, 0).await;
+    s.stop().await;
+    std::fs::remove_dir_all(s.local("d")).unwrap();
+    s.run().await;
+    s.converges(&[("d", "d", FOLDER), ("d/a.txt", "d/a.txt", Some(b"theirs"))])
+        .await;
+}
+
+/// The local version is in the copy, and the one from Drive is not there yet.
+#[tokio::test]
+async fn us2_22_conflict_opened_before_a_stop_is_still_open() {
+    let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    let copy = s.open_conflict("a.txt").await;
+    s.stop().await;
+    s.run().await;
+    s.nothing_waits().await;
+    assert_eq!(s.conflicts(), [("a.txt".to_owned(), copy)]);
+    s.keeps_both_edits("a.txt").await;
+}
+
+#[tokio::test]
+async fn us2_22_conflict_is_closed_when_one_of_its_files_is_deleted_while_stopped() {
+    for original in [false, true] {
+        let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
+        let copy = s.open_conflict("a.txt").await;
+        s.release(Held::Paused);
+        s.nothing_waits().await;
+        s.uploads = s.mock.upload_count().await;
+        s.stop().await;
+        let deleted = if original { "a.txt" } else { &copy };
+        std::fs::remove_file(s.local(deleted)).unwrap();
+        s.run().await;
+        s.wait_conflicts(&[]).await;
+        s.converges(&[if original {
+            (&copy, "new", Some(b"mine"))
+        } else {
+            ("a.txt", "a.txt", Some(b"theirs"))
+        }])
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn us2_22_files_deleted_for_good_on_drive_and_changed_here_while_stopped_are_gone() {
+    let mut s = Synced::stopped(&["changed.txt", "gone.txt", "kept.txt"]).await;
+    s.write("changed.txt", b"mine");
+    std::fs::remove_file(s.local("gone.txt")).unwrap();
+    {
+        let mut st = s.mock.state.lock().unwrap();
+        for file in ["changed.txt", "gone.txt"] {
+            let file_id = s.ids[file].clone();
+            st.files.remove(&file_id);
+            st.change_log.push(ChangeEntry {
+                file_id,
+                removed: true,
+            });
+        }
+    }
+    s.run().await;
+    let is_forgotten = wait_until(T_REMOTE_TO_LOCAL, || async {
+        ["changed.txt", "gone.txt"]
+            .iter()
+            .all(|file| item_state(&s.fx, file).is_none())
+    });
+    assert!(is_forgotten.await);
+    s.nothing_waits().await;
+    let in_trash = s.fx.data_home.join("Trash/files/changed.txt");
+    assert_eq!(std::fs::read(in_trash).unwrap(), b"mine");
+    s.converges(&[("kept.txt", "kept.txt", V0)]).await;
+}
+
+/// Each file is only asked about by the operation that changes it.
+#[tokio::test]
+async fn us2_22_startup_scan_asks_drive_nothing() {
+    let mut s = Synced::stopped(&["changed.txt", "gone.txt", "kept.txt"]).await;
+    let files = ["changed.txt", "gone.txt", "kept.txt"];
+    let before = s.requests_about(&files).await.len();
+    s.write("changed.txt", b"v1");
+    std::fs::remove_file(s.local("gone.txt")).unwrap();
+    s.run().await;
+    s.wait_content("changed.txt", b"v1").await;
+    s.wait_remote(&[
+        ("changed.txt", "changed.txt", false),
+        ("gone.txt", "gone.txt", true),
+        ("kept.txt", "kept.txt", false),
+    ])
+    .await;
+    s.stop().await;
+    assert_eq!(
+        s.requests_about(&files).await[before..],
+        ["GET changed.txt", "GET gone.txt", "PATCH gone.txt"]
+    );
 }
 
 // ---------------------------------------------------------------------------

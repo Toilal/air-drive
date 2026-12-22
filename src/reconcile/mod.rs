@@ -33,9 +33,9 @@ use crate::engine::{BulkDownload, BulkUpload, SyncEngine};
 use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::cursor;
-use crate::state::items::{self, ItemKind, ItemState, NewSyncItem, SyncItem};
+use crate::state::items::{self, ItemKind, ItemState, NewSyncItem};
 use crate::state::mapping::MappingId;
-use crate::state::ops;
+use crate::state::ops::{self, Operation};
 use crate::state::renames;
 use crate::state::unix_now;
 use crate::watch::{LocalKind, WatchEvent, classify_local};
@@ -392,17 +392,14 @@ pub async fn resume_local_renames(db: &Db, mapping_id: MappingId, local_root: &P
 /// The change cursor is intentionally **not** touched — remote-side offline
 /// changes are recovered by the change poller from the persisted cursor.
 ///
-/// A local modify/delete is only propagated when the **remote** is still at the
-/// last-synced fingerprint, or at that of an upload whose answer was lost (verified with
-/// one `files.get`). If both sides
-/// drifted while down it is left to the change poller's conflict handler, so the
-/// scan can never overwrite a concurrent remote edit.
+/// Drive is not asked anything, so that the changes are queued even when it is unreachable.
+/// What it has is compared just before it is replaced or deleted ([`SyncEngine::update`],
+/// [`SyncEngine::delete_remote`]), so a concurrent remote edit is never overwritten.
 ///
 /// Runs on every daemon start. On the very first start it is a near-no-op: the
 /// initial reconciliation already converged every path. Returns the number of
 /// replayed events (for logging).
 pub async fn startup_local_scan(
-    http: &DriveHttp,
     db: &Db,
     mapping_id: MappingId,
     local_root: &Path,
@@ -467,13 +464,13 @@ pub async fn startup_local_scan(
                 replayed += 1;
             }
             // Tracked file: replay only if its content actually drifted from the
-            // last-synced fingerprint, AND the remote hasn't drifted too (else
-            // it's a both-sides conflict — leave it to the poller).
+            // last-synced fingerprint.
             Some(item) => {
                 let (size, md5) = fingerprint::compute_local(&abs).await?;
                 let changed_locally =
                     item.md5.as_deref() != Some(md5.as_str()) || item.size != Some(size);
-                if changed_locally && remote_matches_synced(http, db, &item).await? {
+                let is_queued = ops::is_queued(db.connection(), item.id, Operation::Upload).await?;
+                if changed_locally && !is_queued {
                     continuous::apply_local(
                         WatchEvent::Modified(abs),
                         db,
@@ -483,13 +480,8 @@ pub async fn startup_local_scan(
                     )
                     .await?;
                     replayed += 1;
-                } else if changed_locally {
-                    tracing::info!(
-                        relative_path = %item.relative_path,
-                        "startup scan: local edit + remote drift — deferring to conflict handler"
-                    );
                 } else if item.kind == ItemKind::File {
-                    // Back as it was while its deletion is still queued.
+                    // It can be back while its deletion is still queued.
                     ops::cancel_remote_delete(db.connection(), &item).await?;
                 }
             }
@@ -508,8 +500,7 @@ pub async fn startup_local_scan(
         }
     }
 
-    // Files we had synced that vanished locally while down → Deleted events,
-    // unless the remote moved on (delete-vs-edit conflict → defer to the poller).
+    // Files we had synced that vanished locally while down → Deleted events.
     for item in items::list_for_mapping(db.connection(), mapping_id).await? {
         let abs = local_root.join(&item.relative_path);
         if item.remote_id.is_none() && std::fs::symlink_metadata(&abs).is_err() {
@@ -525,11 +516,12 @@ pub async fn startup_local_scan(
         {
             continue;
         }
-        if !remote_matches_synced(http, db, &item).await? {
-            tracing::info!(
-                relative_path = %item.relative_path,
-                "startup scan: local delete + remote drift — deferring to conflict handler"
-            );
+        let conn = db.connection();
+        // With a download queued, it is about to be written: the daemon may have set the
+        // local version aside itself, for a conflict that is still open.
+        if ops::is_queued(conn, item.id, Operation::Download).await?
+            || ops::is_queued(conn, item.id, Operation::DeleteRemote).await?
+        {
             continue;
         }
         continuous::apply_local(
@@ -544,22 +536,6 @@ pub async fn startup_local_scan(
     }
 
     Ok(replayed)
-}
-
-/// Is `item`'s remote file still at the last-synced md5, or at one an upload still queued
-/// tried to send (the remote side hasn't changed since we last synced)? A missing/404 remote, a fetch error, or a
-/// missing id all return `false` — meaning "can't confirm the remote is
-/// unchanged", so the caller defers to the change poller instead of acting.
-async fn remote_matches_synced(http: &DriveHttp, db: &Db, item: &SyncItem) -> Result<bool> {
-    let Some(remote_id) = item.remote_id.as_deref() else {
-        return Ok(false);
-    };
-    let Ok(file) = metadata::get_file_raw(http, remote_id, "md5Checksum").await else {
-        return Ok(false);
-    };
-    let on_drive = file.get("md5Checksum").and_then(|x| x.as_str());
-    let sent = ops::maybe_sent(db.connection(), item.id).await?;
-    Ok(on_drive == item.md5.as_deref() || sent.iter().any(|md5| Some(md5.as_str()) == on_drive))
 }
 
 /// Walk the local tree, returning every file and directory beneath `root` (excluding
@@ -802,12 +778,62 @@ async fn record_synced_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{accounts, mapping};
 
     #[test]
     fn split_parent_root_vs_nested() {
         assert_eq!(split_parent("a.txt"), ("", "a.txt"));
         assert_eq!(split_parent("dir/a.txt"), ("dir", "a.txt"));
         assert_eq!(split_parent("a/b/c.txt"), ("a/b", "c.txt"));
+    }
+
+    /// As when the daemon is started several times without network.
+    #[tokio::test]
+    async fn startup_local_scan_queues_each_change_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+            .await
+            .unwrap();
+        let mut ids = HashMap::new();
+        for path in ["back.txt", "changed.txt", "gone.txt"] {
+            let (id, md5) = (Some(path.to_owned()), "v0".to_owned());
+            record_synced_item(&db, mapping_id, path, id, 2, md5)
+                .await
+                .unwrap();
+            let item = items::get_by_relative_path(conn, mapping_id, path).await;
+            ids.insert(path, item.unwrap().unwrap().id);
+        }
+        for path in ["back.txt", "changed.txt", "created.txt"] {
+            std::fs::write(root.join(path), "v1").unwrap();
+        }
+        let now = unix_now();
+        for op in [Operation::Upload, Operation::DeleteRemote] {
+            ops::enqueue(conn, ids["back.txt"], op, None, now)
+                .await
+                .unwrap();
+        }
+
+        for replayed in [3, 0] {
+            let scanned = startup_local_scan(&db, mapping_id, &root, &[], SymlinkPolicy::Skip);
+            assert_eq!(scanned.await.unwrap(), replayed);
+            let mut queued = Vec::new();
+            for op in ops::all(conn).await.unwrap() {
+                let item = items::get_by_id(conn, op.sync_item_id).await.unwrap();
+                queued.push((item.unwrap().relative_path, op.op));
+            }
+            let expected = [
+                ("back.txt", Operation::Upload),
+                ("changed.txt", Operation::Upload),
+                ("created.txt", Operation::Upload),
+                ("gone.txt", Operation::DeleteRemote),
+            ];
+            assert_eq!(queued, expected.map(|(path, op)| (path.to_owned(), op)));
+        }
     }
 
     #[test]

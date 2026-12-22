@@ -184,8 +184,8 @@ update.
 An answer can be lost although Drive got everything, when the daemon is killed for instance.
 The md5 of what is about to be sent is therefore kept in the payload of the `upload` first
 (`ops::record_sending`). As long as an `upload` of the file is queued, a version it tried to
-send is the daemon's own (`ops::maybe_sent`): a later edit may replace it, `apply_remote`
-takes it for an echo, and the [startup local scan](#startup-catch-up) for a synced one.
+send is the daemon's own (`ops::maybe_sent`): a later edit may replace it, a deletion may
+delete it, and `apply_remote` takes it for an echo.
 
 An `upload` whose file is missing is retried: the file was just deleted, which drops the
 row and its operations, or renamed, which gives the row its new path.
@@ -408,8 +408,8 @@ unchecked, these "echoes" would ping-pong forever.
 The reconciler consults `sync_item` (the per-path record of last-synced size /
 md5 / inode) to recognise a change it caused itself and drop it. The `in_flight`
 tracker (`daemon/in_flight.rs`) covers the window where an op is mid-execution. When an
-update sent nothing, or a deletion found [another version](#a-new-version-on-drive-of-what-is-deleted-locally),
-Drive reports nothing more: what was skipped meanwhile was a change made there, and the
+update sent nothing, or a deletion failed or found
+[another version](#a-new-version-on-drive-of-what-is-deleted-locally), Drive reports nothing more: what was skipped meanwhile was a change made there, and the
 dispatcher applies it (`runtime::apply_skipped`).
 
 One subtlety: a freshly **locally-created** file/folder is uploaded, and its
@@ -649,11 +649,14 @@ made while it was stopped is recovered at the next start, from both sides:
   It reuses the continuous pipeline's three-way conflict + echo handling and does
   **not** touch the change cursor. It runs on every **restart** (when a change
   cursor already exists); it is skipped on the first sync, where the initial
-  reconciliation has just converged everything. A local modify/delete is only
-  replayed when the remote is still at the last-synced fingerprint, or at that of an
-  `upload` still queued whose answer was lost (one `files.get`); if both sides drifted while down it is deferred to the change
-  poller's conflict handler, or to the download still queued when the change was read
-  before the stop, so the scan never overwrites a concurrent edit.
+  reconciliation has just converged everything. The scan asks Drive nothing: what
+  it finds is queued, and waits as long as [Drive is unreachable](#failure-handling-and-back-off).
+  What changed on Drive too is found by the operations, which look at the version it has
+  just before they [replace](#from-events-to-operations) or
+  [delete](#a-new-version-on-drive-of-what-is-deleted-locally) it. A missing file whose
+  `download` is queued is not taken for deleted: it is about to be written, and the local
+  version may have been set aside for a [conflict](#conflicts). The scan looks for missing
+  files only: a folder deleted while the daemon was stopped stays on Drive, empty.
 
 ## Safety net
 

@@ -678,12 +678,14 @@ async fn execute(
                         engine.delete_remote(rid, versions.as_deref()).await
                     }
                 };
+                if !matches!(res, Ok(Deleted::Done)) {
+                    let _applying = batch_gate.lock().await;
+                    if let Some(change) = guard.into_skipped() {
+                        apply_skipped(db, &item, local_root, in_flight, change).await;
+                    }
+                }
                 match res {
                     Ok(Deleted::OtherVersion(version)) => {
-                        let _applying = batch_gate.lock().await;
-                        if let Some(change) = guard.into_skipped() {
-                            apply_skipped(db, &item, local_root, in_flight, change).await;
-                        }
                         fetch_version(db, item.id, version).await?;
                     }
                     Ok(Deleted::Done) => {
@@ -1019,7 +1021,7 @@ async fn place(
         if found.as_ref() == Some(&version.md5) {
             // Nothing to write.
         } else if is_edited && synced == Some(version.md5.as_str()) {
-            // The start-up scan may have left the edit to this download.
+            // The upload of the edit is gone when it is what queued this download.
             ops::enqueue(conn, item.id, Operation::Upload, None, unix_now()).await?;
         } else {
             let mut replaces = state;
@@ -1770,7 +1772,11 @@ mod tests {
     /// Nothing changed there, Drive will not report the file again.
     #[tokio::test]
     async fn a_change_read_while_an_update_or_a_deletion_is_refused_is_applied() {
-        for op in [Operation::Upload, Operation::DeleteRemote] {
+        for (op, error) in [
+            (Operation::Upload, Some("in the trash")),
+            (Operation::DeleteRemote, None),
+            (Operation::DeleteRemote, Some("not found")),
+        ] {
             let in_flight = InFlightOps::new();
             let polled = in_flight.clone();
             let mut d = Dispatch::new(200, move |target: &str| {
@@ -1783,17 +1789,15 @@ mod tests {
                     parents: vec!["root".into()],
                     trashed: true,
                 };
+                let is_removed = error == Some("not found");
                 assert!(polled.skips(&RemoteChange {
                     file_id: target.to_owned(),
-                    removed: false,
-                    file: Some(file),
+                    removed: is_removed,
+                    file: (!is_removed).then_some(file),
                     relative_path: Some(target.to_owned()),
                     folders: Vec::new(),
                 }));
-                match op {
-                    Operation::Upload => Err(Error::Drive("in the trash".into())),
-                    _ => Ok(()),
-                }
+                error.map_or(Ok(()), |error| Err(Error::Drive(error.into())))
             })
             .await;
             d.in_flight = in_flight;
@@ -1803,8 +1807,8 @@ mod tests {
                 .await
                 .unwrap();
             d.run_until(async || d.queued().await.is_empty()).await;
-            assert_eq!(d.engine.calls(), 1, "{op:?}");
-            assert!(!d.root.path().join("a.txt").exists(), "{op:?}");
+            assert_eq!(d.engine.calls(), 1, "{op:?} {error:?}");
+            assert!(!d.root.path().join("a.txt").exists(), "{op:?} {error:?}");
         }
     }
 
