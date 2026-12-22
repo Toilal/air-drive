@@ -4,7 +4,7 @@
   "title": "air-drive status output (v1)",
   "description": "Schema for `air-drive status --json` output.",
   "type": "object",
-  "required": ["schema_version", "state", "pending", "last_sync", "conflicts"],
+  "required": ["schema_version", "state", "pending", "failed", "last_sync", "conflicts"],
   "additionalProperties": false,
   "properties": {
     "schema_version": {
@@ -44,6 +44,28 @@
         "downloads": { "type": "integer", "minimum": 0 },
         "renames": { "type": "integer", "minimum": 0 },
         "deletes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "failed": {
+      "type": "object",
+      "description": "Operations given up after 10 attempts that failed for a reason of their own, tried again at the next start. They are not counted in `pending`.",
+      "required": ["count", "operations"],
+      "additionalProperties": false,
+      "properties": {
+        "count": { "type": "integer", "minimum": 0 },
+        "operations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["operation", "path", "error"],
+            "additionalProperties": false,
+            "properties": {
+              "operation": { "type": "string", "description": "What could not be done, e.g. \"upload\"" },
+              "path": { "type": "string", "description": "Relative path of the item, or its name alone when another one took its place" },
+              "error": { "type": ["string", "null"], "description": "Last failure" }
+            }
+          }
+        }
       }
     },
     "last_sync": {

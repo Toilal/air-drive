@@ -162,20 +162,17 @@ pub async fn run(
                 // "Drive unreachable" rather than a silent stall. The next
                 // successful tick clears it.
                 tracing::warn!(error = %e, "changes.list failed; marking transient block, will retry next tick");
-                let _ = crate::state::meta::set_blocked(
-                    db.connection(),
-                    crate::state::meta::BlockedKind::Transient,
-                    &e.to_string(),
-                    unix_now(),
-                )
-                .await;
+                let _ =
+                    crate::state::meta::set_transient(db.connection(), &e.to_string(), unix_now())
+                        .await;
                 continue;
             }
         };
 
         // The poll succeeded: Drive is reachable. If a prior tick left a
-        // recoverable `transient` block, clear it now (terminal kinds stay).
-        match crate::state::meta::clear_if_transient(db.connection()).await {
+        // recoverable `transient` block, clear it now (terminal kinds stay): the
+        // operations that waited for Drive are due at once.
+        match crate::state::meta::clear_if_transient(db.connection(), unix_now()).await {
             Ok(true) => tracing::info!("changes.list succeeded — cleared transient block"),
             Ok(false) => {}
             Err(e) => tracing::warn!(error = %e, "failed to clear transient block"),

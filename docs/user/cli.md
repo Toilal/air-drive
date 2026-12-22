@@ -96,17 +96,26 @@ air-drive stop
 
 ### `status`
 
-Print the current daemon state (account, mapping, pending counters, blocked
-state, unresolved conflicts, and any skipped items). When the daemon is
+Print the current daemon state (account, mapping, pending counters, failed
+changes, blocked state, unresolved conflicts, and any skipped items). When the daemon is
 `blocked`, a `blocked by` line gives the reason: `auth` (run `air-drive link`),
 `remote` (watched Drive folder removed), `mapping` (local folder missing), or
-`transient` (Drive unreachable; clears on its own).
+`transient` (Drive unreachable; clears on its own, and the changes that waited are
+then sent).
 
 ```sh
 air-drive status [--json]
 ```
 
 - `--json` — emit machine-readable JSON instead of the human summary.
+
+The `failed` section lists the changes **given up** after 10 attempts, each with its
+path and last error, for example a file air-drive may not read. They are not counted as
+pending, and are tried again each time the daemon starts: fix the cause, then restart it. A
+file that you change again is also sent again. Changes that wait for Drive to be
+reachable are never given up. In the JSON output, `failed` holds a `count` and
+`operations`, each with its `operation` (`upload`, `download`, `delete_remote`, …), `path`
+and `error`.
 
 The `skipped` section lists **native Google Docs** (Docs, Sheets, Slides, …),
 which cannot be synced as plain files and are instead represented locally as

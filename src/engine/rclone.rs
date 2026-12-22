@@ -188,14 +188,27 @@ impl RcloneEngine {
         Ok(cmd)
     }
 
-    /// Spawn `cmd` and capture stdout/stderr. Maps non-zero exits to [`Error::Rclone`].
+    /// The error of an rclone that exited non-zero. It exits the same way whether the file
+    /// or Drive is the problem, so Drive is asked: when it cannot be reached, or refuses
+    /// the account, its own error is returned.
+    async fn failure(&self, stderr: String) -> Error {
+        match self.http.probe().await {
+            Err(e) if e.is_access_failure() => {
+                tracing::warn!(target: "rclone", %stderr, "rclone failed without access to Drive");
+                e
+            }
+            _ => Error::Rclone { stderr },
+        }
+    }
+
+    /// Spawn `cmd` and capture stdout/stderr. Maps non-zero exits with [`Self::failure`].
     async fn run(&self, mut cmd: Command) -> Result<Vec<u8>> {
         let out = cmd.output().await.map_err(|e| Error::Rclone {
             stderr: format!("spawn rclone: {e}"),
         })?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-            return Err(Error::Rclone { stderr });
+            return Err(self.failure(stderr).await);
         }
         Ok(out.stdout)
     }
@@ -204,7 +217,7 @@ impl RcloneEngine {
     /// the `rclone` tracing target line by line (rclone writes `--stats` /
     /// `-v` progress to stderr), so the operator sees live progress at `info`
     /// instead of a silent multi-minute pause. The last few stderr lines are
-    /// retained and folded into [`Error::Rclone`] on a non-zero exit.
+    /// retained and given to [`Self::failure`] on a non-zero exit.
     async fn run_streaming(&self, mut cmd: Command) -> Result<()> {
         // This path drains only stderr (where rclone writes `--stats`/`-v`). If
         // stdout stayed piped and rclone wrote enough to it to fill the OS pipe
@@ -231,9 +244,8 @@ impl RcloneEngine {
             stderr: format!("wait rclone: {e}"),
         })?;
         if !status.success() {
-            return Err(Error::Rclone {
-                stderr: tail.into_iter().collect::<Vec<_>>().join("\n"),
-            });
+            let stderr = tail.into_iter().collect::<Vec<_>>().join("\n");
+            return Err(self.failure(stderr).await);
         }
         Ok(())
     }
@@ -895,6 +907,50 @@ mod tests {
         assert_eq!(rf.id, "file-abc");
         assert_eq!(rf.size, 11);
         assert_eq!(rf.md5.as_deref(), Some("cafe"));
+    }
+
+    #[tokio::test]
+    async fn a_failure_of_rclone_is_told_from_an_unreachable_drive() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upload_with_drive_at = async |base: String| {
+            let token = Arc::new(StaticToken::new("t"));
+            let http = DriveHttp::with_bases(token.clone(), base.clone(), base).unwrap();
+            let mut binary = dummy_binary();
+            binary.path = PathBuf::from("false");
+            let root = PathBuf::from("/tmp/root");
+            let mode = RemoteDeleteMode::Trash;
+            let engine = RcloneEngine::new(binary, token, None, None, root, http, mode);
+            let local = Path::new("/tmp/root/a.txt");
+            engine.upload(local, "parent", "a.txt").await.unwrap_err()
+        };
+        let server = MockServer::start().await;
+        for (status, expected) in [
+            (200, "rclone"),
+            (404, "rclone"),
+            (401, "oauth"),
+            (429, "transient"),
+            (503, "transient"),
+        ] {
+            server.reset().await;
+            Mock::given(method("GET"))
+                .and(path("/about"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = upload_with_drive_at(server.uri()).await;
+            let got = match &error {
+                Error::Rclone { .. } => "rclone",
+                Error::Oauth(_) => "oauth",
+                e if e.is_transient() => "transient",
+                _ => "other",
+            };
+            assert_eq!(got, expected, "{status}: {error:?}");
+        }
+        let error = upload_with_drive_at("http://127.0.0.1:1".to_owned()).await;
+        assert!(matches!(error, Error::Network(_)), "{error:?}");
     }
 
     #[tokio::test]

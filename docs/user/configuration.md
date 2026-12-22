@@ -132,7 +132,8 @@ The trash is the standard one of Linux desktops: `~/.local/share/Trash`, or
 `.Trash-<uid>` at the top of the filesystem when the synced folder is on another
 filesystem than your home. air-drive never empties it. If a file cannot be moved
 there (disk full, read-only trash), it stays in place, the reason is logged, and
-the deletion is retried; it shows as a pending deletion in `air-drive status`.
+the deletion is retried; it shows as a pending deletion in `air-drive status`, then
+among the failed changes after 10 attempts.
 
 Set `local_deletes = "permanent"` to **erase** the local copy instead, so that the
 trash does not use disk space; this is **not recoverable** locally.

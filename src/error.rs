@@ -112,6 +112,33 @@ impl From<tokio_rusqlite::Error> for Error {
 }
 
 impl Error {
+    /// Whether Drive is unreachable or unavailable, as opposed to an error about the
+    /// request itself. It is worth sending again as it is:
+    ///
+    /// - any connection-level [`Error::Network`] (the request never got a status);
+    /// - `429 Too Many Requests` and all `5xx` server errors;
+    /// - `403` only when Drive's body names a rate-limit reason (`rateLimitExceeded`
+    ///   / `userRateLimitExceeded`): a plain 403 (permission denied) is fatal.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Error::Network(_) => true,
+            Error::DriveHttp { status, body } => {
+                *status == 429
+                    || (500..=599).contains(status)
+                    || (*status == 403
+                        && (body.contains("rateLimitExceeded")
+                            || body.contains("userRateLimitExceeded")))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether Drive could not be used at all: unreachable, unavailable or refusing the
+    /// account. It tells nothing about the item of the request.
+    pub fn is_access_failure(&self) -> bool {
+        self.is_transient() || matches!(self, Error::Oauth(_))
+    }
+
     /// True for a Drive `403` whose body carries the `insufficientFilePermissions`
     /// reason: the authenticated user may not mutate this file (typically because
     /// they are not its owner — e.g. trying to trash a file merely shared with
@@ -153,6 +180,38 @@ mod tests {
         };
         assert!(!not_found.is_insufficient_permissions());
         assert!(!Error::Network("down".into()).is_insufficient_permissions());
+    }
+
+    #[test]
+    fn is_transient_classifies_by_status_not_string() {
+        let http = |status: u16, body: &str| Error::DriveHttp {
+            status,
+            body: body.into(),
+        };
+        let rate_limited = r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#;
+        for transient in [
+            http(429, ""),
+            http(500, ""),
+            http(503, ""),
+            http(504, ""),
+            http(522, ""),
+            http(403, rate_limited),
+            Error::Network("connection refused".into()),
+        ] {
+            assert!(transient.is_transient(), "{transient:?}");
+            assert!(transient.is_access_failure(), "{transient:?}");
+        }
+        for fatal in [
+            http(404, "not found"),
+            http(403, "permission denied"),
+            Error::Oauth("revoked".into()),
+            Error::Drive("missing field".into()),
+            Error::Rclone { stderr: "".into() },
+        ] {
+            assert!(!fatal.is_transient(), "{fatal:?}");
+            let is_account = matches!(fatal, Error::Oauth(_));
+            assert_eq!(fatal.is_access_failure(), is_account, "{fatal:?}");
+        }
     }
 
     #[test]

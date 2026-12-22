@@ -26,6 +26,14 @@ fn path_apart(use_: &str, item: &SyncItem) -> String {
     format!("{PARTIAL_DIR}/{use_}/{}/{name}", item.id.0)
 }
 
+/// The path of an item as the user knows it: its name alone when it has no path any more.
+pub fn shown_path(relative_path: &str) -> &str {
+    match relative_path.strip_prefix(PARTIAL_DIR) {
+        Some(rest) if rest.starts_with('/') => rest.rsplit('/').next().unwrap_or(rest),
+        _ => relative_path,
+    }
+}
+
 /// Whether something else was renamed over `item`, whose deletion on Drive is queued.
 pub fn is_replaced(item: &SyncItem) -> bool {
     item.relative_path
@@ -571,33 +579,6 @@ pub async fn forget_path(conn: &Connection, op: OpId) -> Result<()> {
     .map_err(Into::into)
 }
 
-/// Give another round of attempts to the renames, and to the deletions of replaced items,
-/// that failed `max_attempts` times: nothing on disk tells any more that they are due.
-pub async fn retry_given_up(
-    conn: &Connection,
-    mapping_id: MappingId,
-    max_attempts: i64,
-    now: i64,
-) -> Result<usize> {
-    conn.call(move |c| {
-        Ok(c.execute(
-            "UPDATE pending_operation SET attempts = 0, next_attempt_at = ?1
-             WHERE attempts >= ?2 AND EXISTS (
-                SELECT 1 FROM sync_item i WHERE i.id = sync_item_id AND i.mapping_id = ?3
-                  AND (op = ?4 OR substr(i.relative_path, 1, length(?5)) = ?5))",
-            params![
-                now,
-                max_attempts,
-                mapping_id.0,
-                Operation::RenameRemote.as_sql(),
-                format!("{PARTIAL_DIR}/replaced/"),
-            ],
-        )?)
-    })
-    .await
-    .map_err(Into::into)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -887,7 +868,9 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let before = ops::remote_rename_before(conn, deletion, 10).await.unwrap();
+            let before = ops::remote_rename_before(conn, deletion, 10, &[])
+                .await
+                .unwrap();
             assert_eq!(
                 before.map(|op| op.sync_item_id),
                 Some(s.id("d").await),
@@ -1081,37 +1064,5 @@ mod tests {
         }
         assert!(is_waiting(conn, s.id("e").await).await.unwrap());
         assert!(!is_waiting(conn, s.id("e/sub").await).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn only_what_the_disk_does_not_tell_is_tried_again() {
-        let s = State::new(&["a", "b", "c", "d"]).await;
-        let conn = s.db.connection();
-        s.rename("a", "b").await;
-        s.rename("c", "e").await;
-        s.queue("d", Operation::DeleteRemote).await;
-        conn.call(|c| {
-            Ok(c.execute(
-                "UPDATE pending_operation SET attempts = 11, next_attempt_at = 999",
-                [],
-            )?)
-        })
-        .await
-        .unwrap();
-        let retried = retry_given_up(conn, s.mapping_id, 10, 2).await.unwrap();
-        assert_eq!(retried, 3);
-        let mut due = Vec::new();
-        while let Some(op) = ops::next_due(conn, 2).await.unwrap() {
-            due.push(op.op);
-            ops::delete(conn, op.id).await.unwrap();
-        }
-        assert_eq!(
-            due,
-            [
-                Operation::RenameRemote,
-                Operation::DeleteRemote,
-                Operation::RenameRemote
-            ]
-        );
     }
 }

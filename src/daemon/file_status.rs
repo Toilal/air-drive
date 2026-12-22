@@ -130,7 +130,7 @@ pub async fn drive_url(
 ///
 /// - `conflict` — an unresolved conflict exists, or the daemon is blocked on a
 ///   terminal condition (auth/remote/mapping) that needs the user.
-/// - `pending` — work is queued, or the daemon is in a recoverable transient
+/// - `pending` — work is queued or was given up, or the daemon is in a recoverable transient
 ///   block (Drive temporarily unreachable).
 /// - `synced` — nothing outstanding.
 ///
@@ -160,7 +160,8 @@ pub async fn aggregate_token(db: &Db) -> &'static str {
     let has_pending = ops::count_by_op(conn)
         .await
         .map(|counts| counts.values().sum::<i64>() > 0)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || ops::given_up(conn).await.is_ok_and(|ops| !ops.is_empty());
     if has_pending { "pending" } else { "synced" }
 }
 
