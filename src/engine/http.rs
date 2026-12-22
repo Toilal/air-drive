@@ -18,7 +18,7 @@ use serde_json::json;
 use crate::config::RemoteDeleteMode;
 use crate::drive::http::DriveHttp;
 use crate::engine::staging::{self, FileState, Staged};
-use crate::engine::{BulkDownload, BulkUpload, RemoteFile, SyncEngine, Updated};
+use crate::engine::{BulkDownload, BulkUpload, Deleted, RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
 
 /// In-process HTTP engine.
@@ -100,10 +100,11 @@ pub(crate) enum OnDrive {
     },
     /// Another version.
     Other(RemoteFile),
+    /// The file is in Drive's trash, whatever its version.
+    InTrash,
 }
 
-/// Compare the version Drive has now with those `expected`, given by their md5. A file in
-/// Drive's trash is an error.
+/// Compare the version Drive has now with those `expected`, given by their md5.
 pub(crate) async fn check_version(
     http: &DriveHttp,
     remote_id: &str,
@@ -120,7 +121,7 @@ pub(crate) async fn check_version(
     };
     let text = |field: &str| file.get(field).and_then(|v| v.as_str());
     if file.get("trashed").and_then(|v| v.as_bool()) == Some(true) {
-        return Err(Error::Drive(format!("file {remote_id} is in the trash")));
+        return Ok(OnDrive::InTrash);
     }
     match text("md5Checksum") {
         Some(md5) if !expected.iter().any(|e| e == md5) => {
@@ -130,6 +131,27 @@ pub(crate) async fn check_version(
             mime: text("mimeType").map(str::to_owned),
         }),
     }
+}
+
+/// The error of an update of a file that is in Drive's trash.
+pub(crate) fn in_trash(remote_id: &str) -> Error {
+    Error::Drive(format!("file {remote_id} is in the trash"))
+}
+
+/// The version Drive has now, when it is not one of `versions`: the file is not to be deleted
+/// (see [`SyncEngine::delete_remote`]).
+pub(crate) async fn version_to_keep(
+    http: &DriveHttp,
+    remote_id: &str,
+    versions: Option<&[String]>,
+) -> Result<Option<RemoteFile>> {
+    let Some(versions) = versions else {
+        return Ok(None);
+    };
+    Ok(match check_version(http, remote_id, versions).await? {
+        OnDrive::Other(version) => Some(version),
+        OnDrive::Expected { .. } | OnDrive::InTrash => None,
+    })
 }
 
 #[async_trait::async_trait]
@@ -150,8 +172,10 @@ impl SyncEngine for HttpEngine {
 
     async fn update(&self, remote_id: &str, local: &Path, replaces: &[String]) -> Result<Updated> {
         let content = tokio::fs::read(local).await?;
-        if let OnDrive::Other(version) = check_version(&self.http, remote_id, replaces).await? {
-            return Ok(Updated::OtherVersion(version));
+        match check_version(&self.http, remote_id, replaces).await? {
+            OnDrive::Expected { .. } => {}
+            OnDrive::Other(version) => return Ok(Updated::OtherVersion(version)),
+            OnDrive::InTrash => return Err(in_trash(remote_id)),
         }
         let name = local.file_name().and_then(|s| s.to_str()).unwrap_or("blob");
         let response = self
@@ -202,8 +226,12 @@ impl SyncEngine for HttpEngine {
         Ok(())
     }
 
-    async fn delete_remote(&self, remote_id: &str) -> Result<()> {
-        self.remove_remote(remote_id).await
+    async fn delete_remote(&self, remote_id: &str, versions: Option<&[String]>) -> Result<Deleted> {
+        if let Some(version) = version_to_keep(&self.http, remote_id, versions).await? {
+            return Ok(Deleted::OtherVersion(version));
+        }
+        self.remove_remote(remote_id).await?;
+        Ok(Deleted::Done)
     }
 
     async fn create_dir_remote(&self, remote_parent_id: &str, name: &str) -> Result<RemoteFile> {

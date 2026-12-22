@@ -197,9 +197,11 @@ file may have been renamed or edited since the operation was queued, while it wa
 retry, or while the bytes arrived, and the disk can be ahead of the row:
 
 - **Where**: when the file, or a folder above it, is not where its row says, the
-  dispatcher gives the row one second to follow a rename
-  (`runtime::once_rename_is_seen`). Past that the file was deleted, and it is written
-  again, on both sides.
+  dispatcher gives the row two seconds to follow a rename
+  (`runtime::once_rename_is_seen`), as long as a move out of the synced folder may take to be
+  reported. Past that the file was deleted, and it is written again: its `delete_remote` and
+  those of the folders above it are cancelled (see
+  [below](#a-new-version-on-drive-of-what-is-deleted-locally)).
 - **What**: the content of the local file is compared with the last version synced and with
   the bytes received, not with the version announced when the operation was queued, which
   Drive may not have any more:
@@ -245,6 +247,34 @@ copy), matching the local deletion. If even that is refused (e.g. the file lives
 in a folder the user doesn't own), the dispatcher gives up gracefully: it marks
 the `sync_item` `skipped` so neither side re-syncs it and logs an actionable
 warning, rather than looping on a delete that can never succeed.
+
+### A new version on Drive of what is deleted locally
+
+A deletion is of the version that was on the computer. A newer one from Drive that was never
+there, its `download` still queued or the change not read yet, stays on Drive and comes back
+on the computer, in the same Drive file.
+
+- **A file.** Just before it deletes anything, `delete_remote` compares the md5 Drive has now
+  with that of the last version synced and of those an `upload` may have sent
+  (`ops::maybe_sent`). This is part of the contract of `SyncEngine::delete_remote`, and costs
+  one request. Over another version nothing is deleted, and that version is queued for
+  `download`. A file that is in Drive's trash already, that has no md5, or that Drive refuses
+  to describe for a reason about the file, is deleted. The version is not looked at for a
+  Google Doc shortcut, nor for an item that was [replaced](#local-renames).
+- **A folder** is deleted in one move, and only what is queued is looked at. When a `download`
+  waits for a file below it, given up or not (`renames::download_below`), the deletion of the
+  folder is replaced by that of each other item it contained that was on disk
+  (`renames::bring_back`). The folder comes back with the files that were waiting, new or
+  changed, and the rest is deleted. Downloads given up get another round of attempts.
+- **What is written first.** A `download` or a `create_dir_local` can run before the
+  `delete_remote` of the same file, or of a folder above it. It cancels that deletion in the
+  same way before it writes anything. Otherwise the deletion would take the new version for
+  the one synced, or the watcher would see the folder come back and keep on Drive files that
+  are not on the computer any more.
+
+A change of a file that is not read yet is not seen when its folder is moved out of the synced
+folder in one move: it would take a listing of each folder. The new version is in Drive's trash,
+or erased with `remote_deletes = "permanent"`.
 
 ## Local renames
 
@@ -377,8 +407,9 @@ unchecked, these "echoes" would ping-pong forever.
 The reconciler consults `sync_item` (the per-path record of last-synced size /
 md5 / inode) to recognise a change it caused itself and drop it. The `in_flight`
 tracker (`daemon/in_flight.rs`) covers the window where an op is mid-execution. When an
-update sent nothing, Drive reports nothing more: what was skipped meanwhile was a change made
-there, and the dispatcher applies it (`runtime::apply_skipped`).
+update sent nothing, or a deletion found [another version](#a-new-version-on-drive-of-what-is-deleted-locally),
+Drive reports nothing more: what was skipped meanwhile was a change made there, and the
+dispatcher applies it (`runtime::apply_skipped`).
 
 One subtlety: a freshly **locally-created** file/folder is uploaded, and its
 `changes.list` echo can arrive *before* the upload op has written the new Drive

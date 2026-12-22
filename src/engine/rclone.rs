@@ -44,9 +44,9 @@ use tokio::process::Command;
 use crate::config::RemoteDeleteMode;
 use crate::drive::auth::{RcloneToken, TokenProvider};
 use crate::drive::http::DriveHttp;
-use crate::engine::http::{OnDrive, check_version, parse_remote_file};
+use crate::engine::http::{OnDrive, check_version, in_trash, parse_remote_file, version_to_keep};
 use crate::engine::staging::{self, Staged};
-use crate::engine::{BulkDownload, BulkUpload, RemoteFile, SyncEngine, Updated};
+use crate::engine::{BulkDownload, BulkUpload, Deleted, RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
 
 /// Where the `rclone` binary the engine drives came from. Surfaced via
@@ -358,6 +358,7 @@ impl SyncEngine for RcloneEngine {
         let mime = match check_version(&self.http, remote_id, replaces).await? {
             OnDrive::Expected { mime } => mime,
             OnDrive::Other(version) => return Ok(Updated::OtherVersion(version)),
+            OnDrive::InTrash => return Err(in_trash(remote_id)),
         };
         let mut metadata = serde_json::Map::new();
         // Pin the current MIME type: without one, Drive re-detects it from the bytes.
@@ -473,16 +474,20 @@ impl SyncEngine for RcloneEngine {
         Ok(())
     }
 
-    async fn delete_remote(&self, remote_id: &str) -> Result<()> {
+    async fn delete_remote(&self, remote_id: &str, versions: Option<&[String]>) -> Result<Deleted> {
+        if let Some(version) = version_to_keep(&self.http, remote_id, versions).await? {
+            return Ok(Deleted::OtherVersion(version));
+        }
         // Address by id via the Drive API, not rclone: rclone addresses Drive by
         // path, so `rclone delete airdrive:<id>` treats the id as a path, fails
         // to resolve it, and reports "directory not found". This mirrors
         // `remove_dir_remote` and `HttpEngine::delete_remote`, keeping the two
         // engines substitutable (principle IV).
         match self.delete_mode {
-            RemoteDeleteMode::Trash => crate::drive::metadata::trash(&self.http, remote_id).await,
-            RemoteDeleteMode::Permanent => self.http.delete(&format!("files/{remote_id}")).await,
+            RemoteDeleteMode::Trash => crate::drive::metadata::trash(&self.http, remote_id).await?,
+            RemoteDeleteMode::Permanent => self.http.delete(&format!("files/{remote_id}")).await?,
         }
+        Ok(Deleted::Done)
     }
 
     async fn create_dir_remote(&self, remote_parent_id: &str, name: &str) -> Result<RemoteFile> {
@@ -833,7 +838,7 @@ mod tests {
 
         // No DELETE mock is mounted: if the engine issued one, wiremock would 404
         // and `delete_remote` would error. A clean return proves it PATCHed.
-        engine.delete_remote("file-abc").await.unwrap();
+        engine.delete_remote("file-abc", None).await.unwrap();
     }
 
     #[tokio::test]

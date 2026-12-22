@@ -108,7 +108,9 @@ at `info`); `HttpEngine` as a per-file loop. The reconciler still owns all polic
 
 `update` is told which versions it may replace. Every engine compares them with the one Drive
 has just before it sends anything, and sends nothing over another one. See
-[Uploading an edit](sync-model.md#from-events-to-operations).
+[Uploading an edit](sync-model.md#from-events-to-operations). In the same way, `delete_remote`
+is told which versions it may delete, and leaves another one on Drive. See
+[A new version on Drive of what is deleted locally](sync-model.md#a-new-version-on-drive-of-what-is-deleted-locally).
 
 `download` only stages the bytes, and returns them with their size and md5
 (`staging::Staged`). The dispatcher compares them with the local file, which may have been

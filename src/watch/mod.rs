@@ -38,7 +38,7 @@ use crate::reconcile::conflict;
 /// short. 1 s is a ~100–1000× margin over the real correlation gap while making
 /// "send to trash" feel near-instant; too short risks a within-tree rename whose
 /// `To` is delayed under load being mis-emitted as a delete-then-create.
-const RENAME_CORRELATION_TTL: Duration = Duration::from_secs(1);
+pub(crate) const RENAME_CORRELATION_TTL: Duration = Duration::from_secs(1);
 
 /// How often the rename reaper task scans for `From` halves that have outlived
 /// [`RENAME_CORRELATION_TTL`]. Bounds how late a move-out-of-tree deletion is
