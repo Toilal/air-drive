@@ -267,9 +267,26 @@ A `rename_local` can be queued before a local rename and run after it:
 - **It brings back a folder deleted locally**, for the item moved into it on Drive to stay on
   both sides. The `delete_remote` of the folder waits for it (`ops::local_rename_into`), and
   is replaced by that of each other item the folder contained (`renames::bring_back`).
+- **It keeps a local file that already has the name** (`daemon::moves`). The disk is looked
+  at just before the rename, so a file the daemon has not seen yet is kept too:
+  - with **the same content**, a single file is left. The Drive file of the local one, if it
+    has one, is deleted by its id (`renames::merge_into`), unless a newer version of it waits
+    to be downloaded;
+  - with **another content**, the renamed item keeps the name as on Drive, and the local file
+    becomes the local version of a [conflict](#conflicts) (`conflict::move_aside`).
+- **A folder joins a local one of the same name**, file by file, as above. The local folder
+  is that of the renamed one from then on. If the former was on Drive too, Drive keeps the
+  two folders of that name, each with its files.
+- **It waits for a name that is being given up** (`renames::settle_clashes`):
+  - by a file that is gone from the disk, whose deletion or rename is about to be reported.
+    If its deletion is already queued, the row is set apart like that of a replaced item;
+  - by an item deleted or renamed on Drive too, whose `delete_local` or `rename_local` has
+    not run yet. Two files that swap their names wait for each other: after
+    `SETTLING_ATTEMPTS`, one of them becomes a conflict copy;
+  - by a folder on Drive under another name, whose `rename_remote` has not run yet.
 
-The local version of a [conflict](#conflicts), which the daemon renames itself, does not
-take the row along: it is a new file, and the row stays with the Drive file.
+The version from Drive of an [edit conflict](#conflicts) keeps the row: the local version,
+which the daemon renames itself, does not take it along and is a new file.
 
 ## Deletions on Drive
 
@@ -350,8 +367,9 @@ parent path:
 When a directory `rename_local` finds its destination already populated (a child
 downloaded into the new path first, under an eventual-consistency cascade), it
 **merges** the source subtree into the destination and drops the emptied source
-instead of failing with `ENOTEMPTY`; the DB rewrite drops the stale source row
-on a path collision. Together these make a remote folder rename converge however
+instead of failing with `ENOTEMPTY`. The DB rewrite (`items::rename_subtree`) drops the
+source row when the one at the new path is that of the same Drive item, or of one still to
+be downloaded; another file there is an error, never dropped. Together these make a remote folder rename converge however
 Drive orders or splits the underlying change events (issue #19).
 
 ## Native Google Docs
@@ -421,6 +439,11 @@ surfaced via `air-drive status`.
 One is looked for when a change is read from Drive (`apply_remote`), and again when the
 bytes of its [download](#from-events-to-operations) are there: the file may have been
 edited while it waited, was tried again, or while the daemon was stopped.
+
+A file renamed on Drive to the name of a local one with another content opens one too. The
+renamed file keeps the name, and unlike the local version of an edit, the local file is one
+of its own: its row goes with it, so its Drive file is renamed, or it is uploaded under its
+new name if it was not on Drive (`renames::set_aside`).
 
 The two paths **follow the renames** of either file, or of a folder above it, made locally
 or on Drive, in the transaction that moves the rows (`conflicts::follow`). The user settles

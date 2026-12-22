@@ -33,7 +33,9 @@ use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::conflicts;
 use crate::state::items::ItemId;
+use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
+use crate::state::{renames, unix_now};
 
 /// Compute the conflict-renamed sibling for a local path:
 /// `doc.txt` → `doc.conflict-20260518T093000Z.txt`. Extension-less files get
@@ -110,8 +112,49 @@ pub async fn open_conflict(
     Ok(conflict_local)
 }
 
+/// Keep the local file at `path` as the local version of a conflict, for `keeper` to take its
+/// name: a Drive item renamed there, or not on disk yet. Unlike in [`open_conflict`], the file
+/// is not that Drive item: its own row, and its Drive file if it has one, are renamed with it
+/// (see [`renames::set_aside`]).
+///
+/// Nothing is changed when it fails.
+pub async fn move_aside(
+    db: &Db,
+    mapping_id: MappingId,
+    local_root: &Path,
+    path: &Path,
+    keeper: Option<ItemId>,
+) -> Result<()> {
+    let now = unix_now();
+    let aside = free_conflict_path(path, now);
+    let from = strip_root(path, local_root)?;
+    let to = strip_root(&aside, local_root)?;
+    tokio::fs::rename(path, &aside).await?;
+    if let Err(e) = renames::set_aside(db.connection(), mapping_id, keeper, &from, &to, now).await {
+        tokio::fs::rename(&aside, path).await?;
+        return Err(e);
+    }
+    tracing::warn!(
+        canonical = %from,
+        conflict = %to,
+        "a file from Drive takes the name of a local one, which is kept as a conflict"
+    );
+    Ok(())
+}
+
+/// [`conflict_path_for`], later by as many seconds as it takes for nothing to be there.
+fn free_conflict_path(canonical: &Path, mut unix_now: i64) -> PathBuf {
+    loop {
+        let path = conflict_path_for(canonical, unix_now);
+        if !is_there(&path) {
+            return path;
+        }
+        unix_now += 1;
+    }
+}
+
 /// Whether the rename of `from`, the path of `item`, to `to` is the one [`open_conflict`]
-/// made. The user can make the same one later: `from` then holds nothing any more, while
+/// or [`move_aside`] made. The user can make the same one later: `from` then holds nothing any more, while
 /// the version from Drive is there, or on its way, after the daemon's.
 pub async fn set_aside(
     db: &Db,
@@ -151,7 +194,8 @@ pub async fn cleanup_on_local_delete(db: &Db, relative_path: &str) -> Result<()>
     Ok(())
 }
 
-fn strip_root(absolute: &Path, root: &Path) -> Result<String> {
+/// The `/`-separated path of `absolute`, relative to `root`.
+pub(crate) fn strip_root(absolute: &Path, root: &Path) -> Result<String> {
     let rel = absolute
         .strip_prefix(root)
         .map_err(|e| Error::Mapping(format!("strip_prefix: {e}")))?;

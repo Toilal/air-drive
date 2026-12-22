@@ -9,6 +9,7 @@
 pub mod file_status;
 pub mod in_flight;
 pub mod lock;
+mod moves;
 pub mod pause;
 pub mod runtime;
 

@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{LocalDeleteMode, SymlinkPolicy};
 use crate::daemon::in_flight::InFlightOps;
+use crate::daemon::moves;
 use crate::daemon::pause::PauseState;
 use crate::drive::http::DriveHttp;
 use crate::engine::staging::{FileState, Staged, is_there};
@@ -937,7 +938,8 @@ async fn path_on_disk(db: &Db, renamed: ops::RenamePayload) -> Result<String> {
 /// where its row tells is an error, for the rename or the deletion that explains it to be
 /// reported before the next attempt. Otherwise the rows alone are left to move.
 ///
-/// A folder deleted locally comes back for what was moved into it on Drive.
+/// A folder deleted locally comes back for what was moved into it on Drive. What is already
+/// at `new_rel` is kept (see [`moves`]).
 async fn rename_on_disk(
     db: &Db,
     local_root: &Path,
@@ -947,12 +949,25 @@ async fn rename_on_disk(
 ) -> Result<()> {
     let old_local = local_root.join(&item.relative_path);
     let new_local = local_root.join(new_rel);
+    let conn = db.connection();
+    let root = local_root.to_owned();
+    let on_disk = move |path: &str| is_there(&root.join(path));
 
-    let mut renamed = tokio::fs::rename(&old_local, &new_local).await;
+    let clash = renames::settle_clashes(
+        conn,
+        item,
+        new_rel,
+        is_settling,
+        on_disk.clone(),
+        unix_now(),
+    );
+    if let Some(path) = clash.await? {
+        return Err(Error::Mapping(format!(
+            "what was at {path} is still to be settled"
+        )));
+    }
+    let mut renamed = moves::rename(db, item.mapping_id, local_root, &old_local, &new_local).await;
     if is_not_found(&renamed) && is_there(&old_local) {
-        let root = local_root.to_owned();
-        let on_disk = move |path: &str| is_there(&root.join(path));
-        let conn = db.connection();
         let was_deleted =
             renames::bring_back(conn, item.mapping_id, new_rel, on_disk, unix_now()).await?;
         if is_settling
@@ -967,38 +982,22 @@ async fn rename_on_disk(
         if let Some(folder) = new_local.parent() {
             tokio::fs::create_dir_all(folder).await.map_err(Error::Io)?;
         }
-        renamed = tokio::fs::rename(&old_local, &new_local).await;
+        renamed = moves::rename(db, item.mapping_id, local_root, &old_local, &new_local).await;
     }
-    match renamed {
-        Ok(()) => Ok(()),
-        // Already moved, by an attempt that was interrupted or by the user.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if is_settling && !is_there(&new_local) {
-                return Err(Error::Mapping(format!("{} is gone", old_local.display())));
-            }
-            Ok(())
-        }
-        // Destination already exists and is non-empty: under a Drive
-        // eventual-consistency cascade a child can be downloaded into the
-        // *new* path before this rename runs (#19), so a plain rename
-        // would `ENOTEMPTY` forever. Merge the source subtree into the
-        // destination and drop the emptied source instead — the op then
-        // converges. `AlreadyExists` covers backends that report EEXIST.
-        Err(e)
-            if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
-                || e.kind() == std::io::ErrorKind::AlreadyExists =>
-        {
-            tokio::task::spawn_blocking(move || merge_move_dir(&old_local, &new_local))
-                .await
-                .map_err(|e| Error::Mapping(format!("merge_move_dir join: {e}")))?
-                .map_err(Error::Io)
-        }
-        Err(e) => Err(Error::Io(e)),
+    if !is_not_found(&renamed) {
+        return renamed;
     }
+    // Already moved, by an attempt that was interrupted or by the user. What is there
+    // before the item was ever written is something else.
+    let is_taken = is_there(&new_local);
+    if (is_taken && item.is_import_pending()) || (!is_taken && is_settling) {
+        return Err(Error::Mapping(format!("{} is gone", old_local.display())));
+    }
+    Ok(())
 }
 
-fn is_not_found(result: &std::io::Result<()>) -> bool {
-    matches!(result, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+fn is_not_found(result: &Result<()>) -> bool {
+    matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Walk `parent_rel` segment by segment under `root_id`, creating missing Drive
@@ -1044,9 +1043,12 @@ async fn ensure_remote_folder(
             current = id.clone();
             continue;
         }
+        // Two folders on Drive can have the same name: the one of the row is the right one.
+        let linked = row.as_ref().and_then(|r| r.remote_id.as_ref());
         let existing = children
             .into_iter()
-            .find(|c| c.is_folder() && c.name == seg && !misnamed.contains(&c.id));
+            .filter(|c| c.is_folder() && c.name == seg && !misnamed.contains(&c.id))
+            .min_by_key(|c| linked != Some(&c.id));
         current = match existing {
             Some(f) => f.id,
             None if !local_root.join(&cumulative).is_dir() => {
@@ -1111,33 +1113,6 @@ fn split_parent(rel: &str) -> (&str, &str) {
         Some((parent, name)) => (parent, name),
         None => ("", rel),
     }
-}
-
-/// Move every entry of `src` into `dst` (which already exists), recursing into
-/// subdirectories that exist on both sides, then remove the emptied `src`. Used
-/// when a directory `RenameLocal` finds its destination already populated — a
-/// file having been downloaded into the new path before the rename ran, under a
-/// Drive eventual-consistency cascade (#19). A plain `fs::rename` `ENOTEMPTY`s
-/// there; merging converges instead. Overwriting a file with the byte-identical
-/// copy that already arrived is harmless (same Drive object).
-///
-/// Synchronous (`std::fs`) so it can recurse without boxing; the caller runs it
-/// on a blocking thread.
-fn merge_move_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() && to.is_dir() {
-            merge_move_dir(&from, &to)?;
-        } else {
-            // File / symlink, or a directory whose destination doesn't exist yet:
-            // a plain rename moves it (overwriting a destination file).
-            std::fs::rename(&from, &to)?;
-        }
-    }
-    std::fs::remove_dir(src)
 }
 
 /// How long to wait before trying Drive again when it could not be reached: a minute at
@@ -2211,34 +2186,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn what_is_at_the_new_path_is_not_a_file_still_to_be_downloaded() {
+        let q = Queue::new().await;
+        q.push("a", Operation::Download, 1).await;
+        let conn = q.db.connection();
+        let item = items::get_by_relative_path(conn, q.mapping_id, "a");
+        let id = item.await.unwrap().unwrap().id;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("b"), b"local").unwrap();
+        for (state, is_done) in [
+            (items::ItemState::PendingLocal, false),
+            (items::ItemState::Synced, true),
+        ] {
+            items::set_state(conn, id, state).await.unwrap();
+            let item = items::get_by_id(conn, id).await.unwrap().unwrap();
+            let renamed = rename_on_disk(&q.db, root.path(), &item, "b", false).await;
+            assert_eq!(renamed.is_ok(), is_done);
+        }
+    }
+
     #[test]
     fn split_parent_works() {
         assert_eq!(split_parent("a.txt"), ("", "a.txt"));
         assert_eq!(split_parent("dir/a.txt"), ("dir", "a.txt"));
         assert_eq!(split_parent("a/b/c.txt"), ("a/b", "c.txt"));
-    }
-
-    #[test]
-    fn merge_move_dir_merges_into_existing_destination() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("docs");
-        let dst = tmp.path().join("documents");
-        // Source subtree (the pre-rename local copy).
-        std::fs::create_dir_all(src.join("sub")).unwrap();
-        std::fs::write(src.join("spec.txt"), b"payload").unwrap();
-        std::fs::write(src.join("sub/nested.txt"), b"nested").unwrap();
-        // Destination already exists with a byte-identical overlapping file — the
-        // child the cascade downloaded into the new path before the rename ran.
-        std::fs::create_dir_all(&dst).unwrap();
-        std::fs::write(dst.join("spec.txt"), b"payload").unwrap();
-
-        merge_move_dir(&src, &dst).unwrap();
-
-        assert!(!src.exists(), "emptied source dir must be removed");
-        assert_eq!(std::fs::read(dst.join("spec.txt")).unwrap(), b"payload");
-        assert_eq!(
-            std::fs::read(dst.join("sub/nested.txt")).unwrap(),
-            b"nested"
-        );
     }
 }

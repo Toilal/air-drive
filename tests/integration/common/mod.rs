@@ -193,7 +193,7 @@ impl DriveState {
     }
 
     /// What a trashed folder contains is in the trash with it.
-    fn trash_below(&mut self, folder_id: &str) {
+    pub fn trash_below(&mut self, folder_id: &str) {
         let children: Vec<String> = self
             .files
             .values()
