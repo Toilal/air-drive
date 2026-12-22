@@ -12,7 +12,7 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::engine::staging::is_there;
+use crate::engine::staging::{FileState, is_there};
 use crate::error::{Error, Result};
 use crate::reconcile::{conflict, fingerprint};
 use crate::state::items::{self, SyncItem};
@@ -130,20 +130,21 @@ async fn is_queued_at(
 /// Whether two regular files are identical, the one at `replaced` staying the same while they
 /// are compared. One that cannot be read is not.
 async fn have_same_content(kept: &Path, replaced: &Path) -> bool {
-    async fn state(path: &Path) -> Result<Option<(u64, std::time::SystemTime)>> {
-        let file = tokio::fs::symlink_metadata(path).await?;
-        Ok(file.is_file().then_some((file.len(), file.modified()?)))
-    }
-    let compare = async || -> Result<bool> {
-        let (Some((size, _)), Some(before)) = (state(kept).await?, state(replaced).await?) else {
-            return Ok(false);
-        };
-        Ok(size == before.0
-            && fingerprint::compute_local(kept).await?
-                == fingerprint::compute_local(replaced).await?
-            && state(replaced).await? == Some(before))
+    let size = |path: &Path| {
+        let file = std::fs::symlink_metadata(path).ok()?;
+        file.is_file().then_some(file.len())
     };
-    compare().await.unwrap_or(false)
+    let before = FileState::read(replaced);
+    if size(kept).is_none() || size(kept) != size(replaced) {
+        return false;
+    }
+    let (Ok(kept), Ok(found)) = (
+        fingerprint::compute_local(kept).await,
+        fingerprint::compute_local(replaced).await,
+    ) else {
+        return false;
+    };
+    kept == found && FileState::read(replaced) == before
 }
 
 #[cfg(test)]

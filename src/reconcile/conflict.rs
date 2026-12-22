@@ -69,12 +69,7 @@ pub async fn open_conflict(
     local_root: &Path,
     unix_now: i64,
 ) -> Result<PathBuf> {
-    let mut named_at = unix_now;
-    let mut conflict_local = conflict_path_for(canonical_local, named_at);
-    while is_there(&conflict_local) {
-        named_at += 1;
-        conflict_local = conflict_path_for(canonical_local, named_at);
-    }
+    let conflict_local = free_conflict_path(canonical_local, unix_now);
     if canonical_local.exists() {
         std::fs::rename(canonical_local, &conflict_local).map_err(|e| {
             Error::Mapping(format!(
@@ -142,7 +137,8 @@ pub async fn move_aside(
     Ok(())
 }
 
-/// [`conflict_path_for`], later by as many seconds as it takes for nothing to be there.
+/// [`conflict_path_for`], later by as many seconds as it takes for nothing to be there: a file
+/// can have two conflicts within a second.
 fn free_conflict_path(canonical: &Path, mut unix_now: i64) -> PathBuf {
     loop {
         let path = conflict_path_for(canonical, unix_now);
