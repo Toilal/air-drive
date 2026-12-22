@@ -628,6 +628,7 @@ async fn execute(
                                 settle_remote_deletion(db, local_root, symlinks, &item, left)
                                     .await?;
                             }
+                            Err(e2) if e2.is_access_failure() => return Err(e2),
                             Err(e2) => {
                                 tracing::warn!(
                                     relative_path = %item.relative_path,
@@ -1563,6 +1564,26 @@ mod tests {
         assert_eq!(waiting.attempts, 0);
         assert_eq!(waiting.last_error.as_deref(), Some("revoked"));
         assert_eq!(d.blocked().await, Some(BlockedKind::Auth));
+    }
+
+    #[tokio::test]
+    async fn a_shared_file_is_only_skipped_when_drive_refuses_to_remove_it() {
+        for (status, skipped) in [(401, false), (403, true)] {
+            let d = Dispatch::new(status, |_: &str| {
+                Err(Error::DriveHttp {
+                    status: 403,
+                    body: "insufficientFilePermissions".into(),
+                })
+            })
+            .await;
+            d.push("a.txt", Operation::DeleteRemote).await;
+            d.run_until(async || d.nothing_is_due().await).await;
+            let conn = d.q.db.connection();
+            let row = items::get_by_relative_path(conn, d.q.mapping_id, "a.txt").await;
+            let state = row.unwrap().unwrap().state;
+            assert_eq!(state == items::ItemState::Skipped, skipped, "{status}");
+            assert_eq!(d.queued().await.is_empty(), skipped, "{status}");
+        }
     }
 
     #[tokio::test]

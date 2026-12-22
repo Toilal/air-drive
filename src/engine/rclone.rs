@@ -193,7 +193,7 @@ impl RcloneEngine {
     /// the account, its own error is returned.
     async fn failure(&self, stderr: String) -> Error {
         match self.http.probe().await {
-            Err(e) if e.is_transient() || matches!(e, Error::Oauth(_)) => {
+            Err(e) if e.is_access_failure() => {
                 tracing::warn!(target: "rclone", %stderr, "rclone failed without access to Drive");
                 e
             }

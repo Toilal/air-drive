@@ -133,6 +133,12 @@ impl Error {
         }
     }
 
+    /// Whether Drive could not be used at all: unreachable, unavailable or refusing the
+    /// account. It tells nothing about the item of the request.
+    pub fn is_access_failure(&self) -> bool {
+        self.is_transient() || matches!(self, Error::Oauth(_))
+    }
+
     /// True for a Drive `403` whose body carries the `insufficientFilePermissions`
     /// reason: the authenticated user may not mutate this file (typically because
     /// they are not its owner — e.g. trying to trash a file merely shared with
@@ -193,6 +199,7 @@ mod tests {
             Error::Network("connection refused".into()),
         ] {
             assert!(transient.is_transient(), "{transient:?}");
+            assert!(transient.is_access_failure(), "{transient:?}");
         }
         for fatal in [
             http(404, "not found"),
@@ -202,6 +209,8 @@ mod tests {
             Error::Rclone { stderr: "".into() },
         ] {
             assert!(!fatal.is_transient(), "{fatal:?}");
+            let is_account = matches!(fatal, Error::Oauth(_));
+            assert_eq!(fatal.is_access_failure(), is_account, "{fatal:?}");
         }
     }
 
