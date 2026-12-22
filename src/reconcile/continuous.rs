@@ -525,7 +525,10 @@ pub async fn apply_remote(
                 {
                     let above = change.folders.split_last().map_or(&[][..], |(_, f)| f);
                     enqueue_local_rename(db, &dir, new_parent, above).await?;
-                    if file_name(&rel) != file_name(&item.relative_path) {
+                    // A name it had on Drive meanwhile can still be queued.
+                    if file_name(&rel) != file_name(&item.relative_path)
+                        || ops::is_queued(db.connection(), item.id, Operation::RenameLocal).await?
+                    {
                         enqueue_local_rename(db, &item, &rel, &change.folders).await?;
                     }
                 } else {

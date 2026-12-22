@@ -3820,6 +3820,27 @@ async fn us2_17_file_changed_or_renamed_on_drive_with_its_folder_while_paused_fo
 }
 
 #[tokio::test]
+async fn us2_17_file_renamed_on_drive_with_its_folder_then_back_keeps_its_name() {
+    let s = Synced::start_held(&["d/", "d/a.txt"], Held::Paused).await;
+    s.wait_first_poll().await;
+    let renamed = s.page_token();
+    {
+        let mut st = s.mock.state.lock().unwrap();
+        s.rename_on_drive_with(&mut st, ("d", "e"), ("d/a.txt", "b.txt"), b"v0", false);
+    }
+    let read = wait_until(T_REMOTE_TO_LOCAL, || async { s.page_token() != renamed });
+    assert!(read.await);
+    let undone = s.page_token();
+    s.move_on_drive("d/a.txt", "d", "a.txt");
+    let read = wait_until(T_REMOTE_TO_LOCAL, || async { s.page_token() != undone });
+    assert!(read.await);
+    s.release(Held::Paused);
+    s.nothing_waits().await;
+    s.converges(&[("e", "d", FOLDER), ("e/a.txt", "d/a.txt", V0)])
+        .await;
+}
+
+#[tokio::test]
 async fn us2_17_file_changed_on_drive_with_its_folder_keeps_a_local_edit() {
     let s = Synced::start_held(&["d/", "d/a.txt"], Held::Paused).await;
     s.wait_first_poll().await;

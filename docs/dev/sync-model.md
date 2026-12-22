@@ -373,7 +373,8 @@ parent path:
   folder. So the daemon enqueues the `rename_local` for the **directory** — an
   idempotent subtree move that carries every child and removes the old path.
   What Drive reports of the child itself is applied too: its own `rename_local` when its
-  name changed, and a `download` when its md5 did.
+  name changed, or when one to a name it had meanwhile is still queued, and a `download`
+  when its md5 changed.
 - **Different parent id** → a genuine move into another folder → per-file
   `rename_local`.
 
