@@ -134,6 +134,14 @@ pub struct RenamePayload {
     pub folder_id: Option<String>,
 }
 
+/// Payload for `Upload`, from its first attempt on.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct UploadPayload {
+    /// The md5 of each content it tried to send, for Drive may have got one although no
+    /// answer came.
+    pub sent: Vec<String>,
+}
+
 /// Payload for `RenameRemote`. Without one, the Drive item is moved to where its row is when
 /// the operation runs.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -371,6 +379,61 @@ pub async fn drop_older(conn: &Connection, op: &PendingOperation) -> Result<()> 
     conn.call(move |c| {
         c.execute(
             "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2 AND id < ?3",
+            params![item.0, kind.as_sql(), id.0],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Record in an `Upload` the md5 of what it is about to send (see [`UploadPayload`]).
+pub async fn record_sending(conn: &Connection, op: &PendingOperation, md5: &str) -> Result<()> {
+    let mut payload = match op.payload {
+        Some(_) => decode_payload::<UploadPayload>(&op.payload)?,
+        None => UploadPayload::default(),
+    };
+    if payload.sent.iter().any(|sent| sent == md5) {
+        return Ok(());
+    }
+    payload.sent.push(md5.to_owned());
+    let (id, payload) = (op.id, encode_payload(&payload));
+    conn.call(move |c| {
+        c.execute(
+            "UPDATE pending_operation SET payload = ?1 WHERE id = ?2",
+            params![payload, id.0],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// The md5 of what the queued `Upload`s of an item tried to send: Drive may have it, the
+/// answer being lost.
+pub async fn maybe_sent(conn: &Connection, item: ItemId) -> Result<Vec<String>> {
+    conn.call(move |c| {
+        Ok(c.prepare(
+            "SELECT DISTINCT sent.value
+             FROM pending_operation o, json_each(o.payload, '$.sent') sent
+             WHERE o.sync_item_id = ?1 AND o.op = ?2",
+        )?
+        .query_map(params![item.0, Operation::Upload.as_sql()], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Once `op`, an `Upload`, has found or put on Drive a version that is known: drop those
+/// queued before it, and what those queued since tried to send.
+pub async fn settle_uploads(conn: &Connection, op: &PendingOperation) -> Result<()> {
+    drop_older(conn, op).await?;
+    let (id, item, kind) = (op.id, op.sync_item_id, op.op);
+    conn.call(move |c| {
+        c.execute(
+            "UPDATE pending_operation SET payload = NULL
+             WHERE sync_item_id = ?1 AND op = ?2 AND id > ?3",
             params![item.0, kind.as_sql(), id.0],
         )?;
         Ok(())
@@ -1043,6 +1106,38 @@ mod tests {
         finish(conn, &get(&db, done).await).await.unwrap();
         let left: Vec<_> = all(conn).await.unwrap().iter().map(|op| op.id).collect();
         assert_eq!(left, [other, retried, later]);
+    }
+
+    #[tokio::test]
+    async fn what_uploads_tried_to_send_is_known_until_one_succeeds() {
+        let (_tmp, db, item) = open_temp_with_item().await;
+        let conn = db.connection();
+        let older = queue(&db, item, Operation::Upload, 1, 9).await;
+        let done = queue(&db, item, Operation::Upload, 0, 1).await;
+        let later = queue(&db, item, Operation::Upload, 0, 9).await;
+        assert!(maybe_sent(conn, item).await.unwrap().is_empty());
+        for (op, md5) in [
+            (older, "v1"),
+            (older, "v2"),
+            (older, "v1"),
+            (done, "v2"),
+            (done, "v3"),
+            (later, "v4"),
+        ] {
+            record_sending(conn, &get(&db, op).await, md5)
+                .await
+                .unwrap();
+        }
+        let mut sent = maybe_sent(conn, item).await.unwrap();
+        sent.sort();
+        assert_eq!(sent, ["v1", "v2", "v3", "v4"]);
+
+        let done = get(&db, done).await;
+        settle_uploads(conn, &done).await.unwrap();
+        finish(conn, &done).await.unwrap();
+        assert!(maybe_sent(conn, item).await.unwrap().is_empty());
+        let left: Vec<_> = all(conn).await.unwrap().iter().map(|op| op.id).collect();
+        assert_eq!(left, [later]);
     }
 
     #[tokio::test]

@@ -1969,12 +1969,14 @@ impl Synced {
         };
         let applied = wait_until(T_REMOTE_TO_LOCAL, || async {
             with_state_db(&self.fx, |c| {
-                c.query_row("SELECT page_token FROM drive_change_cursor", [], |r| {
-                    r.get::<_, String>(0)
-                })
+                c.query_row(
+                    "SELECT CAST(page_token AS INTEGER) FROM drive_change_cursor",
+                    [],
+                    |r| r.get::<_, usize>(0),
+                )
             })
             .unwrap()
-                == reported.to_string()
+                >= reported
         });
         assert!(applied.await, "the changes should be applied");
     }
@@ -2729,6 +2731,12 @@ impl Synced {
         self.report(&mut st, &self.ids[was]);
     }
 
+    /// [`Self::edit_on_drive`], for a daemon that has not read the change yet.
+    fn edit_on_drive_unread(&self, was: &str, content: &[u8]) {
+        self.edit_on_drive(was, content);
+        self.mock.state.lock().unwrap().change_log.pop();
+    }
+
     /// Have `changes.list` report the file again, last.
     fn report(&self, st: &mut common::DriveState, id: &str) {
         st.change_log.push(ChangeEntry {
@@ -3166,6 +3174,204 @@ async fn us2_19_edit_made_while_stopped_of_a_file_whose_download_was_given_up_is
     s.write("a.txt", b"mine");
     s.run().await;
     s.keeps_both_edits("a.txt").await;
+}
+
+// ---------------------------------------------------------------------------
+// an edit is sent over the version it was made on only
+// ---------------------------------------------------------------------------
+
+impl Synced {
+    fn updates(&self, set: impl FnOnce(&mut common::Updates)) {
+        set(&mut self.mock.state.lock().unwrap().updates);
+    }
+
+    fn updates_received(&self) -> usize {
+        self.mock.state.lock().unwrap().updates.received
+    }
+
+    fn content_on_drive(&self, was: &str) -> Vec<u8> {
+        self.mock.state.lock().unwrap().files[&self.ids[was]]
+            .content
+            .clone()
+    }
+
+    /// Wait until an operation of this kind has failed with such an error.
+    async fn wait_failed(&self, op: &str, error: &str) {
+        let failed = wait_until(T_LOCAL_TO_REMOTE, || async {
+            with_state_db(&self.fx, |c| {
+                c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pending_operation
+                                    WHERE op = ?1 AND instr(last_error, ?2))",
+                    [op, error],
+                    |r| r.get::<_, bool>(0),
+                )
+            })
+            .unwrap()
+        });
+        assert!(failed.await, "{op} should fail with {error}");
+    }
+}
+
+#[tokio::test]
+async fn us2_20_edit_sent_before_a_change_on_drive_is_read_keeps_both() {
+    let s = Synced::start(&["a.txt"]).await;
+    s.wait_first_poll().await;
+    s.edit_on_drive_unread("a.txt", b"theirs");
+    s.write("a.txt", b"mine");
+    let opened = wait_until(T_LOCAL_TO_REMOTE, || async { !s.conflicts().is_empty() });
+    assert!(opened.await, "a conflict should be open: {:?}", s.live());
+    s.report_again().await;
+    assert_eq!(s.updates_received(), 0);
+    s.keeps_both_edits("a.txt").await;
+}
+
+#[tokio::test]
+async fn us2_20_file_saved_through_a_new_one_after_an_unread_change_keeps_both() {
+    let s = Synced::start(&["a.txt"]).await;
+    s.wait_first_poll().await;
+    s.edit_on_drive_unread("a.txt", b"theirs");
+    s.write("a.txt.new", b"mine");
+    s.rename("a.txt.new", "a.txt");
+    s.keeps_both_edits("a.txt").await;
+}
+
+#[tokio::test]
+async fn us2_20_edits_made_on_one_side_only_are_all_sent() {
+    let s = Synced::start(&["a.txt"]).await;
+    s.wait_first_poll().await;
+    for (sent, content) in [b"v1", b"v2", b"v3"].iter().enumerate() {
+        s.write("a.txt", *content);
+        s.wait_content("a.txt", *content).await;
+        assert_eq!(s.updates_received(), sent + 1);
+    }
+    for content in [b"w1", b"w2", b"w3"] {
+        s.write("a.txt", content);
+    }
+    s.wait_content("a.txt", b"w3").await;
+    s.report_again().await;
+    s.nothing_waits().await;
+    assert_eq!(s.conflicts(), []);
+    s.converges(&[("a.txt", "a.txt", Some(b"w3"))]).await;
+}
+
+#[tokio::test]
+async fn us2_20_same_change_made_on_both_sides_sends_nothing() {
+    let s = Synced::start(&["a.txt"]).await;
+    s.wait_first_poll().await;
+    s.edit_on_drive_unread("a.txt", b"same");
+    s.write("a.txt", b"same");
+    let recorded = wait_until(T_LOCAL_TO_REMOTE, || async {
+        let md5: String = with_state_db(&s.fx, |c| {
+            c.query_row("SELECT md5 FROM sync_item", [], |r| r.get(0))
+        })
+        .unwrap();
+        md5 == common::hex_md5(b"same")
+    });
+    assert!(recorded.await);
+    s.report_again().await;
+    s.nothing_waits().await;
+    assert_eq!(s.updates_received(), 0);
+    assert_eq!(s.conflicts(), []);
+    s.converges(&[("a.txt", "a.txt", Some(b"same"))]).await;
+}
+
+#[tokio::test]
+async fn us2_20_edit_of_a_file_whose_download_was_given_up_leaves_the_drive_version() {
+    let mut s = Synced::start(&["a.txt"]).await;
+    s.wait_first_poll().await;
+    s.downloads(|d| d.failing = true);
+    s.edit_on_drive("a.txt", b"theirs");
+    s.wait_downloads(1, 1).await;
+    let given_up = async |s: &Synced| {
+        s.one_attempt_left();
+        let given_up = wait_until(T_LOCAL_TO_REMOTE, || async {
+            s.status()["failed"]["count"] == 1
+        });
+        assert!(given_up.await, "{:#}", s.status());
+    };
+    given_up(&s).await;
+
+    s.write("a.txt", b"mine");
+    let edit_seen = wait_until(T_LOCAL_TO_REMOTE, || async {
+        s.status()["pending"]["downloads"] == 1
+    });
+    assert!(edit_seen.await, "{:#}", s.status());
+    s.wait_queued("upload", 0).await;
+    given_up(&s).await;
+    assert_eq!(s.content_on_drive("a.txt"), b"theirs");
+    assert_eq!(s.updates_received(), 0);
+    assert_eq!(s.fx.walk_local(), [("a.txt".to_owned(), b"mine".to_vec())]);
+
+    s.stop().await;
+    s.downloads(|d| d.failing = false);
+    s.run().await;
+    s.keeps_both_edits("a.txt").await;
+}
+
+/// The poller reports the daemon's own version before the upload is tried again, which sends
+/// nothing when the file is as it was then.
+#[tokio::test]
+async fn us2_20_edit_made_after_an_upload_whose_answer_was_lost_is_sent() {
+    for (last, updates) in [(b"v2", 2), (b"v0", 2), (b"v1", 1)] {
+        let s = Synced::start(&["a.txt"]).await;
+        s.wait_first_poll().await;
+        s.updates(|u| u.answer_lost = true);
+        s.write("a.txt", b"v1");
+        s.wait_failed("upload", "HTTP 400").await;
+        assert_eq!(s.content_on_drive("a.txt"), b"v1");
+        s.cli("pause");
+        s.updates(|u| u.answer_lost = false);
+        s.write("a.txt", last);
+        s.wait_queued("upload", 2).await;
+        s.report_again().await;
+        assert_eq!(s.conflicts(), []);
+        s.cli("resume");
+        s.wait_content("a.txt", last).await;
+        s.nothing_waits().await;
+        assert_eq!(s.updates_received(), updates);
+        assert_eq!(s.conflicts(), []);
+        s.converges(&[("a.txt", "a.txt", Some(last))]).await;
+    }
+}
+
+#[tokio::test]
+async fn us2_20_edit_made_after_the_daemon_was_killed_during_an_upload_is_sent() {
+    let mut s = Synced::start(&["a.txt"]).await;
+    s.wait_first_poll().await;
+    s.updates(|u| u.delay = Duration::from_secs(60));
+    s.write("a.txt", b"v1");
+    s.wait_content("a.txt", b"v1").await;
+    s.daemon.take().unwrap().kill().await;
+    s.updates(|u| u.delay = Duration::ZERO);
+    s.write("a.txt", b"v2");
+    s.run().await;
+    s.wait_content("a.txt", b"v2").await;
+    s.nothing_waits().await;
+    assert_eq!(s.conflicts(), []);
+    s.converges(&[("a.txt", "a.txt", Some(b"v2"))]).await;
+}
+
+#[tokio::test]
+async fn us2_20_edit_of_a_file_changed_and_trashed_on_drive_goes_to_the_desktop_trash() {
+    let mut s = Synced::start(&["a.txt"]).await;
+    s.wait_first_poll().await;
+    s.edit_on_drive_unread("a.txt", b"theirs");
+    let set_trashed = |s: &Synced| {
+        let mut st = s.mock.state.lock().unwrap();
+        st.files.get_mut(&s.ids["a.txt"]).unwrap().trashed = true;
+    };
+    set_trashed(&s);
+    s.write("a.txt", b"mine");
+    s.wait_failed("upload", "in the trash").await;
+    s.report(&mut s.mock.state.lock().unwrap(), &s.ids["a.txt"]);
+    let gone = wait_until(T_REMOTE_TO_LOCAL, || async { !s.local("a.txt").exists() });
+    assert!(gone.await);
+    s.nothing_waits().await;
+    let in_trash = s.fx.data_home.join("Trash/files/a.txt");
+    assert_eq!(std::fs::read(in_trash).unwrap(), b"mine");
+    assert_eq!(s.content_on_drive("a.txt"), b"theirs");
+    assert_eq!(s.updates_received(), 0);
+    s.stop().await;
 }
 
 // ---------------------------------------------------------------------------

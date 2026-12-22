@@ -98,6 +98,18 @@ pub struct DriveState {
     pub downloads: Downloads,
     /// The folder Drive's alias `root` stands for.
     pub my_drive: Option<String>,
+    pub updates: Updates,
+}
+
+/// How the mock answers the updates of file contents, all of which it carries out.
+#[derive(Debug, Default)]
+pub struct Updates {
+    /// How many it got so far.
+    pub received: usize,
+    /// The answer is an error, that the HTTP layer does not retry.
+    pub answer_lost: bool,
+    /// How long the answer takes to arrive.
+    pub delay: Duration,
 }
 
 /// How the mock answers the downloads of file contents.
@@ -126,6 +138,7 @@ impl DriveState {
             next_token: 1,
             change_log: Vec::new(),
             downloads: Downloads::default(),
+            updates: Updates::default(),
             my_drive: None,
         }
     }
@@ -740,6 +753,7 @@ impl Respond for MediaUpdateResponder {
     fn respond(&self, req: &Request) -> ResponseTemplate {
         let id = last_path_segment(req.url.path());
         let mut st = self.0.lock().unwrap();
+        st.updates.received += 1;
         let Some(f) = st.files.get_mut(&id) else {
             return ResponseTemplate::new(404);
         };
@@ -750,7 +764,12 @@ impl Respond for MediaUpdateResponder {
             file_id: id,
             removed: false,
         });
-        ResponseTemplate::new(200).set_body_json(file_to_value(&clone))
+        if st.updates.answer_lost {
+            return ResponseTemplate::new(400);
+        }
+        ResponseTemplate::new(200)
+            .set_delay(st.updates.delay)
+            .set_body_json(file_to_value(&clone))
     }
 }
 
@@ -1209,6 +1228,11 @@ impl DaemonProcess {
     /// the lock-contention error message names the running PID.
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Stop it at once, whatever it is doing.
+    pub async fn kill(mut self) {
+        self.child.kill().await.expect("kill the daemon");
     }
 
     /// Send `SIGTERM` and wait up to 10 s for the daemon to drain. Falls back to

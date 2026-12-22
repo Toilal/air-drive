@@ -104,6 +104,10 @@ spawns would dominate. `RcloneEngine` realises them as one `rclone copy
 at `info`); `HttpEngine` as a per-file loop. The reconciler still owns all policy
 — the engine only moves the exact paths it is handed.
 
+`update` is told which versions it may replace. Every engine compares them with the one Drive
+has just before it sends anything, and sends nothing over another one. See
+[Uploading an edit](sync-model.md#from-events-to-operations).
+
 `download` only stages the bytes, and returns them with their size and md5
 (`staging::Staged`). The dispatcher compares them with the local file, which may have been
 edited meanwhile, before it puts them in place. See

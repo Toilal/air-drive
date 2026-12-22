@@ -29,10 +29,11 @@ use crate::config::{LocalDeleteMode, SymlinkPolicy};
 use crate::daemon::in_flight::InFlightOps;
 use crate::daemon::moves;
 use crate::daemon::pause::PauseState;
+use crate::drive::changes::RemoteChange;
 use crate::drive::http::DriveHttp;
 use crate::drive::root::RemoteRoot;
 use crate::engine::staging::{FileState, Staged, is_there};
-use crate::engine::{RemoteFile, SyncEngine};
+use crate::engine::{RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
 use crate::reconcile::{conflict, continuous, fingerprint};
 use crate::state::Db;
@@ -322,8 +323,8 @@ fn uploaded_fingerprint(remote: RemoteFile, size: i64, md5: String) -> (i64, Str
 /// - Deleted locally: its deletion waits for the renames queued before it, and for what was
 ///   moved into it on Drive to be moved there on disk, which cancels it.
 ///
-/// An upload waits for the download of the same file: it would replace on Drive a version
-/// not seen here yet, which the download compares with the local one (see [`place`]).
+/// An upload waits for the download of the same file: Drive has a version not seen here yet,
+/// which the download compares with the local one (see [`place`]).
 ///
 /// An item renamed on Drive waits for its new name to be free (see
 /// [`clashes::to_run_before`]), without counting an attempt.
@@ -515,6 +516,9 @@ async fn execute(
         Operation::Upload => {
             let local = local_root.join(&item.relative_path);
             if !local.is_file() {
+                if item.trashed_at.is_some() {
+                    return Ok(());
+                }
                 // Its deletion or its rename is about to be reported. The first drops
                 // this op with the row, the second gives the row its new path.
                 return Err(Error::Mapping(format!("{} is gone", local.display())));
@@ -545,23 +549,46 @@ async fn execute(
             // (cf. `reconcile::continuous::apply_local`). If the file's current
             // hash matches what `sync_item` already records, the event was either
             // a no-op `mv`/`touch` or the watcher-echo of a Download we just
-            // performed — skip the engine call entirely.
-            if item.md5.as_deref() == Some(&md5) && item.size == Some(size) {
+            // performed — skip the engine call entirely. Unless Drive may have got
+            // something else since, from an upload whose answer was lost.
+            let conn = db.connection();
+            let maybe_sent = ops::maybe_sent(conn, item.id).await?;
+            if item.md5.as_deref() == Some(&md5) && item.size == Some(size) && maybe_sent.is_empty()
+            {
                 if item.remote_id.is_some() {
                     items::mark_synced_if_pending(db.connection(), item.id).await?;
                 }
                 return Ok(());
             }
 
+            ops::record_sending(conn, op, &md5).await?;
             match item.remote_id.as_deref() {
                 Some(rid) => {
+                    // A retry sends nothing when Drive has the content already, so that is
+                    // not a version to replace.
+                    let mut replaces = maybe_sent;
+                    replaces.extend(item.synced_md5().map(str::to_owned));
+                    replaces.retain(|version| *version != md5);
                     // Mark the existing remote ID as in-flight so the poller's
                     // `apply_remote` skips the change event Drive will emit for
                     // this update. Guard drops at function return → set cleared
                     // automatically, even on the error path.
-                    let _guard = in_flight.mark(rid);
-                    let rf = engine.update(rid, &local).await?;
-                    let (size, md5) = uploaded_fingerprint(rf, size, md5);
+                    let guard = in_flight.mark(rid);
+                    let updated = engine.update(rid, &local, &replaces).await;
+                    if !matches!(updated, Ok(Updated::Sent(_))) {
+                        let _applying = batch_gate.lock().await;
+                        if let Some(change) = guard.into_skipped() {
+                            apply_skipped(db, &item, local_root, in_flight, change).await;
+                        }
+                    }
+                    let on_drive = match updated? {
+                        Updated::OtherVersion(version) if version.md5.as_ref() != Some(&md5) => {
+                            fetch_version(db, item.id, version).await?;
+                            return ops::settle_uploads(conn, op).await;
+                        }
+                        Updated::Sent(file) | Updated::OtherVersion(file) => file,
+                    };
+                    let (size, md5) = uploaded_fingerprint(on_drive, size, md5);
                     items::update_fingerprint(
                         db.connection(),
                         item.id,
@@ -613,6 +640,7 @@ async fn execute(
                 }
             }
             items::mark_synced_if_pending(db.connection(), item.id).await?;
+            ops::settle_uploads(conn, op).await?;
         }
 
         // The item was trashed on Drive meanwhile and its local copy is already
@@ -822,6 +850,44 @@ async fn execute(
     Ok(())
 }
 
+/// Queue the download of a version found on Drive instead of the one an edit was made on:
+/// once the bytes are there, [`place`] keeps both.
+async fn fetch_version(db: &Db, item: items::ItemId, version: RemoteFile) -> Result<()> {
+    let conn = db.connection();
+    if ops::download_of(conn, item, MAX_ATTEMPTS, &[])
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    ops::drop_given_up(conn, item, Operation::Download).await?;
+    let payload = ops::encode_payload(&ops::DownloadPayload {
+        remote_id: version.id,
+        size: version.size,
+        md5: version.md5.unwrap_or_default(),
+    });
+    ops::enqueue(conn, item, Operation::Download, Some(&payload), unix_now()).await?;
+    Ok(())
+}
+
+/// Apply a change of `item` that was taken for the echo of an update that sent nothing.
+async fn apply_skipped(
+    db: &Db,
+    item: &items::SyncItem,
+    local_root: &Path,
+    in_flight: &InFlightOps,
+    change: RemoteChange,
+) {
+    let applied = continuous::apply_remote(change, db, item.mapping_id, local_root, in_flight);
+    if let Err(e) = applied.await {
+        tracing::warn!(
+            relative_path = %item.relative_path,
+            error = %e,
+            "a change made on Drive could not be applied"
+        );
+    }
+}
+
 /// Put the content just received from Drive for the file of `op` where its row is, unless
 /// the local file has it already or was the only one edited.
 ///
@@ -865,11 +931,11 @@ async fn place(
         {
             continue;
         }
-        let synced = item.md5.as_ref().filter(|_| !item.is_import_pending());
-        let is_edited = found.is_some() && found.as_ref() != synced;
+        let synced = item.synced_md5();
+        let is_edited = found.is_some() && found.as_deref() != synced;
         if found.as_ref() == Some(&version.md5) {
             // Nothing to write.
-        } else if is_edited && synced == Some(&version.md5) {
+        } else if is_edited && synced == Some(version.md5.as_str()) {
             // The start-up scan may have left the edit to this download.
             ops::enqueue(conn, item.id, Operation::Upload, None, unix_now()).await?;
         } else {
@@ -1274,8 +1340,8 @@ mod tests {
         async fn upload(&self, _: &Path, _: &str, name: &str) -> Result<RemoteFile> {
             self.answer(name)
         }
-        async fn update(&self, id: &str, _: &Path) -> Result<RemoteFile> {
-            self.answer(id)
+        async fn update(&self, id: &str, _: &Path, _: &[String]) -> Result<Updated> {
+            self.answer(id).map(Updated::Sent)
         }
         async fn download(&self, id: &str, local_root: &Path) -> Result<Staged> {
             self.answer(id)?;
@@ -1319,6 +1385,7 @@ mod tests {
         engine: Arc<StubEngine<F>>,
         drive: wiremock::MockServer,
         root: tempfile::TempDir,
+        in_flight: InFlightOps,
     }
 
     impl<F: Fn(&str) -> Result<()> + Send + Sync + 'static> Dispatch<F> {
@@ -1328,6 +1395,7 @@ mod tests {
                 engine: Arc::new(StubEngine(answer, Default::default())),
                 drive: wiremock::MockServer::start().await,
                 root: tempfile::tempdir().unwrap(),
+                in_flight: InFlightOps::new(),
             };
             dispatch.drive_answers(status).await;
             dispatch
@@ -1397,7 +1465,7 @@ mod tests {
                 Arc::new(RemoteRoot::new("root-id".to_owned())),
                 Arc::new(Notify::new()),
                 cancel.clone(),
-                InFlightOps::new(),
+                self.in_flight.clone(),
                 PauseState::new(),
                 broadcast::channel(1).0,
                 LocalDeleteMode::Permanent,
@@ -1493,6 +1561,7 @@ mod tests {
             q: d.q,
             drive: d.drive,
             root: d.root,
+            in_flight: d.in_flight,
         };
         d.drive_answers(200).await;
         d.push("due.txt", Operation::RenameRemote).await;
@@ -1598,6 +1667,38 @@ mod tests {
         d.run_until(async || d.queued().await.is_empty()).await;
         assert_eq!(d.engine.calls(), 0);
         assert_eq!(d.blocked().await, Some(BlockedKind::Transient));
+    }
+
+    /// Nothing sent, Drive will not report the file again.
+    #[tokio::test]
+    async fn a_change_read_while_an_update_is_refused_is_applied() {
+        let in_flight = InFlightOps::new();
+        let polled = in_flight.clone();
+        let mut d = Dispatch::new(200, move |target: &str| {
+            let file = crate::drive::changes::FileSnapshot {
+                id: target.to_owned(),
+                name: target.to_owned(),
+                mime_type: "text/plain".into(),
+                size: Some(1),
+                md5: Some("md5".into()),
+                parents: vec!["root".into()],
+                trashed: true,
+            };
+            assert!(polled.skips(&RemoteChange {
+                file_id: target.to_owned(),
+                removed: false,
+                file: Some(file),
+                relative_path: Some(target.to_owned()),
+                folders: Vec::new(),
+            }));
+            Err(Error::Drive("in the trash".into()))
+        })
+        .await;
+        d.in_flight = in_flight;
+        d.push("a.txt", Operation::Upload).await;
+        d.run_until(async || d.queued().await.is_empty()).await;
+        assert_eq!(d.engine.calls(), 1);
+        assert!(!d.root.path().join("a.txt").exists());
     }
 
     /// What it leaves to do on Drive waits, and holds nothing else.
