@@ -469,7 +469,8 @@ pub async fn startup_local_scan(
                 let (size, md5) = fingerprint::compute_local(&abs).await?;
                 let changed_locally =
                     item.md5.as_deref() != Some(md5.as_str()) || item.size != Some(size);
-                if changed_locally {
+                let is_queued = ops::is_queued(db.connection(), item.id, Operation::Upload).await?;
+                if changed_locally && !is_queued {
                     continuous::apply_local(
                         WatchEvent::Modified(abs),
                         db,
@@ -480,7 +481,7 @@ pub async fn startup_local_scan(
                     .await?;
                     replayed += 1;
                 } else if item.kind == ItemKind::File {
-                    // Back as it was while its deletion is still queued.
+                    // It can be back while its deletion is still queued.
                     ops::cancel_remote_delete(db.connection(), &item).await?;
                 }
             }
@@ -515,9 +516,12 @@ pub async fn startup_local_scan(
         {
             continue;
         }
-        if ops::is_queued(db.connection(), item.id, Operation::Download).await? {
-            // It is about to be written. The daemon may have set the local version aside
-            // itself, for a conflict that is still open.
+        let conn = db.connection();
+        // With a download queued, it is about to be written: the daemon may have set the
+        // local version aside itself, for a conflict that is still open.
+        if ops::is_queued(conn, item.id, Operation::Download).await?
+            || ops::is_queued(conn, item.id, Operation::DeleteRemote).await?
+        {
             continue;
         }
         continuous::apply_local(
@@ -774,12 +778,62 @@ async fn record_synced_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{accounts, mapping};
 
     #[test]
     fn split_parent_root_vs_nested() {
         assert_eq!(split_parent("a.txt"), ("", "a.txt"));
         assert_eq!(split_parent("dir/a.txt"), ("dir", "a.txt"));
         assert_eq!(split_parent("a/b/c.txt"), ("a/b", "c.txt"));
+    }
+
+    /// As when the daemon is started several times without network.
+    #[tokio::test]
+    async fn startup_local_scan_queues_each_change_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+            .await
+            .unwrap();
+        let mut ids = HashMap::new();
+        for path in ["back.txt", "changed.txt", "gone.txt"] {
+            let (id, md5) = (Some(path.to_owned()), "v0".to_owned());
+            record_synced_item(&db, mapping_id, path, id, 2, md5)
+                .await
+                .unwrap();
+            let item = items::get_by_relative_path(conn, mapping_id, path).await;
+            ids.insert(path, item.unwrap().unwrap().id);
+        }
+        for path in ["back.txt", "changed.txt", "created.txt"] {
+            std::fs::write(root.join(path), "v1").unwrap();
+        }
+        let now = unix_now();
+        for op in [Operation::Upload, Operation::DeleteRemote] {
+            ops::enqueue(conn, ids["back.txt"], op, None, now)
+                .await
+                .unwrap();
+        }
+
+        for replayed in [3, 0] {
+            let scanned = startup_local_scan(&db, mapping_id, &root, &[], SymlinkPolicy::Skip);
+            assert_eq!(scanned.await.unwrap(), replayed);
+            let mut queued = Vec::new();
+            for op in ops::all(conn).await.unwrap() {
+                let item = items::get_by_id(conn, op.sync_item_id).await.unwrap();
+                queued.push((item.unwrap().relative_path, op.op));
+            }
+            let expected = [
+                ("back.txt", Operation::Upload),
+                ("changed.txt", Operation::Upload),
+                ("created.txt", Operation::Upload),
+                ("gone.txt", Operation::DeleteRemote),
+            ];
+            assert_eq!(queued, expected.map(|(path, op)| (path.to_owned(), op)));
+        }
     }
 
     #[test]
