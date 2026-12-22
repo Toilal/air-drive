@@ -7,7 +7,12 @@
 //! an echo of our own write — skipped. If it matches the local file's current
 //! md5, it's a pure remote-side edit — straight Download. The third case is
 //! a conflict: both sides drifted from the last-synced fingerprint
-//! independently. Per Q2 of the clarification round the remote version keeps
+//! independently.
+//!
+//! The local file may also be edited once the Download is queued, so the dispatcher
+//! makes the same comparison once the bytes have arrived, before it writes them.
+//!
+//! Per Q2 of the clarification round the remote version keeps
 //! the canonical name; the local version is renamed to
 //! `<stem>.conflict-YYYYMMDDTHHMMSSZ.<ext>` and a [`conflict_record`] row
 //! is inserted. Both files then flow through the normal pipelines (Download
@@ -62,7 +67,12 @@ pub async fn open_conflict(
     local_root: &Path,
     unix_now: i64,
 ) -> Result<PathBuf> {
-    let conflict_local = conflict_path_for(canonical_local, unix_now);
+    let mut named_at = unix_now;
+    let mut conflict_local = conflict_path_for(canonical_local, named_at);
+    while is_there(&conflict_local) {
+        named_at += 1;
+        conflict_local = conflict_path_for(canonical_local, named_at);
+    }
     if canonical_local.exists() {
         std::fs::rename(canonical_local, &conflict_local).map_err(|e| {
             Error::Mapping(format!(
@@ -218,6 +228,22 @@ mod tests {
         let canonical = Path::new("/x/.env");
         let got = conflict_path_for(canonical, TS_FIXED);
         assert_eq!(got.to_string_lossy(), format!("/x/.env.conflict-{TS_STR}"));
+    }
+
+    #[tokio::test]
+    async fn a_second_conflict_in_the_same_second_keeps_the_first_copy() {
+        let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let canonical = root.join("doc.txt");
+        for content in ["first", "second"] {
+            std::fs::write(&canonical, content).unwrap();
+            let copy = open_conflict(&db, item, &canonical, "doc.txt", &root, TS_FIXED)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(copy).unwrap(), content);
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
     }
 
     #[test]

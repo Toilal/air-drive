@@ -25,10 +25,10 @@ use crate::config::{LocalDeleteMode, SymlinkPolicy};
 use crate::daemon::in_flight::InFlightOps;
 use crate::daemon::pause::PauseState;
 use crate::drive::http::DriveHttp;
-use crate::engine::staging::is_there;
+use crate::engine::staging::{FileState, Staged, is_there};
 use crate::engine::{RemoteFile, SyncEngine};
 use crate::error::{Error, Result};
-use crate::reconcile::{continuous, fingerprint};
+use crate::reconcile::{conflict, continuous, fingerprint};
 use crate::state::Db;
 use crate::state::items;
 use crate::state::mapping::MappingId;
@@ -61,6 +61,9 @@ const PARKED_FOREVER: i64 = 32_503_680_000;
 
 /// How long a local rename may take to reach the rows, with a wide margin.
 const RENAME_SEEN_WITHIN: Duration = debounce::DEFAULT_WINDOW.saturating_mul(5);
+
+/// How many times a file that changes while it is compared is looked at again at once.
+const PLACING_TRIES: usize = 5;
 
 /// Daemon dispatcher loop.
 ///
@@ -282,6 +285,9 @@ fn uploaded_fingerprint(remote: RemoteFile, size: i64, md5: String) -> (i64, Str
 ///   it, and waits for the moves of what is below, whatever the order of the changes.
 /// - Deleted locally: its deletion waits for the renames queued before it, and for what was
 ///   moved into it on Drive to be moved there on disk, which cancels it.
+///
+/// An upload waits for the download of the same file: it would replace on Drive a version
+/// not seen here yet, which the download compares with the local one (see [`place`]).
 async fn next_op(db: &Db, now: i64) -> Result<Option<PendingOperation>> {
     let conn = db.connection();
     // The cap lets an operation go soon after the one it waits for is cancelled.
@@ -298,6 +304,15 @@ async fn next_op(db: &Db, now: i64) -> Result<Option<PendingOperation>> {
                 ops::postpone(conn, op.id, wait_for(&rename)).await?;
                 continue;
             }
+        }
+        if op.op == Operation::Upload
+            && let Some(download) = ops::download_of(conn, op.sync_item_id, MAX_ATTEMPTS).await?
+        {
+            if download.next_attempt_at <= now {
+                return Ok(Some(download));
+            }
+            ops::postpone(conn, op.id, wait_for(&download)).await?;
+            continue;
         }
         if op.op != Operation::DeleteLocal {
             return Ok(Some(op));
@@ -419,9 +434,7 @@ async fn execute(
     batch_gate: &Mutex<()>,
     op: &PendingOperation,
 ) -> Result<()> {
-    let mut item = items::get_by_id(db.connection(), op.sync_item_id)
-        .await?
-        .ok_or_else(|| Error::Mapping(format!("sync_item {} vanished", op.sync_item_id.0)))?;
+    let mut item = item_of(db, op).await?;
 
     tracing::debug!(
         op_id = op.id.0,
@@ -542,54 +555,8 @@ async fn execute(
 
         Operation::Download => {
             let dl: ops::DownloadPayload = ops::decode_payload(&op.payload)?;
-            let remote_id = dl.remote_id.as_str();
-            let item = once_rename_is_seen(db, local_root, item).await?;
-            if item.trashed_at.is_some() {
-                return Ok(());
-            }
-            let local = local_root.join(&item.relative_path);
-            if let Some(parent) = local.parent() {
-                tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::StorageFull {
-                        // Don't try to write partials when the disk is full.
-                        Error::Mapping(format!("ENOSPC creating parent of {}", local.display()))
-                    } else {
-                        Error::Io(e)
-                    }
-                })?;
-            }
-            let replaces = is_there(&local);
-            if let Err(e) = engine.download(remote_id, &local, local_root).await {
-                if !replaces || is_there(&local) {
-                    return Err(e);
-                }
-                // At once: if the file was deleted, its deletion would reach Drive before
-                // a retry, and take along the version that was never seen here.
-                tracing::info!(op_id = op.id.0, error = %e, "gone during its download; again");
-                return Box::pin(execute(
-                    db,
-                    engine,
-                    http,
-                    local_root,
-                    remote_root_id,
-                    in_flight,
-                    local_deletes,
-                    symlinks,
-                    batch_gate,
-                    op,
-                ))
-                .await;
-            }
-
-            let (size, md5) = fingerprint::compute_local(&local).await?;
-            items::update_fingerprint(db.connection(), item.id, Some(size), Some(&md5), unix_now())
-                .await?;
-            // Make sure the sync_item knows the remote_id, in case this was a
-            // brand-new remote create.
-            if item.remote_id.as_deref() != Some(remote_id) {
-                items::set_remote_id(db.connection(), item.id, remote_id).await?;
-            }
-            items::mark_synced_if_pending(db.connection(), item.id).await?;
+            let version = engine.download(&dl.remote_id, local_root).await?;
+            place(db, batch_gate, local_root, op, &dl.remote_id, &version).await?;
         }
 
         Operation::DeleteRemote => {
@@ -769,6 +736,91 @@ async fn execute(
         }
     }
     Ok(())
+}
+
+/// Put the content just received from Drive for the file of `op` where its row is, unless
+/// the local file has it already or was the only one edited.
+///
+/// What is on disk is looked at now, not when the download was queued, and is compared with
+/// the last version synced and with the content received, not with the one announced then.
+/// An edit made on both sides is a conflict. Whatever changes meanwhile, in the rows or on
+/// disk, has everything looked at again.
+async fn place(
+    db: &Db,
+    batch_gate: &Mutex<()>,
+    local_root: &Path,
+    op: &PendingOperation,
+    remote_id: &str,
+    version: &Staged,
+) -> Result<()> {
+    let conn = db.connection();
+    for _ in 0..PLACING_TRIES {
+        let item = item_of(db, op).await?;
+        let item = once_rename_is_seen(db, local_root, item).await?;
+        if item.trashed_at.is_some() {
+            return Ok(());
+        }
+        let local = local_root.join(&item.relative_path);
+        let is_gone = is_missing(db, local_root, &item).await?;
+        let state = FileState::read(&local);
+        let found = if local.is_file() {
+            match fingerprint::compute_local(&local).await {
+                Ok((_, md5)) => Some(md5),
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+
+        // The rows stay still from here on.
+        let _placing = batch_gate.lock().await;
+        if item_of(db, op).await? != item
+            || is_missing(db, local_root, &item).await? != is_gone
+            || FileState::read(&local) != state
+        {
+            continue;
+        }
+        let synced = item.md5.as_ref().filter(|_| !item.is_import_pending());
+        let is_edited = found.is_some() && found.as_ref() != synced;
+        if found.as_ref() == Some(&version.md5) {
+            // Nothing to write.
+        } else if is_edited && synced == Some(&version.md5) {
+            // The start-up scan may have left the edit to this download.
+            ops::enqueue(conn, item.id, Operation::Upload, None, unix_now()).await?;
+        } else {
+            let mut replaces = state;
+            if is_edited {
+                let path = &item.relative_path;
+                conflict::open_conflict(db, item.id, &local, path, local_root, unix_now()).await?;
+                replaces = None;
+            }
+            if let Some(parent) = local.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            version.promote(&local, replaces)?;
+        }
+
+        let (size, md5) = (Some(version.size), Some(version.md5.as_str()));
+        items::update_fingerprint(conn, item.id, size, md5, unix_now()).await?;
+        // Make sure the sync_item knows the remote_id, in case this was a
+        // brand-new remote create.
+        if item.remote_id.as_deref() != Some(remote_id) {
+            items::set_remote_id(conn, item.id, remote_id).await?;
+        }
+        items::mark_synced_if_pending(conn, item.id).await?;
+        return ops::drop_older(conn, op).await;
+    }
+    Err(Error::Mapping(format!(
+        "the file of sync_item {} keeps changing",
+        op.sync_item_id.0
+    )))
+}
+
+async fn item_of(db: &Db, op: &PendingOperation) -> Result<items::SyncItem> {
+    items::get_by_id(db.connection(), op.sync_item_id)
+        .await?
+        .ok_or_else(|| Error::Mapping(format!("sync_item {} vanished", op.sync_item_id.0)))
 }
 
 /// The row of a file about to be written, matching the disk. When the file, or a folder
@@ -1061,6 +1113,7 @@ fn backoff_seconds(attempt: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::staging;
 
     #[test]
     fn backoff_climbs_then_caps() {
@@ -1304,6 +1357,278 @@ mod tests {
             if waits {
                 assert_eq!(q.next(5).await, Some(rename));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_waits_for_the_download_of_the_same_file() {
+        let q = Queue::new().await;
+        let upload = q.push("a.txt", Operation::Upload, 1).await;
+        let other = q.push("b.txt", Operation::Upload, 2).await;
+        let conn = q.db.connection();
+        let item = items::get_by_relative_path(conn, q.mapping_id, "a.txt")
+            .await
+            .unwrap()
+            .unwrap();
+        let download = ops::enqueue(conn, item.id, Operation::Download, None, 5)
+            .await
+            .unwrap();
+        assert_eq!(q.next(1).await, None);
+        assert_eq!(q.next(2).await, Some(other));
+        ops::delete(conn, other).await.unwrap();
+        assert_eq!(q.next(5).await, Some(download));
+
+        for _ in 0..MAX_ATTEMPTS {
+            ops::mark_attempt(conn, download, None, PARKED_FOREVER)
+                .await
+                .unwrap();
+        }
+        assert_eq!(q.next(5).await, Some(upload));
+    }
+
+    /// `a.txt`, last synced as `synced`, for which `theirs` was just received from Drive.
+    struct Received {
+        q: Queue,
+        root: tempfile::TempDir,
+        item: items::ItemId,
+        gate: Mutex<()>,
+    }
+
+    impl Received {
+        async fn new(on_disk: Option<&str>, synced: Option<&str>) -> Self {
+            let q = Queue::new().await;
+            let conn = q.db.connection();
+            q.push("a.txt", Operation::Download, 2).await;
+            let row = items::get_by_relative_path(conn, q.mapping_id, "a.txt");
+            let item = row.await.unwrap().unwrap().id;
+            let md5 = synced.map(md5_of);
+            items::update_fingerprint(conn, item, Some(2), md5.as_deref(), 1)
+                .await
+                .unwrap();
+            let root = tempfile::tempdir().unwrap();
+            if let Some(content) = on_disk {
+                std::fs::write(root.path().join("a.txt"), content).unwrap();
+            }
+            Self {
+                q,
+                root,
+                item,
+                gate: Mutex::new(()),
+            }
+        }
+
+        async fn place(&self) {
+            let conn = self.q.db.connection();
+            let op = ops::next_due(conn, 2).await.unwrap().unwrap();
+            let path = staging::stage_path(self.root.path(), "op").unwrap();
+            std::fs::write(&path, b"theirs").unwrap();
+            let version = Staged::new(path).await.unwrap();
+            place(
+                &self.q.db,
+                &self.gate,
+                self.root.path(),
+                &op,
+                "a.txt",
+                &version,
+            )
+            .await
+            .unwrap();
+            let item = items::get_by_id(conn, self.item).await.unwrap().unwrap();
+            assert_eq!(item.md5, Some(md5_of("theirs")));
+            assert_eq!(item.state, items::ItemState::Synced);
+        }
+
+        /// The files, those of a conflict under the name `<stem>.conflict`.
+        fn files(&self) -> Vec<(String, String)> {
+            let mut files: Vec<_> = std::fs::read_dir(self.root.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().is_file())
+                .map(|e| {
+                    let name = e.file_name().into_string().unwrap();
+                    let name = match name.split_once("-20") {
+                        Some((copy, _)) => copy.to_owned(),
+                        None => name,
+                    };
+                    (name, std::fs::read_to_string(e.path()).unwrap())
+                })
+                .collect();
+            files.sort();
+            files
+        }
+
+        async fn is_queued(&self, op: Operation) -> bool {
+            let conn = self.q.db.connection();
+            ops::is_queued(conn, self.item, op).await.unwrap()
+        }
+    }
+
+    fn md5_of(content: &str) -> String {
+        use md5::Digest;
+        hex::encode(md5::Md5::digest(content))
+    }
+
+    fn named(files: &[(&str, &str)]) -> Vec<(String, String)> {
+        files
+            .iter()
+            .map(|(name, content)| ((*name).to_owned(), (*content).to_owned()))
+            .collect()
+    }
+
+    const THEIRS: &[(&str, &str)] = &[("a.txt", "theirs")];
+    const BOTH: &[(&str, &str)] = &[("a.conflict", "mine"), ("a.txt", "theirs")];
+
+    #[tokio::test]
+    async fn what_is_received_is_compared_with_the_file_and_the_last_version_synced() {
+        for (on_disk, synced, files) in [
+            (None, Some("v0"), THEIRS),
+            (Some("v0"), Some("v0"), THEIRS),
+            (Some("theirs"), Some("v0"), THEIRS),
+            (Some("mine"), Some("v0"), BOTH),
+            (Some("mine"), None, BOTH),
+        ] {
+            let r = Received::new(on_disk, synced).await;
+            r.place().await;
+            assert_eq!(r.files(), named(files), "{on_disk:?} {synced:?}");
+            assert!(!r.is_queued(Operation::Upload).await);
+        }
+    }
+
+    /// The download was queued for a version that Drive does not have any more.
+    #[tokio::test]
+    async fn an_edit_of_the_version_received_is_not_a_conflict() {
+        let r = Received::new(Some("mine"), Some("theirs")).await;
+        r.place().await;
+        assert_eq!(r.files(), named(&[("a.txt", "mine")]));
+        assert!(r.is_queued(Operation::Upload).await);
+    }
+
+    #[tokio::test]
+    async fn a_file_created_where_a_new_drive_file_goes_is_not_an_edit_of_it() {
+        let r = Received::new(Some("mine"), Some("theirs")).await;
+        items::set_state(r.q.db.connection(), r.item, items::ItemState::PendingLocal)
+            .await
+            .unwrap();
+        r.place().await;
+        assert_eq!(r.files(), named(BOTH));
+    }
+
+    #[tokio::test]
+    async fn a_download_drops_the_older_ones_of_the_same_file() {
+        let r = Received::new(Some("v0"), Some("v0")).await;
+        let conn = r.q.db.connection();
+        let older = ops::next_due(conn, 2).await.unwrap().unwrap().id;
+        for at in [1, 3] {
+            ops::enqueue(conn, r.item, Operation::Download, None, at)
+                .await
+                .unwrap();
+        }
+        r.place().await;
+        assert!(!ops::exists(conn, older).await.unwrap());
+        assert!(ops::next_due(conn, 3).await.unwrap().is_some());
+    }
+
+    /// Place what was received, `change` being made once the file was compared.
+    async fn place_while(r: &Received, change: impl AsyncFnOnce()) {
+        let held = r.gate.lock().await;
+        let change = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            change().await;
+            drop(held);
+        };
+        tokio::join!(r.place(), change);
+    }
+
+    /// As a program does that hides its writes to an encrypted container.
+    #[tokio::test]
+    async fn an_edit_that_keeps_the_size_and_the_date_of_the_file_is_seen() {
+        let r = Received::new(Some("v0"), Some("v0")).await;
+        place_while(&r, async || {
+            let path = r.root.path().join("a.txt");
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let mut file = std::fs::File::options().write(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut file, b"v9").unwrap();
+            file.set_modified(modified).unwrap();
+        })
+        .await;
+        let files = [("a.conflict", "v9"), ("a.txt", "theirs")];
+        assert_eq!(r.files(), named(&files));
+    }
+
+    #[tokio::test]
+    async fn another_file_that_took_the_name_meanwhile_is_left_alone() {
+        let r = Received::new(Some("mine"), Some("v0")).await;
+        place_while(&r, async || {
+            let path = |name: &str| r.root.path().join(name);
+            std::fs::rename(path("a.txt"), path("b.txt")).unwrap();
+            renames::follow_local(r.q.db.connection(), r.item, "b.txt", 2)
+                .await
+                .unwrap();
+            std::fs::write(path("a.txt"), "other").unwrap();
+        })
+        .await;
+        let files = [
+            ("a.txt", "other"),
+            ("b.conflict", "mine"),
+            ("b.txt", "theirs"),
+        ];
+        assert_eq!(r.files(), named(&files));
+    }
+
+    /// The rows follow the rename before or after the file is looked at again.
+    #[tokio::test]
+    async fn a_folder_renamed_meanwhile_is_not_created_again_for_a_new_file() {
+        for is_seen_first in [true, false] {
+            let r = Received::new(None, None).await;
+            let conn = r.q.db.connection();
+            r.q.push("d/", Operation::Upload, 9).await;
+            items::set_relative_path(conn, r.item, "d/a.txt")
+                .await
+                .unwrap();
+            items::set_state(conn, r.item, items::ItemState::PendingLocal)
+                .await
+                .unwrap();
+            let path = |name: &str| r.root.path().join(name);
+            std::fs::create_dir(path("d")).unwrap();
+            let held = r.gate.lock().await;
+            let rename = async {
+                let wait = || tokio::time::sleep(Duration::from_millis(300));
+                wait().await;
+                std::fs::rename(path("d"), path("e")).unwrap();
+                let held = is_seen_first.then_some(held);
+                if held.is_none() {
+                    wait().await;
+                }
+                let folder = items::get_by_relative_path(conn, r.q.mapping_id, "d");
+                let folder = folder.await.unwrap().unwrap();
+                renames::follow_local(conn, folder.id, "e", 2)
+                    .await
+                    .unwrap();
+                drop(held);
+            };
+            tokio::join!(r.place(), rename);
+            assert_eq!(std::fs::read(path("e/a.txt")).unwrap(), b"theirs");
+            assert!(!path("d").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_changes_while_it_is_compared_is_compared_again() {
+        for (on_disk, change, files) in [
+            (Some("v0"), Some("mine"), BOTH),
+            (None, Some("mine"), BOTH),
+            (Some("mine"), None, THEIRS),
+        ] {
+            let r = Received::new(on_disk, Some("v0")).await;
+            place_while(&r, async || {
+                let path = r.root.path().join("a.txt");
+                match change {
+                    Some(content) => std::fs::write(path, content).unwrap(),
+                    None => std::fs::remove_file(path).unwrap(),
+                }
+            })
+            .await;
+            assert_eq!(r.files(), named(files), "{on_disk:?} {change:?}");
         }
     }
 

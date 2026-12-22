@@ -407,6 +407,30 @@ pub async fn local_rename_into(
     .map_err(Into::into)
 }
 
+/// The first pending `Download` of an item, among those tried fewer than `max_attempts`
+/// times.
+pub async fn download_of(
+    conn: &Connection,
+    item: ItemId,
+    max_attempts: i64,
+) -> Result<Option<PendingOperation>> {
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT id, sync_item_id, op, payload, attempts, next_attempt_at,
+                    last_error, enqueued_at
+             FROM pending_operation
+             WHERE sync_item_id = ?1 AND op = ?2 AND attempts < ?3
+             ORDER BY next_attempt_at ASC, id ASC
+             LIMIT 1",
+            params![item.0, Operation::Download.as_sql(), max_attempts],
+            row_to_pending,
+        )
+        .optional()?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Whether `relative_path`, or a folder above it, has a pending `DeleteLocal`.
 pub async fn is_local_delete_pending(
     conn: &Connection,

@@ -17,7 +17,7 @@ use serde_json::json;
 
 use crate::config::RemoteDeleteMode;
 use crate::drive::http::DriveHttp;
-use crate::engine::staging;
+use crate::engine::staging::{self, FileState, Staged};
 use crate::engine::{BulkDownload, BulkUpload, RemoteFile, SyncEngine};
 use crate::error::{Error, Result};
 
@@ -116,16 +116,11 @@ impl SyncEngine for HttpEngine {
         parse_remote_file(&response)
     }
 
-    async fn download(&self, remote_id: &str, local: &Path, local_root: &Path) -> Result<()> {
+    async fn download(&self, remote_id: &str, local_root: &Path) -> Result<Staged> {
         // Every download — even nested files (`dir/sub/leaf.txt`) — stages
         // under the SAME `<local_root>/.air-drive-partial/` directory so the
         // start-up orphan-sweep finds all leftovers in one place.
-        let op_id = format!(
-            "{remote_id}-{}",
-            local.file_name().and_then(|s| s.to_str()).unwrap_or("dest")
-        );
-        let staging_path = staging::stage_path(local_root, &op_id)?;
-        let replaces = staging::is_there(local);
+        let staging_path = staging::stage_path(local_root, remote_id)?;
 
         let path = format!("files/{remote_id}");
         let body = match self.http.get_bytes(&path, &[("alt", "media")]).await {
@@ -136,7 +131,7 @@ impl SyncEngine for HttpEngine {
             }
         };
         tokio::fs::write(&staging_path, &body).await?;
-        staging::promote(&staging_path, local, replaces)
+        Staged::new(staging_path).await
     }
 
     async fn move_remote(
@@ -206,7 +201,10 @@ impl SyncEngine for HttpEngine {
             if let Some(parent) = dest.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            self.download(&item.remote_id, &dest, local_root).await?;
+            let replaces = FileState::read(&dest);
+            self.download(&item.remote_id, local_root)
+                .await?
+                .promote(&dest, replaces)?;
         }
         Ok(())
     }

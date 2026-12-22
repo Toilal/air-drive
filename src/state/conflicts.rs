@@ -112,14 +112,14 @@ pub async fn delete(conn: &Connection, id: ConflictId) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::state::Db;
     use crate::state::items::{ItemKind, ItemState, NewSyncItem};
     use crate::state::tests::open_temp;
     use crate::state::{accounts, items, mapping};
 
-    async fn open_temp_with_item() -> (tempfile::TempDir, Db, ItemId) {
+    pub(crate) async fn open_temp_with_item() -> (tempfile::TempDir, Db, ItemId) {
         let (tmp, db) = open_temp().await;
         let account_id = accounts::upsert(db.connection(), "alice@gmail.com", 1)
             .await

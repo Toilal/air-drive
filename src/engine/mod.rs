@@ -28,6 +28,7 @@ pub mod staging;
 
 use std::path::Path;
 
+use crate::engine::staging::Staged;
 use crate::error::Result;
 
 /// Metadata returned by the remote side after a write.
@@ -86,18 +87,12 @@ pub trait SyncEngine: Send + Sync + 'static {
     /// daemon already knows.
     async fn update(&self, remote_id: &str, local: &Path) -> Result<RemoteFile>;
 
-    /// Fetch a Drive file to a local path. The implementation MUST stage the bytes
-    /// under `<local_root>/.air-drive-partial/<op-id>` and atomically rename into
-    /// `local` only after the bytes are fully written. `local_root`
-    /// is the watched folder root — passing it explicitly means staged downloads of
-    /// nested files (`dir/sub/file.txt`) still land in the single root-level
-    /// `.air-drive-partial/` rather than scattered through the tree where the
-    /// orphan-sweep can't find them on the next start-up.
-    ///
-    /// The caller creates the parent directory. When it is gone once the bytes are
-    /// there, or when `local` was there at the start and is gone, the implementation
-    /// MUST write nothing and fail: they were renamed or deleted meanwhile.
-    async fn download(&self, remote_id: &str, local: &Path, local_root: &Path) -> Result<()>;
+    /// Fetch the current content of a Drive file. The implementation MUST write the bytes
+    /// to [`staging::stage_path`], under `<local_root>/.air-drive-partial/`, where the
+    /// orphan-sweep finds them on the next start-up, and MUST touch nothing else: the
+    /// caller compares them with the local file, then puts them in place with
+    /// [`Staged::promote`]. `local_root` is the watched folder root.
+    async fn download(&self, remote_id: &str, local_root: &Path) -> Result<Staged>;
 
     /// Move and/or rename a remote file (no re-upload on rename).
     async fn move_remote(&self, remote_id: &str, new_parent_id: &str, new_name: &str)

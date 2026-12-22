@@ -102,6 +102,11 @@ spawns would dominate. `RcloneEngine` realises them as one `rclone copy
 at `info`); `HttpEngine` as a per-file loop. The reconciler still owns all policy
 — the engine only moves the exact paths it is handed.
 
+`download` only stages the bytes, and returns them with their size and md5
+(`staging::Staged`). The dispatcher compares them with the local file, which may have been
+edited meanwhile, before it puts them in place. See
+[Downloading](sync-model.md#from-events-to-operations).
+
 ## State
 
 All sync state — Drive `pageToken`, mapping, sync items, pending operations,

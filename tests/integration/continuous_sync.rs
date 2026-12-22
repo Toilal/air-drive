@@ -3224,6 +3224,179 @@ async fn us2_16_download_queued_by_an_earlier_version_is_carried_out() {
 }
 
 // ---------------------------------------------------------------------------
+// a file edited on both sides while its download waits
+// ---------------------------------------------------------------------------
+
+impl Synced {
+    /// Wait until the version from Drive is at `a.txt` and the local edit in the copy of a
+    /// conflict, on both sides. `was` is `"new"` for a file that was not there at the start.
+    async fn keeps_both_edits(self, was: &str) {
+        let opened = wait_until(T_REMOTE_TO_LOCAL, || async { !self.conflicts().is_empty() });
+        assert!(opened.await, "a conflict should be open: {:?}", self.live());
+        let conflicts = self.conflicts();
+        let [(original, copy)] = conflicts.as_slice() else {
+            panic!("one conflict should be open: {conflicts:?}");
+        };
+        assert_eq!(original, "a.txt");
+        self.converges(&[
+            (copy, "new", Some(b"mine")),
+            ("a.txt", was, Some(b"theirs")),
+        ])
+        .await;
+    }
+
+    /// Wait until the version from Drive is at `a.txt`, without a conflict nor an upload.
+    async fn takes_the_version_from_drive(self) {
+        self.nothing_waits().await;
+        assert_eq!(self.conflicts(), []);
+        self.converges(&[("a.txt", "a.txt", Some(b"theirs"))]).await;
+    }
+
+    fn touch(&self, rel: &str) {
+        let file = std::fs::File::options().append(true).open(self.local(rel));
+        file.unwrap()
+            .set_modified(std::time::SystemTime::now())
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn us2_18_edit_while_the_download_is_queued_is_kept() {
+    let s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    s.edit_on_drive("a.txt", b"theirs");
+    s.wait_downloads(1, 0).await;
+    s.write("a.txt", b"mine");
+    s.wait_queued("upload", 1).await;
+    s.release(Held::Paused);
+    s.keeps_both_edits("a.txt").await;
+}
+
+#[tokio::test]
+async fn us2_18_edit_while_the_bytes_arrive_is_kept() {
+    let s = Synced::start(&["a.txt"]).await;
+    s.wait_first_poll().await;
+    s.downloads(|d| d.delay = Duration::from_secs(2));
+    s.edit_on_drive("a.txt", b"theirs");
+    s.wait_download_started().await;
+    s.write("a.txt", b"mine");
+    s.downloads(|d| d.delay = Duration::ZERO);
+    s.keeps_both_edits("a.txt").await;
+}
+
+#[tokio::test]
+async fn us2_18_edit_while_the_download_waits_for_a_retry_is_not_sent_over_the_drive_version() {
+    let s = Synced::start(&["a.txt"]).await;
+    s.wait_first_poll().await;
+    s.downloads(|d| d.failing = true);
+    s.edit_on_drive("a.txt", b"theirs");
+    s.wait_downloads(1, 2).await;
+    s.write("a.txt", b"mine");
+    s.wait_queued("upload", 1).await;
+    s.wait_downloads(1, 3).await;
+    assert_eq!(
+        s.conflicts(),
+        [],
+        "the edit keeps its name until the bytes are there"
+    );
+    assert_eq!(s.fx.walk_local(), [("a.txt".to_owned(), b"mine".to_vec())]);
+    s.downloads(|d| d.failing = false);
+    s.keeps_both_edits("a.txt").await;
+}
+
+#[tokio::test]
+async fn us2_18_edit_made_while_the_daemon_is_stopped_with_a_download_queued_is_kept() {
+    let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    s.edit_on_drive("a.txt", b"theirs");
+    s.wait_downloads(1, 0).await;
+    s.stop().await;
+    s.write("a.txt", b"mine");
+    s.run().await;
+    s.keeps_both_edits("a.txt").await;
+}
+
+#[tokio::test]
+async fn us2_18_file_only_touched_while_its_download_waits_is_replaced() {
+    let s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    s.edit_on_drive("a.txt", b"theirs");
+    s.wait_downloads(1, 0).await;
+    s.touch("a.txt");
+    s.wait_queued("upload", 1).await;
+    s.release(Held::Paused);
+    s.takes_the_version_from_drive().await;
+}
+
+#[tokio::test]
+async fn us2_18_file_only_touched_while_the_bytes_arrive_is_replaced() {
+    let s = Synced::start(&["a.txt"]).await;
+    s.wait_first_poll().await;
+    s.downloads(|d| d.delay = Duration::from_secs(2));
+    s.edit_on_drive("a.txt", b"theirs");
+    s.wait_download_started().await;
+    s.touch("a.txt");
+    s.downloads(|d| d.delay = Duration::ZERO);
+    s.takes_the_version_from_drive().await;
+}
+
+#[tokio::test]
+async fn us2_18_same_edit_on_both_sides_while_the_download_is_queued_is_not_a_conflict() {
+    let s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    s.edit_on_drive("a.txt", b"theirs");
+    s.wait_downloads(1, 0).await;
+    s.write("a.txt", b"theirs");
+    s.wait_queued("upload", 1).await;
+    s.release(Held::Paused);
+    s.takes_the_version_from_drive().await;
+}
+
+/// Drive is back to the version last synced, and the queued download is of the other one.
+#[tokio::test]
+async fn us2_18_edit_while_the_download_of_a_version_gone_since_is_queued_is_sent() {
+    let s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    s.edit_on_drive("a.txt", b"v1");
+    s.wait_downloads(1, 0).await;
+    s.edit_on_drive("a.txt", b"v0");
+    s.write("a.txt", b"v1");
+    s.wait_queued("upload", 1).await;
+    s.release(Held::Paused);
+    s.nothing_waits().await;
+    assert_eq!(s.conflicts(), []);
+    assert_eq!(
+        s.live(),
+        [("a.txt".to_owned(), "a.txt".to_owned(), Some(b"v1".to_vec()))]
+    );
+}
+
+#[tokio::test]
+async fn us2_18_file_created_where_a_new_drive_file_is_about_to_be_written_is_kept() {
+    let s = Synced::start_held(&[], Held::Paused).await;
+    s.mock.insert_file(Some(&s.root_id), "a.txt", b"theirs");
+    s.wait_downloads(1, 0).await;
+    s.write("a.txt", b"mine");
+    s.wait_queued("upload", 1).await;
+    s.release(Held::Paused);
+    s.keeps_both_edits("new").await;
+}
+
+#[tokio::test]
+async fn us2_18_file_created_while_the_download_of_a_new_drive_file_is_retried_is_kept() {
+    let s = Synced::start(&[]).await;
+    s.downloads(|d| d.failing = true);
+    s.mock.insert_file(Some(&s.root_id), "a.txt", b"theirs");
+    s.wait_downloads(1, 2).await;
+    s.write("a.txt", b"mine");
+    s.wait_queued("upload", 1).await;
+    s.wait_downloads(1, 3).await;
+    assert_eq!(
+        s.conflicts(),
+        [],
+        "the edit keeps its name until the bytes are there"
+    );
+    assert_eq!(s.fx.walk_local(), [("a.txt".to_owned(), b"mine".to_vec())]);
+    s.downloads(|d| d.failing = false);
+    s.keeps_both_edits("new").await;
+}
+
+// ---------------------------------------------------------------------------
 // what a renamed folder contained: open conflicts, renames made on Drive
 // ---------------------------------------------------------------------------
 
