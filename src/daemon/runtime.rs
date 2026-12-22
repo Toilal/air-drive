@@ -1082,6 +1082,7 @@ async fn persist_dir(
                     .await?;
             }
             items::mark_synced_if_pending(db.connection(), existing.id).await?;
+            ops::drop_given_up(db.connection(), existing.id, Operation::CreateDirRemote).await?;
         }
         None => {
             items::insert(
@@ -1615,6 +1616,20 @@ mod tests {
         );
         assert_eq!(d.queued().await[0].next_attempt_at, PARKED_FOREVER);
         assert_eq!(d.blocked().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_folder_created_with_a_file_is_no_longer_given_up() {
+        let d = Dispatch::new(200, |_: &str| Ok(())).await;
+        d.push("d/", Operation::CreateDirRemote).await;
+        d.set("attempts", MAX_ATTEMPTS).await;
+        d.set("next_attempt_at", PARKED_FOREVER).await;
+        d.push("d/a.txt", Operation::Upload).await;
+        let conn = d.q.db.connection();
+        for row in items::list_for_mapping(conn, d.q.mapping_id).await.unwrap() {
+            items::detach_remote(conn, row.id).await.unwrap();
+        }
+        d.run_until(async || d.queued().await.is_empty()).await;
     }
 
     #[tokio::test]

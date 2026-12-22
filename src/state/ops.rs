@@ -648,6 +648,19 @@ pub async fn finish(conn: &Connection, op: &PendingOperation) -> Result<()> {
     .map_err(Into::into)
 }
 
+/// Drop the operations of this kind given up for an item.
+pub async fn drop_given_up(conn: &Connection, item: ItemId, op: Operation) -> Result<()> {
+    conn.call(move |c| {
+        c.execute(
+            "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2 AND attempts >= ?3",
+            params![item.0, op.as_sql(), MAX_ATTEMPTS],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Remove an operation.
 pub async fn delete(conn: &Connection, id: OpId) -> Result<()> {
     conn.call(move |c| {
