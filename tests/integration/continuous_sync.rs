@@ -3464,6 +3464,44 @@ async fn us2_21_change_read_while_the_account_is_refused_is_applied_once_it_is_l
     s.applies_all_once_the_folder_answers().await;
 }
 
+/// One file is in the folder Drive fails on, the other one is held along with it.
+#[tokio::test]
+async fn us2_21_edit_of_a_file_whose_change_on_drive_is_held_keeps_both() {
+    let mut s = Synced::start(&["a.txt", "d/", "d/b.txt"]).await;
+    s.wait_first_poll().await;
+    s.stop().await;
+    s.mock.set_metadata_error(s.ids["d"].clone(), 503);
+    s.run().await;
+    let token = s.page_token();
+    for path in ["a.txt", "d/b.txt"] {
+        s.edit_on_drive(path, b"theirs");
+    }
+    s.wait_two_polls().await;
+    for path in ["a.txt", "d/b.txt"] {
+        s.write(path, b"mine");
+    }
+    let opened = wait_until(T_LOCAL_TO_REMOTE, || async { s.conflicts().len() == 2 });
+    assert!(opened.await, "both should be in conflict: {:?}", s.live());
+    assert_eq!(s.page_token(), token);
+    assert_eq!(s.updates_received(), 0);
+
+    s.mock.state.lock().unwrap().metadata_errors.clear();
+    let mut conflicts = s.conflicts();
+    conflicts.sort();
+    let [(_, a), (_, b)] = conflicts.as_slice() else {
+        panic!("two conflicts should be open: {conflicts:?}");
+    };
+    let theirs: Option<&[u8]> = Some(b"theirs");
+    s.converges(&[
+        (a, "new", MINE),
+        ("a.txt", "a.txt", theirs),
+        ("d", "d", FOLDER),
+        (b, "new", MINE),
+        ("d/b.txt", "d/b.txt", theirs),
+    ])
+    .await;
+}
+
 #[tokio::test]
 async fn us2_21_change_in_a_folder_that_is_not_accessible_is_skipped() {
     for status in [404, 403] {

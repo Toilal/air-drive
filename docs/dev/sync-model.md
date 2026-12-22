@@ -574,6 +574,9 @@ folder answers (`RemoteBatch::new_token` is `None`), so each poll, and a restart
 everything again. `continuous::apply_batch` skips the changes it has already applied: each
 time would queue their operations once more.
 
+However long a change is held, an edit made here meanwhile does not replace the version it
+brings: an [upload](#from-events-to-operations) looks at Drive first.
+
 ### Access-token refresh
 
 The daemon never runs an interactive OAuth flow — only `air-drive link` does.
