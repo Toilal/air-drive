@@ -10,8 +10,9 @@
 //! upload) and to represent native Google Docs as local shortcut files
 //! ([`crate::reconcile::shortcut`]).
 //!
-//! The functions are stateless beyond the database — they don't talk to the
-//! engine; the dispatcher (`daemon::runtime`) does.
+//! The functions are stateless beyond the database, but for what was applied of a batch
+//! that comes again ([`Applied`]). They don't talk to the engine; the dispatcher
+//! (`daemon::runtime`) does.
 
 use std::collections::HashMap;
 use std::path::Path;
