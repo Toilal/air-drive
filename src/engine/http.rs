@@ -113,7 +113,9 @@ pub(crate) async fn check_version(
     let fields = "id,mimeType,size,md5Checksum,trashed";
     let file = match crate::drive::metadata::get_file_raw(http, remote_id, fields).await {
         Ok(file) => file,
-        Err(e) if e.is_access_failure() => return Err(e),
+        Err(e) if e.is_access_failure() || !matches!(e, Error::DriveHttp { .. }) => {
+            return Err(e);
+        }
         Err(e) => {
             tracing::debug!(remote_id, error = %e, "Drive does not tell which version it has");
             return Ok(OnDrive::Expected { mime: None });

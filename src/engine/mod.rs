@@ -261,6 +261,11 @@ mod tests {
             let (updated, sent) = update(engine, ResponseTemplate::new(401)).await;
             assert!(updated.unwrap_err().is_access_failure());
             assert!(!sent);
+
+            let unreadable = ResponseTemplate::new(200).set_body_string("<html>");
+            let (updated, sent) = update(engine, unreadable).await;
+            updated.unwrap_err();
+            assert!(!sent);
         }
     }
 
@@ -318,6 +323,11 @@ mod tests {
             let refused = ResponseTemplate::new(401);
             let (deleted, methods) = delete(engine, refused, Some(&known)).await;
             assert!(deleted.unwrap_err().is_access_failure());
+            assert_eq!(methods, "GET");
+
+            let unreadable = ResponseTemplate::new(200).set_body_string("<html>");
+            let (deleted, methods) = delete(engine, unreadable, Some(&known)).await;
+            deleted.unwrap_err();
             assert_eq!(methods, "GET");
         }
     }
