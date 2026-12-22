@@ -2400,6 +2400,50 @@ mod tests {
         }
     }
 
+    /// `d`, with `a.txt` and `b.txt`, moved out of the synced folder. It takes more than a
+    /// second to be reported.
+    async fn moved_out(r: &Received) -> items::ItemId {
+        let conn = r.q.db.connection();
+        for path in ["d/", "d/b.txt"] {
+            let op = r.q.push(path, Operation::Upload, 9).await;
+            ops::delete(conn, op).await.unwrap();
+        }
+        items::set_relative_path(conn, r.item, "d/a.txt")
+            .await
+            .unwrap();
+        item_at(r, "d").await.id
+    }
+
+    async fn item_at(r: &Received, path: &str) -> items::SyncItem {
+        let item = items::get_by_relative_path(r.q.db.connection(), r.q.mapping_id, path);
+        item.await.unwrap().unwrap()
+    }
+
+    async fn report_the_move_out(r: &Received, folder: items::ItemId) {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let conn = r.q.db.connection();
+        ops::enqueue(conn, folder, Operation::DeleteRemote, None, 9)
+            .await
+            .unwrap();
+    }
+
+    /// The folder comes back with what is written only.
+    async fn assert_rest_is_deleted(r: &Received, folder: items::ItemId) {
+        let conn = r.q.db.connection();
+        let is_deleted = async |id| ops::is_queued(conn, id, Operation::DeleteRemote).await;
+        assert!(!is_deleted(folder).await.unwrap());
+        assert!(is_deleted(item_at(r, "d/b.txt").await.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_file_waits_for_the_move_out_of_its_folder_to_be_reported() {
+        let r = Received::new(None, Some("v0")).await;
+        let folder = moved_out(&r).await;
+        tokio::join!(r.place(), report_the_move_out(&r, folder));
+        assert!(r.root.path().join("d/a.txt").exists());
+        assert_rest_is_deleted(&r, folder).await;
+    }
+
     #[tokio::test]
     async fn a_file_that_changes_while_it_is_compared_is_compared_again() {
         for (on_disk, change, files) in [

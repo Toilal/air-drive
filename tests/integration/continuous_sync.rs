@@ -3996,20 +3996,6 @@ async fn us2_21_new_folder_in_a_deleted_one_brings_back_nothing_else() {
     .await;
 }
 
-/// The bytes are there before the watcher tells that the folder is gone.
-#[tokio::test]
-async fn us2_21_folder_moved_out_just_before_a_file_is_written_in_it_comes_back_with_it_only() {
-    let s = Synced::start(&["d/", "d/a.txt", "d/b.txt"]).await;
-    s.wait_first_poll().await;
-    s.downloads(|d| d.delay = Duration::from_secs(3));
-    s.edit_on_drive("d/a.txt", b"v1");
-    s.wait_download_started().await;
-    tokio::time::sleep(Duration::from_millis(2800)).await;
-    s.move_out("d");
-    s.converges(&[("d", "d", FOLDER), ("d/a.txt", "d/a.txt", V1)])
-        .await;
-}
-
 #[tokio::test]
 async fn us2_21_what_has_no_newer_version_on_drive_is_deleted_there() {
     let mut s = Synced::start(&["a.txt", "b.txt", "d/", "d/c.txt", "d/sub/", "d/sub/e.txt"]).await;
