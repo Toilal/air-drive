@@ -3,26 +3,31 @@
 //! The renamed item takes the path. What the other one becomes depends on what is on disk
 //! and on what is queued for it: see [`to_run_before`], [`settle_clashes`], [`merge_into`] and [`set_aside`].
 
-use rusqlite::{OptionalExtension, Transaction};
+use rusqlite::{OptionalExtension, Transaction, params};
 use tokio_rusqlite::Connection;
 
 use crate::error::Result;
 use crate::state::conflicts;
 use crate::state::items::{ItemId, ItemKind, ItemState, SyncItem, row_to_item};
 use crate::state::mapping::MappingId;
-use crate::state::ops::{self, OpId, Operation, PendingOperation, RenamePayload};
+use crate::state::ops::{
+    self, OpId, Operation, PendingOperation, RenamePayload, RenameRemotePayload,
+};
 use crate::state::renames::{
     ITEM, delete, drop_queued, follow, has_op, is_below, is_replaced, item_at, replace, set_path,
     subtree,
 };
 
 /// The local file at `from` was renamed to `to` on disk, for `keeper` to take its name: open
-/// their conflict, and rename the row of the file as [`follow_local`] does.
+/// their conflict, and rename the row of the file as [`follow_local`] does. Its Drive file
+/// stays in its folder, which is another one than that of the row once the folder of `keeper`
+/// has joined the one of the file.
 ///
 /// The row at `from` is not always that of the file: a Drive item that is not on disk yet,
 /// or `keeper` itself, keeps its row there. That of a file which is not synced, such as the
-/// shortcut of a Google Doc, only changes here: its Drive item keeps its name. Without a `keeper`, neither file is known from
-/// Drive, and the row of the renamed one holds the conflict, if it has one.
+/// shortcut of a Google Doc, only changes here: its Drive item keeps its name. Without a
+/// `keeper`, neither file is known from Drive, and the row of the renamed one holds the
+/// conflict, if it has one.
 pub async fn set_aside(
     conn: &Connection,
     mapping_id: MappingId,
@@ -47,7 +52,11 @@ pub async fn set_aside(
                 holder = keeper.or(Some(there.id));
             }
             Some(there) => {
+                let is_moving = is_moving_on_drive(&tx, &there)?;
                 follow(&tx, there.id, &to, now)?;
+                if !is_moving {
+                    rename_in_place(&tx, &there)?;
+                }
                 holder = keeper.or(Some(there.id));
             }
         }
@@ -60,6 +69,27 @@ pub async fn set_aside(
     })
     .await
     .map_err(Into::into)
+}
+
+/// Have the queued rename of `item` on Drive leave it in its folder there.
+fn rename_in_place(tx: &Transaction<'_>, item: &SyncItem) -> rusqlite::Result<()> {
+    let payload = ops::encode_payload(&RenameRemotePayload { in_place: true });
+    tx.execute(
+        "UPDATE pending_operation SET payload = ?1 WHERE sync_item_id = ?2 AND op = ?3",
+        params![payload, item.id.0, Operation::RenameRemote.as_sql()],
+    )?;
+    Ok(())
+}
+
+/// Whether `item` was moved locally to another folder, which has not reached Drive yet.
+fn is_moving_on_drive(tx: &Transaction<'_>, item: &SyncItem) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending_operation
+                        WHERE sync_item_id = ?1 AND op = ?2
+                          AND json_extract(payload, '$.in_place') IS NOT TRUE)",
+        params![item.id.0, Operation::RenameRemote.as_sql()],
+        |r| r.get(0),
+    )
 }
 
 /// Whether `item`, a file which is not synced, stays where [`set_aside`] put it although
@@ -616,6 +646,46 @@ mod tests {
                 "doc, doc copy, a",
             ]
         );
+    }
+
+    /// The `rename_remote` queued for `path`, once set aside: whether each is in place.
+    async fn renames_of(s: &State, path: &str) -> Vec<bool> {
+        let (conn, id) = (s.db.connection(), s.id(path).await);
+        conn.call(move |c| {
+            let sql = "SELECT COALESCE(json_extract(payload, '$.in_place'), 0)
+                       FROM pending_operation
+                       WHERE sync_item_id = ?1 AND op = 'rename_remote' ORDER BY id";
+            Ok(c.prepare(sql)?
+                .query_map([id.0], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_file_set_aside_stays_in_its_folder_on_drive_unless_it_was_moved() {
+        let s = State::new(&["a", "d/", "d/b", "k/", "moved"]).await;
+        let (conn, keeper) = (s.db.connection(), Some(s.id("a").await));
+        let aside = async |from: &str, to: &str| {
+            set_aside(conn, s.mapping_id, keeper, from, to, 1)
+                .await
+                .unwrap();
+        };
+        aside("d/b", "d/b1").await;
+        assert_eq!(renames_of(&s, "d/b1").await, [true]);
+        aside("d/b1", "d/b2").await;
+        assert_eq!(renames_of(&s, "d/b2").await, [true, true]);
+        s.rename("d/b2", "k/b").await;
+        assert_eq!(renames_of(&s, "k/b").await.last(), Some(&false));
+        aside("k/b", "k/b3").await;
+        assert_eq!(renames_of(&s, "k/b3").await.last(), Some(&false));
+
+        s.rename("moved", "k/moved").await;
+        aside("k/moved", "k/moved1").await;
+        assert!(!renames_of(&s, "k/moved1").await.contains(&true));
+        let legacy = crate::state::renames::queued_with_a_path(conn, s.mapping_id);
+        assert_eq!(legacy.await.unwrap(), []);
     }
 
     #[tokio::test]

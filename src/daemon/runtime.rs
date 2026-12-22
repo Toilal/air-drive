@@ -760,16 +760,27 @@ async fn execute(
                 return Ok(());
             };
             let (parent_rel, new_name) = split_parent(&item.relative_path);
-            let new_parent_id = ensure_remote_folder(
-                engine,
-                http,
-                db,
-                item.mapping_id,
-                local_root,
-                remote_root_id,
-                parent_rel,
-            )
-            .await?;
+            let stays = op.payload.is_some()
+                && ops::decode_payload::<ops::RenameRemotePayload>(&op.payload)?.in_place;
+            let current = match stays {
+                true => crate::drive::metadata::parents_of(http, rid).await?,
+                false => Vec::new(),
+            };
+            let new_parent_id = match current.into_iter().next() {
+                Some(folder) => folder,
+                None => {
+                    ensure_remote_folder(
+                        engine,
+                        http,
+                        db,
+                        item.mapping_id,
+                        local_root,
+                        remote_root_id,
+                        parent_rel,
+                    )
+                    .await?
+                }
+            };
             // Mark in-flight: Drive emits a change event for the renamed file,
             // and even though our md5 echo check would handle it, suppressing
             // the round-trip saves the poller a redundant `apply_remote` walk.
@@ -1594,6 +1605,7 @@ mod tests {
         ] {
             let d = Dispatch::new(503, unreachable).await;
             let conn = d.q.db.connection();
+            let first = d.push("first", Operation::Upload).await;
             for (path, to) in [("a", "b"), ("b", ""), ("c", "e")] {
                 let id = d.push(path, Operation::Upload).await;
                 ops::delete(conn, id).await.unwrap();
@@ -1618,8 +1630,9 @@ mod tests {
                 .collect();
             contents.sort();
             let copies: &[&str] = if mine == "mine" { &[mine] } else { &[] };
-            assert_eq!(contents, [&["content", "content"], copies].concat());
-            let queued = d.queued().await;
+            assert_eq!(contents, [&["content"; 3], copies].concat());
+            let mut queued = d.queued().await;
+            queued.retain(|op| op.id != first);
             let kinds: Vec<_> = queued.iter().map(|op| op.op).collect();
             assert_eq!(kinds, left_to_do);
             assert!(queued.iter().all(|op| op.attempts == 0));

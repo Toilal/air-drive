@@ -141,17 +141,7 @@ impl SyncEngine for HttpEngine {
         new_name: &str,
     ) -> Result<()> {
         // First fetch current parents so we can list them in `removeParents`.
-        let current =
-            crate::drive::metadata::get_file_raw(&self.http, remote_id, "id,parents").await?;
-        let old_parents: Vec<String> = current
-            .get("parents")
-            .and_then(|x| x.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let old_parents = crate::drive::metadata::parents_of(&self.http, remote_id).await?;
 
         let mut query: Vec<(&str, &str)> = Vec::new();
         let add = new_parent_id.to_owned();

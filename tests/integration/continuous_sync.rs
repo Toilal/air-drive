@@ -4204,6 +4204,9 @@ async fn folder_renamed_onto_a_local_one(is_sent: bool) {
     if is_sent {
         assert_eq!(s.mock.upload_count().await, s.uploads);
         assert!(s.is_trashed("e/a.txt"));
+        let st = s.mock.state.lock().unwrap();
+        let folder = st.files[&s.ids["e/k/a.txt"]].parent_id.as_ref();
+        assert_eq!(folder, Some(&s.ids["e/k"]), "it may be shared");
     }
     assert!(!s.local("d").exists());
 

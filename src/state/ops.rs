@@ -123,8 +123,7 @@ impl Operation {
 // type, and a mismatch is a compile error.
 // ---------------------------------------------------------------------------
 
-/// Payload for `RenameLocal`: where Drive has the item. `RenameRemote` has none: it moves
-/// the Drive item to where its row is when it runs.
+/// Payload for `RenameLocal`: where Drive has the item.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RenamePayload {
     /// New `/`-separated relative path, when the operation was queued.
@@ -133,6 +132,15 @@ pub struct RenamePayload {
     /// `None` at the root.
     #[serde(default)]
     pub folder_id: Option<String>,
+}
+
+/// Payload for `RenameRemote`. Without one, the Drive item is moved to where its row is when
+/// the operation runs.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RenameRemotePayload {
+    /// Only change its name, whatever the folder it is in on Drive.
+    #[serde(default)]
+    pub in_place: bool,
 }
 
 /// Payload for `DeleteLocal`: whether to keep a tombstone (a remote *trash*, so a

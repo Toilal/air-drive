@@ -233,22 +233,24 @@ pub async fn trash(http: &DriveHttp, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// The ids of the folders `file_id` is in.
+pub async fn parents_of(http: &DriveHttp, file_id: &str) -> Result<Vec<String>> {
+    let v = get_file_raw(http, file_id, "id,parents").await?;
+    let parents = v.get("parents").and_then(Value::as_array);
+    Ok(parents
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str().map(str::to_owned))
+        .collect())
+}
+
 /// Remove `file_id` from all of the authenticated user's folders — Drive's
 /// "Remove from My Drive" — by clearing every current parent via `files.update`,
 /// with no owner change. Used to honour a local deletion of a file the user does
 /// **not** own: they cannot trash it, but they can unlink it from their own
 /// Drive (the owner keeps their copy). No-op if the file already has no parents.
 pub async fn remove_from_my_drive(http: &DriveHttp, file_id: &str) -> Result<()> {
-    let v = get_file_raw(http, file_id, "id,parents").await?;
-    let parents: Vec<String> = v
-        .get("parents")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let parents = parents_of(http, file_id).await?;
     if parents.is_empty() {
         return Ok(());
     }

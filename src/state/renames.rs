@@ -563,7 +563,8 @@ pub async fn queued_with_a_path(
         Ok(c.prepare(
             "SELECT o.id, i.id, json_extract(o.payload, '$.new_relative_path')
              FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
-             WHERE i.mapping_id = ?1 AND o.op = ?2 AND o.payload IS NOT NULL
+             WHERE i.mapping_id = ?1 AND o.op = ?2
+               AND json_extract(o.payload, '$.new_relative_path') IS NOT NULL
              ORDER BY o.id",
         )?
         .query_map(

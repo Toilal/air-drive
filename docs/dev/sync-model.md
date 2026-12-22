@@ -221,7 +221,8 @@ While its `rename_remote` is queued, an item is **waiting**: Drive still has it 
 former name. Its row and Drive are matched by Drive id, never by name:
 
 - **The operation holds no path.** It moves the Drive item to where its row is when it
-  runs, so that several renames end up right.
+  runs, so that several renames end up right. That of a [conflict copy](#conflicts) only
+  changes the name.
 - **What is sent to Drive** in a folder that waits goes to the id of its row
   (`runtime::ensure_remote_folder`). A folder on Drive whose name is out of date is never
   taken for a new local one of that name. The order of the operations does not matter,
@@ -452,7 +453,9 @@ edited while it waited, was tried again, or while the daemon was stopped.
 A file renamed on Drive to the name of a local one with another content opens one too. The
 renamed file keeps the name, and unlike the local version of an edit, the local file is one
 of its own: its row goes with it, so its Drive file is renamed, or it is uploaded under its
-new name if it was not on Drive (`clashes::set_aside`).
+new name if it was not on Drive (`clashes::set_aside`). That `rename_remote` leaves the file
+in its folder on Drive, which may be shared, even when the renamed folder it comes with has
+taken the place of that one on the computer.
 
 The two paths **follow the renames** of either file, or of a folder above it, made locally
 or on Drive, in the transaction that moves the rows (`conflicts::follow`). The user settles
