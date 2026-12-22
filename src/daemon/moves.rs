@@ -10,6 +10,7 @@
 //! A folder is merged into one that has its name, file by file.
 
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::engine::staging::{FileState, is_there};
@@ -81,6 +82,10 @@ async fn make_way(
         return Ok(());
     }
     let moved = row_at(db, mapping_id, local_root, from).await?;
+    // A name that changes its case only, where the case does not tell two files apart.
+    if is_same_file(from, to).await? && row_at(db, mapping_id, local_root, to).await?.is_none() {
+        return Ok(());
+    }
     let keeper = moved.map(|item| item.id);
     if !is_queued_at(db, mapping_id, local_root, from, Operation::Download).await?
         && !is_queued_at(db, mapping_id, local_root, to, Operation::Download).await?
@@ -99,6 +104,14 @@ async fn make_way(
 
 async fn is_folder(path: &Path) -> Result<bool> {
     Ok(tokio::fs::symlink_metadata(path).await?.is_dir())
+}
+
+async fn is_same_file(a: &Path, b: &Path) -> Result<bool> {
+    let (a, b) = (
+        tokio::fs::symlink_metadata(a).await?,
+        tokio::fs::symlink_metadata(b).await?,
+    );
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
 
 async fn row_at(
@@ -372,6 +385,28 @@ mod tests {
         let links = files_in(root).into_iter().filter(|path| path.is_symlink());
         assert_eq!(links.count(), 1);
         assert_eq!(t.conflicts().await, [pair("b", "b.conflict")]);
+    }
+
+    /// Two hard links stand for the two names a file has where the case does not matter.
+    #[tokio::test]
+    async fn a_file_does_not_clash_with_itself() {
+        for (is_known, conflicts) in [(false, 0), (true, 1)] {
+            let t = Tree::new(&[("a", "1")]).await;
+            let root = t.root.path();
+            std::fs::hard_link(root.join("a"), root.join("A")).unwrap();
+            if is_known {
+                t.add("A").await;
+            }
+            let conn = t.db.connection();
+            let item = items::get_by_relative_path(conn, t.mapping_id, "a");
+            let id = item.await.unwrap().unwrap().id;
+            ops::enqueue(conn, id, Operation::Download, None, 0)
+                .await
+                .unwrap();
+            t.rename("a", "A").await.unwrap();
+            assert_eq!(t.conflicts().await.len(), conflicts);
+            assert!(root.join("A").exists());
+        }
     }
 
     #[tokio::test]
