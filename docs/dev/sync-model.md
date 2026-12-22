@@ -440,6 +440,10 @@ doubling, capped at 60 s, with ±20 % jitter, up to `MAX_ATTEMPTS` (10). After t
 cap the op stays in `pending_operation` with `last_error` populated and the
 daemon reports `status: blocked`.
 
+rclone exits with the same code whether Drive is unreachable or the file is the problem.
+`RcloneEngine` therefore probes Drive when rclone fails, and returns the error of the probe
+if it is transient or about the account: the dispatcher needs to know nothing of rclone.
+
 `blocked_kind` separates **terminal** failures that need user action — `auth`
 (re-link), `remote` (watched folder gone), `mapping` (local path missing) — from
 the **recoverable** `transient` kind. When a `changes.list` poll fails past the

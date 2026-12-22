@@ -7,10 +7,9 @@
 //!   tests use this to redirect the daemon at a wiremock server).
 //! - **Auth** — every request gets `Authorization: Bearer <tok>` from an
 //!   `Arc<dyn TokenProvider>`. Refresh and OAuth dance live in [`super::auth`].
-//! - **Retries** — transient HTTP responses (`429`, `503`) and connection-level errors
-//!   are retried with exponential backoff (1 s → 16 s) plus ±20 % jitter, up to
-//!   [`MAX_ATTEMPTS`] tries. Non-transient errors (4xx other than `429`, 5xx other
-//!   than `503`) fail immediately so the caller can decide.
+//! - **Retries** — transient errors ([`Error::is_transient`]) are retried with
+//!   exponential backoff (1 s → 16 s) plus ±20 % jitter, up to [`MAX_ATTEMPTS`] tries.
+//!   Any other error fails immediately so the caller can decide.
 //!
 //! The client is `Clone` (everything inside is `Arc`-shared) — pass it down by value.
 
@@ -44,6 +43,9 @@ const RESUMABLE_CHUNK: u64 = 8 * 1024 * 1024;
 /// Per-chunk timeout, overriding the client-wide one so a slow uplink can still
 /// push a full [`RESUMABLE_CHUNK`].
 const RESUMABLE_CHUNK_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long [`DriveHttp::probe`] waits for an answer.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default REST base URL when `AIR_DRIVE_DRIVE_BASE_URL` is unset.
 pub const DEFAULT_DRIVE_BASE: &str = "https://www.googleapis.com/drive/v3";
@@ -251,6 +253,21 @@ impl DriveHttp {
         .await
     }
 
+    /// Ask Drive for something that depends on no item, once: a transient error tells that
+    /// Drive cannot be reached or is unavailable.
+    pub async fn probe(&self) -> Result<()> {
+        self.inner.limiter.acquire().await;
+        let req = self
+            .inner
+            .client
+            .get(self.url("about"))
+            .query(&[("fields", "kind")])
+            .timeout(PROBE_TIMEOUT);
+        let req = self.with_bearer(req).await?;
+        let resp = req.send().await.map_err(map_reqwest)?;
+        empty_or_err(resp).await
+    }
+
     /// `PATCH <upload_base>/files/<file_id>?uploadType=media` — overwrites the
     /// content of an existing remote file while keeping its Drive ID stable.
     /// Body is the raw bytes; `content_type` is sent verbatim. Returns the file
@@ -358,7 +375,7 @@ impl DriveHttp {
                     offset = next;
                     query_offset = all_sent;
                 }
-                Err(e) if is_transient(&e) && failures + 1 < MAX_ATTEMPTS => {
+                Err(e) if e.is_transient() && failures + 1 < MAX_ATTEMPTS => {
                     failures += 1;
                     tokio::time::sleep(jittered(delay)).await;
                     delay = (delay * 2).min(MAX_BACKOFF);
@@ -507,7 +524,7 @@ impl DriveHttp {
             self.inner.limiter.acquire().await;
             match f().await {
                 Ok(v) => return Ok(v),
-                Err(e) if is_transient(&e) && attempt < MAX_ATTEMPTS => {
+                Err(e) if e.is_transient() && attempt < MAX_ATTEMPTS => {
                     let sleep_for = jittered(delay);
                     tracing::debug!(
                         attempt,
@@ -591,27 +608,6 @@ fn http_error(status: reqwest::StatusCode, body: String) -> Error {
 
 fn map_reqwest(e: reqwest::Error) -> Error {
     Error::Network(e.to_string())
-}
-
-/// Whether a previous request failure should be retried. Classification is
-/// type-driven (numeric status / variant), not message string-matching:
-///
-/// - any connection-level [`Error::Network`] (the request never got a status);
-/// - `429 Too Many Requests` and all `5xx` server errors (`500`/`502`/`503`/`504`);
-/// - `403` only when Drive's body names a rate-limit reason (`rateLimitExceeded`
-///   / `userRateLimitExceeded`) — a plain 403 (permission denied) is fatal.
-fn is_transient(err: &Error) -> bool {
-    match err {
-        Error::Network(_) => true,
-        Error::DriveHttp { status, body } => {
-            *status == 429
-                || (500..=504).contains(status)
-                || (*status == 403
-                    && (body.contains("rateLimitExceeded")
-                        || body.contains("userRateLimitExceeded")))
-        }
-        _ => false,
-    }
 }
 
 /// Sleep duration with ±20 % uniform jitter so a fleet of daemons doesn't synchronise
@@ -707,30 +703,6 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "but not stall: {elapsed:?}"
         );
-    }
-
-    #[test]
-    fn is_transient_classifies_by_status_not_string() {
-        let http = |status: u16, body: &str| Error::DriveHttp {
-            status,
-            body: body.into(),
-        };
-        // Retry-eligible: 429, all 5xx, network, and 403-with-rate-limit reason.
-        assert!(is_transient(&http(429, "")));
-        assert!(is_transient(&http(500, "")));
-        assert!(is_transient(&http(502, "")));
-        assert!(is_transient(&http(503, "")));
-        assert!(is_transient(&http(504, "")));
-        assert!(is_transient(&Error::Network("connection refused".into())));
-        assert!(is_transient(&http(
-            403,
-            r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#
-        )));
-        // Fatal: 404, a plain 403 (permission denied), and non-HTTP errors.
-        assert!(!is_transient(&http(404, "not found")));
-        assert!(!is_transient(&http(403, "permission denied")));
-        assert!(!is_transient(&Error::Oauth("revoked".into())));
-        assert!(!is_transient(&Error::Drive("missing field".into())));
     }
 
     #[test]
