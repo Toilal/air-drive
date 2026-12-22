@@ -271,7 +271,7 @@ A `rename_local` can be queued before a local rename and run after it:
   at just before the rename, so a file the daemon has not seen yet is kept too:
   - with **the same content**, a single file is left. The Drive file of the local one, if it
     has one, is deleted by its id (`renames::merge_into`). A file whose new version waits to be
-    downloaded has another content;
+    downloaded has another content, and one renamed on Drive too is no duplicate;
   - with **another content**, the renamed item keeps the name as on Drive, and the local file
     becomes the local version of a [conflict](#conflicts) (`conflict::move_aside`).
 - **A folder joins a local one of the same name**, file by file, as above. The local folder

@@ -84,6 +84,7 @@ async fn make_way(
     let keeper = moved.map(|item| item.id);
     if !is_queued_at(db, mapping_id, local_root, from, Operation::Download).await?
         && !is_queued_at(db, mapping_id, local_root, to, Operation::Download).await?
+        && !is_queued_at(db, mapping_id, local_root, to, Operation::RenameLocal).await?
         && have_same_content(from, to).await
     {
         let Some(keeper) = keeper else {
@@ -110,8 +111,9 @@ async fn row_at(
     items::get_by_relative_path(db.connection(), mapping_id, &path).await
 }
 
-/// Whether `op` is queued for the item at `path`. With a [`Operation::Download`], what is on
-/// disk there is not its last version.
+/// Whether `op` is queued for the item at `path`: with a [`Operation::Download`], what is on
+/// disk there is not its last version; with a [`Operation::RenameLocal`], it has another name
+/// on Drive.
 async fn is_queued_at(
     db: &Db,
     mapping_id: MappingId,
@@ -326,7 +328,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_last_versions_of_two_files_are_duplicates() {
+    async fn only_files_with_the_same_last_version_and_name_are_duplicates() {
         let one = vec![file("b", "1", "a")];
         let both = vec![file("b", "1", "a"), file("b.conflict", "1", "b")];
         for (op, on, expected) in [
@@ -334,6 +336,8 @@ mod tests {
             (Operation::Upload, "b", &one),
             (Operation::Download, "a", &both),
             (Operation::Download, "b", &both),
+            (Operation::RenameLocal, "a", &one),
+            (Operation::RenameLocal, "b", &both),
         ] {
             let files = rename_over_a_duplicate(op, on).await;
             assert_eq!(files, *expected, "{op:?} of {on}");

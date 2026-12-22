@@ -4295,32 +4295,36 @@ async fn us2_18_rename_on_drive_to_a_name_just_given_up_there() {
 /// Each takes the name of the other one.
 #[tokio::test]
 async fn us2_18_files_that_swap_their_names_on_drive_are_both_kept() {
-    let mut s = Synced::start(&["a.txt", "b.txt"]).await;
-    s.write_sent("b.txt", b"v1").await;
-    s.wait_first_poll().await;
-    s.cli("pause");
-    s.move_on_drive("a.txt", "", "b.txt");
-    s.move_on_drive("b.txt", "", "a.txt");
-    s.wait_queued("rename_local", 2).await;
-    s.release(Held::Paused);
-    s.wait_queued("rename_local", 0).await;
-    s.nothing_waits().await;
-    tokio::time::sleep(SETTLE).await;
-    let mut contents: Vec<_> = s
-        .live()
-        .into_iter()
-        .map(|(path, was, content)| (was, std::fs::read(s.local(&path)).ok(), content))
-        .collect();
-    contents.sort();
-    let of = |was: &str, content: &[u8]| {
-        (
-            was.to_owned(),
-            Some(content.to_vec()),
-            Some(content.to_vec()),
-        )
-    };
-    assert_eq!(contents, [of("a.txt", b"v0"), of("b.txt", b"v1")]);
-    s.stop().await;
+    for content in [b"v0", b"v1"] {
+        let mut s = Synced::start(&["a.txt", "b.txt"]).await;
+        if content != b"v0" {
+            s.write_sent("b.txt", content).await;
+        }
+        s.wait_first_poll().await;
+        s.cli("pause");
+        s.move_on_drive("a.txt", "", "b.txt");
+        s.move_on_drive("b.txt", "", "a.txt");
+        s.wait_queued("rename_local", 2).await;
+        s.release(Held::Paused);
+        s.wait_queued("rename_local", 0).await;
+        s.nothing_waits().await;
+        tokio::time::sleep(SETTLE).await;
+        let mut contents: Vec<_> = s
+            .live()
+            .into_iter()
+            .map(|(path, was, content)| (was, std::fs::read(s.local(&path)).ok(), content))
+            .collect();
+        contents.sort();
+        let of = |was: &str, content: &[u8]| {
+            (
+                was.to_owned(),
+                Some(content.to_vec()),
+                Some(content.to_vec()),
+            )
+        };
+        assert_eq!(contents, [of("a.txt", b"v0"), of("b.txt", content)]);
+        s.stop().await;
+    }
 }
 
 // ---------------------------------------------------------------------------
