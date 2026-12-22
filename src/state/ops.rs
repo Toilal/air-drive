@@ -19,7 +19,7 @@ pub const MAX_ATTEMPTS: i64 = 10;
 pub const PARKED_FOREVER: i64 = 32_503_680_000;
 
 /// Strongly-typed primary key for a [`PendingOperation`] row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OpId(pub i64);
 
 /// One of the atomic operations the dispatcher can request from the `SyncEngine`.
@@ -421,12 +421,14 @@ pub async fn local_rename_below(
 
 /// The first pending rename that has to reach Drive before `op`, if it is the deletion of
 /// a folder: any other item renamed before may have been in it. Only those tried fewer
-/// than `max_attempts` times count.
+/// than `max_attempts` times count, `stalled` left out.
 pub async fn remote_rename_before(
     conn: &Connection,
     op: OpId,
     max_attempts: i64,
+    stalled: &[OpId],
 ) -> Result<Option<PendingOperation>> {
+    let stalled = serde_json::json!(stalled.iter().map(|op| op.0).collect::<Vec<_>>()).to_string();
     conn.call(move |c| {
         Ok(c.query_row(
             "SELECT o.id, o.sync_item_id, o.op, o.payload, o.attempts, o.next_attempt_at,
@@ -437,13 +439,15 @@ pub async fn remote_rename_before(
              JOIN sync_item i ON i.id = o.sync_item_id
              WHERE me.id = ?1 AND me.op = ?3 AND mine.kind = 'dir'
                AND o.op = ?4 AND i.id != mine.id AND i.mapping_id = mine.mapping_id
+               AND o.id NOT IN (SELECT value FROM json_each(?5))
              ORDER BY o.next_attempt_at ASC, o.id ASC
              LIMIT 1",
             params![
                 op.0,
                 max_attempts,
                 Operation::DeleteRemote.as_sql(),
-                Operation::RenameRemote.as_sql()
+                Operation::RenameRemote.as_sql(),
+                stalled
             ],
             row_to_pending,
         )

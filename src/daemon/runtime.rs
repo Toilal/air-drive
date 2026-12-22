@@ -15,6 +15,7 @@
 //! enqueued via the wake channel (the reconciler signals on enqueue to skip
 //! the polling delay for the common no-op-in-flight case).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,7 +37,7 @@ use crate::state::Db;
 use crate::state::items;
 use crate::state::mapping::MappingId;
 use crate::state::meta::{self, BlockedKind};
-use crate::state::ops::{self, MAX_ATTEMPTS, Operation, PARKED_FOREVER, PendingOperation};
+use crate::state::ops::{self, MAX_ATTEMPTS, OpId, Operation, PARKED_FOREVER, PendingOperation};
 use crate::state::renames;
 use crate::state::unix_now;
 use crate::watch::{WatchEvent, debounce};
@@ -88,6 +89,8 @@ pub async fn run(
 ) -> Result<()> {
     // Until then no operation tries Drive, unless it answers in the meantime.
     let mut drive_retry_at = 0;
+    // How many times Drive was unavailable for an operation and yet answered.
+    let mut refused: HashMap<OpId, i64> = HashMap::new();
     loop {
         // Block cooperatively while paused. `wait_for_resume` returns instantly
         // when running, so the running-path overhead is one atomic read.
@@ -119,7 +122,12 @@ pub async fn run(
         loop {
             let no_batch = batch_gate.lock().await;
             let now = unix_now();
-            let Some(op) = next_op(&db, now).await? else {
+            let stalled: Vec<OpId> = refused
+                .iter()
+                .filter(|(_, times)| **times >= MAX_ATTEMPTS)
+                .map(|(op, _)| *op)
+                .collect();
+            let Some(op) = next_op(&db, now, &stalled).await? else {
                 break;
             };
             if op.op.needs_drive()
@@ -152,6 +160,7 @@ pub async fn run(
                     // A completed op changed a file's state (synced / gone /
                     // renamed) — flag the cycle so the overlay refreshes.
                     did_work = true;
+                    refused.remove(&op.id);
                     // Bump the last_sync_at + items_uploaded / items_downloaded
                     // counters that `air-drive status` surfaces.
                     // Upload/RenameRemote count as uploaded; Download as
@@ -220,7 +229,9 @@ pub async fn run(
                         tracing::warn!(op_id = op.id.0, error = %e, "failed to reschedule op");
                     }
                     // Drive can keep failing on a single item: only that one waits then.
-                    if !drive_answers(&db, &http).await {
+                    if drive_answers(&db, &http).await {
+                        *refused.entry(op.id).or_default() += 1;
+                    } else {
                         drive_retry_at = next;
                     }
                 }
@@ -310,12 +321,14 @@ fn uploaded_fingerprint(remote: RemoteFile, size: i64, md5: String) -> (i64, Str
 ///
 /// An upload waits for the download of the same file: it would replace on Drive a version
 /// not seen here yet, which the download compares with the local one (see [`place`]).
-async fn next_op(db: &Db, now: i64) -> Result<Option<PendingOperation>> {
+///
+/// What was given up is not waited for, nor are the renames of `stalled`.
+async fn next_op(db: &Db, now: i64, stalled: &[OpId]) -> Result<Option<PendingOperation>> {
     let conn = db.connection();
     // The cap lets an operation go soon after the one it waits for is cancelled.
     let wait_for = |other: &PendingOperation| other.next_attempt_at.min(now + MAX_BACKOFF_SECS);
     while let Some(op) = ops::next_due(conn, now).await? {
-        let rename = match ops::remote_rename_before(conn, op.id, MAX_ATTEMPTS).await? {
+        let rename = match ops::remote_rename_before(conn, op.id, MAX_ATTEMPTS, stalled).await? {
             None => ops::local_rename_into(conn, op.id, MAX_ATTEMPTS).await?,
             some => some,
         };
@@ -1216,7 +1229,12 @@ mod tests {
         }
 
         async fn next(&self, now: i64) -> Option<ops::OpId> {
-            next_op(&self.db, now).await.unwrap().map(|op| op.id)
+            self.next_without(&[], now).await
+        }
+
+        async fn next_without(&self, stalled: &[OpId], now: i64) -> Option<OpId> {
+            let next = next_op(&self.db, now, stalled).await.unwrap();
+            next.map(|op| op.id)
         }
     }
 
@@ -1490,6 +1508,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rename_drive_keeps_failing_on_does_not_hold_the_deletion_of_a_folder_forever() {
+        let d = Dispatch::new(200, |target: &str| match target {
+            "bad.txt" => Err(Error::DriveHttp {
+                status: 500,
+                body: "backend error".into(),
+            }),
+            _ => Ok(()),
+        })
+        .await;
+        let bad = d.push("bad.txt", Operation::RenameRemote).await;
+        let deletion = d.push("d/", Operation::DeleteRemote).await;
+        std::fs::remove_dir(d.root.path().join("d")).unwrap();
+        d.run_until(async || {
+            let deleted = d.queued().await.iter().all(|op| op.id != deletion);
+            if !deleted {
+                d.set("next_attempt_at", 1).await;
+            }
+            deleted
+        })
+        .await;
+        assert!(d.engine.calls() > MAX_ATTEMPTS as usize);
+        let left = &d.queued().await[0];
+        assert_eq!((left.id, left.attempts), (bad, 0));
+    }
+
+    #[tokio::test]
     async fn an_operation_with_nothing_to_send_does_not_tell_that_drive_is_back() {
         let d = Dispatch::new(503, unreachable).await;
         let conn = d.q.db.connection();
@@ -1608,6 +1652,23 @@ mod tests {
         assert_eq!(q.next(5).await, Some(folder));
         ops::delete(q.db.connection(), folder).await.unwrap();
         assert_eq!(q.next(9).await, Some(later));
+    }
+
+    #[tokio::test]
+    async fn only_a_stalled_rename_does_not_hold_the_deletion_of_a_folder_on_drive() {
+        let q = Queue::new().await;
+        let stalled = q.push("a.txt", Operation::RenameRemote, 5).await;
+        let folder = q.push("d/", Operation::DeleteRemote, 1).await;
+        assert_eq!(q.next(1).await, None);
+        ops::postpone(q.db.connection(), folder, 1).await.unwrap();
+        assert_eq!(q.next_without(&[stalled], 1).await, Some(folder));
+        ops::delete(q.db.connection(), folder).await.unwrap();
+
+        let other = q.push("b.txt", Operation::RenameRemote, 3).await;
+        let folder = q.push("e/", Operation::DeleteRemote, 1).await;
+        ops::postpone(q.db.connection(), folder, 0).await.unwrap();
+        assert_eq!(q.next_without(&[stalled], 0).await, None);
+        assert_eq!(q.next_without(&[stalled], 3).await, Some(other));
     }
 
     #[tokio::test]

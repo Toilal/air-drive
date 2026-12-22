@@ -860,7 +860,9 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let before = ops::remote_rename_before(conn, deletion, 10).await.unwrap();
+            let before = ops::remote_rename_before(conn, deletion, 10, &[])
+                .await
+                .unwrap();
             assert_eq!(
                 before.map(|op| op.sync_item_id),
                 Some(s.id("d").await),

@@ -86,7 +86,8 @@ one, live or at start-up; it is not taken out of Drive's trash.
 
 A file moved out of the folder before must not leave with it: the `delete_remote` of a
 folder waits for every `rename_remote` of another item queued before it, whatever their
-paths (`runtime::next_op`). One that was given up holds nothing.
+paths (`runtime::next_op`). One that was given up holds nothing, nor does one that
+failed 10 times with a transient error while Drive was reachable.
 
 A desktop trash can sit **inside** the synced folder: `.Trash` or `.Trash-<uid>` when
 that folder, or a folder below it, is the top of a filesystem, or the home trash when it
