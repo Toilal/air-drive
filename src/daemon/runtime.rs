@@ -934,7 +934,8 @@ async fn fetch_version(db: &Db, item: items::ItemId, version: RemoteFile) -> Res
     Ok(())
 }
 
-/// Apply a change of `item` that was taken for the echo of an update that sent nothing.
+/// Apply a change of `item` that was taken for the echo of an update or a deletion that
+/// changed nothing on Drive.
 async fn apply_skipped(
     db: &Db,
     item: &items::SyncItem,
