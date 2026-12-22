@@ -61,7 +61,7 @@
             "additionalProperties": false,
             "properties": {
               "operation": { "type": "string", "description": "What could not be done, e.g. \"upload\"" },
-              "path": { "type": "string", "description": "Relative path of the item" },
+              "path": { "type": "string", "description": "Relative path of the item, or its name alone when another one took its place" },
               "error": { "type": ["string", "null"], "description": "Last failure" }
             }
           }

@@ -26,6 +26,14 @@ fn path_apart(use_: &str, item: &SyncItem) -> String {
     format!("{PARTIAL_DIR}/{use_}/{}/{name}", item.id.0)
 }
 
+/// The path of an item as the user knows it: its name alone when it has no path any more.
+pub fn shown_path(relative_path: &str) -> &str {
+    match relative_path.strip_prefix(PARTIAL_DIR) {
+        Some(rest) if rest.starts_with('/') => rest.rsplit('/').next().unwrap_or(rest),
+        _ => relative_path,
+    }
+}
+
 /// Whether something else was renamed over `item`, whose deletion on Drive is queued.
 pub fn is_replaced(item: &SyncItem) -> bool {
     item.relative_path

@@ -24,7 +24,7 @@ use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::meta::{self, BlockedKind};
 use crate::state::ops::Operation;
-use crate::state::{accounts, conflicts, items, mapping, ops};
+use crate::state::{accounts, conflicts, items, mapping, ops, renames};
 
 /// `air-drive status [--json]` entry point.
 pub async fn run(config_dir_override: Option<&Path>, as_json: bool) -> Result<ExitCode> {
@@ -139,7 +139,7 @@ pub async fn collect(db: &Db, pid: Option<u32>) -> Result<Value> {
         .map(|f| {
             json!({
                 "operation": f.op.as_sql(),
-                "path": f.relative_path,
+                "path": renames::shown_path(&f.relative_path),
                 "error": f.last_error,
             })
         })
@@ -337,6 +337,17 @@ mod tests {
                 ],
             })
         );
+    }
+
+    #[test]
+    fn an_item_without_a_path_is_shown_by_its_name() {
+        for (path, shown) in [
+            ("d/a.txt", "d/a.txt"),
+            (".air-drive-partial/replaced/7/b.txt", "b.txt"),
+            (".air-drive-partials/b.txt", ".air-drive-partials/b.txt"),
+        ] {
+            assert_eq!(renames::shown_path(path), shown);
+        }
     }
 
     #[test]
