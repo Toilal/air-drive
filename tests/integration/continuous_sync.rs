@@ -4087,6 +4087,22 @@ async fn us2_18_rename_on_drive_onto_the_same_content_leaves_one_file() {
         .await;
 }
 
+/// The local file has the content the renamed one is about to lose.
+#[tokio::test]
+async fn us2_18_file_changed_and_renamed_on_drive_keeps_a_local_file() {
+    let s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    s.wait_first_poll().await;
+    s.write("b.txt", b"v0");
+    s.wait_queued("upload", 1).await;
+    s.edit_on_drive("a.txt", b"v1");
+    s.move_on_drive("a.txt", "", "b.txt");
+    s.wait_downloads(1, 0).await;
+    s.release(Held::Paused);
+    let copy = s.wait_copy("b.txt").await;
+    s.converges(&[(&copy, "new", V0), ("b.txt", "a.txt", V1)])
+        .await;
+}
+
 #[tokio::test]
 async fn us2_18_rename_on_drive_run_at_start_up_keeps_a_file_created_meanwhile() {
     for queued_before in [false, true] {

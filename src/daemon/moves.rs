@@ -82,7 +82,8 @@ async fn make_way(
     }
     let moved = row_at(db, mapping_id, local_root, from).await?;
     let keeper = moved.map(|item| item.id);
-    if !awaits_new_content(db, mapping_id, local_root, to).await?
+    if !is_queued_at(db, mapping_id, local_root, from, Operation::Download).await?
+        && !is_queued_at(db, mapping_id, local_root, to, Operation::Download).await?
         && have_same_content(from, to).await
     {
         let Some(keeper) = keeper else {
@@ -109,15 +110,17 @@ async fn row_at(
     items::get_by_relative_path(db.connection(), mapping_id, &path).await
 }
 
-/// Whether the Drive file at `path` was changed there, which is not on disk yet.
-async fn awaits_new_content(
+/// Whether `op` is queued for the item at `path`. With a [`Operation::Download`], what is on
+/// disk there is not its last version.
+async fn is_queued_at(
     db: &Db,
     mapping_id: MappingId,
     local_root: &Path,
     path: &Path,
+    op: Operation,
 ) -> Result<bool> {
     match row_at(db, mapping_id, local_root, path).await? {
-        Some(item) => ops::is_queued(db.connection(), item.id, Operation::Download).await,
+        Some(item) => ops::is_queued(db.connection(), item.id, op).await,
         None => Ok(false),
     }
 }
@@ -308,19 +311,33 @@ mod tests {
         assert_eq!(t.files().await, expected);
     }
 
-    #[tokio::test]
-    async fn a_file_with_a_newer_version_on_drive_is_not_a_duplicate() {
+    /// Rename `a` over `b`, which has the same content, with `op` queued for `on`.
+    async fn rename_over_a_duplicate(
+        op: Operation,
+        on: &str,
+    ) -> Vec<(String, String, Option<String>)> {
         let t = Tree::new(&[("a", "1"), ("b", "1")]).await;
         let conn = t.db.connection();
-        let b = items::get_by_relative_path(conn, t.mapping_id, "b");
-        let b = b.await.unwrap().unwrap().id;
-        ops::enqueue(conn, b, Operation::Download, None, 0)
-            .await
-            .unwrap();
+        let item = items::get_by_relative_path(conn, t.mapping_id, on);
+        let id = item.await.unwrap().unwrap().id;
+        ops::enqueue(conn, id, op, None, 0).await.unwrap();
         t.rename("a", "b").await.unwrap();
-        let expected = [file("b", "1", "a"), file("b.conflict", "1", "b")];
-        assert_eq!(t.files().await, expected);
-        assert!(ops::is_queued(conn, b, Operation::Download).await.unwrap());
+        t.files().await
+    }
+
+    #[tokio::test]
+    async fn only_the_last_versions_of_two_files_are_duplicates() {
+        let one = vec![file("b", "1", "a")];
+        let both = vec![file("b", "1", "a"), file("b.conflict", "1", "b")];
+        for (op, on, expected) in [
+            (Operation::Upload, "a", &one),
+            (Operation::Upload, "b", &one),
+            (Operation::Download, "a", &both),
+            (Operation::Download, "b", &both),
+        ] {
+            let files = rename_over_a_duplicate(op, on).await;
+            assert_eq!(files, *expected, "{op:?} of {on}");
+        }
     }
 
     #[tokio::test]
