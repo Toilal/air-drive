@@ -10,7 +10,7 @@
 //! independently.
 //!
 //! The local file may also be edited once the Download is queued, so the dispatcher
-//! makes the same comparison when it runs it, before it writes anything.
+//! makes the same comparison once the bytes have arrived, before it writes them.
 //!
 //! Per Q2 of the clarification round the remote version keeps
 //! the canonical name; the local version is renamed to

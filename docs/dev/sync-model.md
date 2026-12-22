@@ -154,35 +154,39 @@ changed in between is compared against what Drive actually holds.
 An `upload` whose file is missing is retried: the file was just deleted, which drops the
 row and its operations, or renamed, which gives the row its new path.
 
-**Downloading.** Like an `upload`, a `download` holds no path: it is written where the row
-is when it runs. The file may have been renamed since it was queued, while the operation
-waited for a retry, or be about to be moved by a `rename_local` that failed. The disk can
-be ahead of the row, and the file may have been edited, so two checks keep the new content
-from landing at a former path or over an edit, and a renamed folder from being created
-again:
+**Downloading.** Like an `upload`, a `download` holds no path. The engine only stages the
+bytes; nothing is touched in the tree until they are all there, so that a download that
+fails leaves the local file as it is. `runtime::place` then puts them where the row is. The
+file may have been renamed or edited since the operation was queued, while it waited for a
+retry, or while the bytes arrived, and the disk can be ahead of the row:
 
-- **Before**: when the file, or a folder above it, is not where its row says, the
+- **Where**: when the file, or a folder above it, is not where its row says, the
   dispatcher gives the row one second to follow a rename
   (`runtime::once_rename_is_seen`). Past that the file was deleted, and it is written
-  again. The file that is there is then compared with its row and with the version to
-  download (`runtime::fetch`): one that already has that version is left as it is, and any
-  other than the last one synced is set aside in a [conflict](#conflicts). A file that
-  cannot be read is not replaced: the operation is retried.
-- **After**: the bytes are staged, then put in place by `staging::promote`. It writes
-  nothing when what is there is not what was compared (`staging::FileState`: device, inode,
-  size and modification time), or when its folder is gone, and the operation is retried,
-  with the same comparison: a file only touched is downloaded again. A file that is gone is
-  retried at once: it may have been deleted, and its `delete_remote` would take the new
-  version along. The new version is written again, and stays on both sides.
+  again, on both sides.
+- **What**: the content of the local file is compared with the last version synced and with
+  the bytes received, not with the version announced when the operation was queued, which
+  Drive may not have any more:
 
-The fingerprint recorded is that of the bytes written, not of a later read of the file, so
+  | The local file                               | What is done                                |
+  | -------------------------------------------- | ------------------------------------------- |
+  | is not there, or is the last version synced  | the version from Drive is written           |
+  | is the version from Drive                    | nothing is written                          |
+  | was edited, and Drive still has the last version synced | nothing is written, the edit is uploaded |
+  | was edited, and so was Drive                 | a [conflict](#conflicts): it is set aside, then the version from Drive is written |
+
+  A file found where a new Drive file goes is another one: it counts as edited. One that
+  cannot be read is not replaced, and the operation is retried.
+- **Still**: the rows (`batch_gate`) and the file (`staging::FileState`: device, inode, size
+  and modification time) have to be as they were before the comparison, or everything is
+  looked at again. `Staged::promote` checks the file a last time just before `rename(2)`.
+
+The fingerprint recorded is that of the bytes received, not of a later read of the file, so
 that an edit saved just after is sent.
 
 An `upload` waits for a `download` queued for the same file (`runtime::next_op`): sent
 first, the edit would replace on Drive a version not seen here yet. A download given up
-after `MAX_ATTEMPTS` holds nothing. A download that is done drops those of the same file
-queued before it, or for the same version (`ops::drop_settled_downloads`): an edit of the
-version just written is not a conflict.
+after `MAX_ATTEMPTS` holds nothing.
 
 `delete_remote` (and the directory variant) is addressed **by Drive id**, not by
 path: the engine PATCHes `trashed=true` or issues a `files.delete`, depending on
@@ -412,9 +416,9 @@ keeps the name. The local one is renamed at once to a sibling
 holds both paths (`conflict::open_conflict`), so neither edit is lost. Conflicts are
 surfaced via `air-drive status`.
 
-One is looked for when a change is read from Drive (`apply_remote`), and again when its
-[download](#from-events-to-operations) runs: the file may have been edited while it
-waited, was tried again, or while the daemon was stopped.
+One is looked for when a change is read from Drive (`apply_remote`), and again when the
+bytes of its [download](#from-events-to-operations) are there: the file may have been
+edited while it waited, was tried again, or while the daemon was stopped.
 
 The two paths **follow the renames** of either file, or of a folder above it, made locally
 or on Drive, in the transaction that moves the rows (`conflicts::follow`). The user settles
@@ -423,8 +427,7 @@ folder or not, or renamed over the other.
 
 Detection compares three fingerprints: the local file's **current** md5, the
 **last-synced** md5 (`sync_item`), and the **remote** md5. A conflict is opened
-only when local differs from last-synced *and* from remote; when a download runs, a file
-with no last-synced md5 counts as different. If local already
+only when local differs from last-synced *and* from remote. If local already
 equals remote, the two sides agree — this is a re-delivery of a change already
 applied to disk whose `sync_item` fingerprint isn't persisted yet (the change
 feed can hand the same entry back before the `Download` op records the new md5),

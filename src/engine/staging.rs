@@ -6,9 +6,8 @@
 //! filesystem (POSIX guarantee), which means a crash mid-download never leaves a
 //! truncated file at the destination path.
 //!
-//! The destination can be edited, renamed or deleted while the bytes arrive: [`promote`]
-//! then writes nothing, rather than replace an edit or bring back a path that holds nothing
-//! any more.
+//! The destination can be edited, renamed or deleted at any time: [`Staged::promote`] writes
+//! nothing over a file that is not the one the caller compared.
 //!
 //! On daemon startup, [`cleanup_orphans`] sweeps any leftovers under
 //! `.air-drive-partial/` from a previous crash.
@@ -59,31 +58,51 @@ impl FileState {
     }
 }
 
-/// Atomically promote `staging` → `final_path`, over what is there, and return the size and
-/// md5 of the bytes written. `replaces` is the [state](FileState::read) of what is to be
-/// replaced, `None` when nothing is.
-///
-/// Fails, and discards `staging`, when the parent directory is missing, or when what is at
-/// `final_path` is not in that state any more.
-pub async fn promote(
-    staging: &Path,
-    final_path: &Path,
-    replaces: Option<FileState>,
-) -> Result<(i64, String)> {
-    let promoted = match fingerprint::compute_local(staging).await {
-        Ok(_) if FileState::read(final_path) != replaces => Err(Error::Mapping(format!(
-            "{} changed during its download",
-            final_path.display()
-        ))),
-        Ok(written) => std::fs::rename(staging, final_path)
-            .map(|()| written)
-            .map_err(Error::Io),
-        Err(e) => Err(e),
-    };
-    if promoted.is_err() {
-        discard(staging)?;
+/// A version received from Drive, whole but not at its final path yet. Its bytes are erased
+/// if it is dropped before.
+#[derive(Debug)]
+pub struct Staged {
+    path: PathBuf,
+    /// Size in bytes.
+    pub size: i64,
+    /// Hex md5.
+    pub md5: String,
+}
+
+impl Staged {
+    /// Take over the bytes written at `path`, a [`stage_path`].
+    pub async fn new(path: PathBuf) -> Result<Self> {
+        match fingerprint::compute_local(&path).await {
+            Ok((size, md5)) => Ok(Self { path, size, md5 }),
+            Err(e) => {
+                discard(&path)?;
+                Err(e)
+            }
+        }
     }
-    promoted
+
+    /// Move the bytes atomically to `final_path`, over what is there. `replaces` is the
+    /// [state](FileState::read) of what is to be replaced, `None` when nothing is.
+    ///
+    /// Fails and writes nothing when the parent directory is missing, or when what is at
+    /// `final_path` is not in that state any more.
+    pub fn promote(&self, final_path: &Path, replaces: Option<FileState>) -> Result<()> {
+        if FileState::read(final_path) != replaces {
+            return Err(Error::Mapping(format!(
+                "{} changed before its new version was in place",
+                final_path.display()
+            )));
+        }
+        std::fs::rename(&self.path, final_path).map_err(Error::Io)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Err(e) = discard(&self.path) {
+            tracing::warn!(path = %self.path.display(), error = %e, "could not remove partial");
+        }
+    }
 }
 
 /// Delete the staging file if it exists. Used to clean up on download failure so we
@@ -140,12 +159,12 @@ mod tests {
         let dest = tmp.path().join("out.bin");
         for content in [b"hello", b"again"] {
             std::fs::write(&staging, content).unwrap();
-            let written = promote(&staging, &dest, FileState::read(&dest))
-                .await
-                .unwrap();
+            let staged = Staged::new(staging.clone()).await.unwrap();
+            staged.promote(&dest, FileState::read(&dest)).unwrap();
             assert!(!staging.exists());
             assert_eq!(std::fs::read(&dest).unwrap(), content);
-            assert_eq!(written, fingerprint::compute_local(&dest).await.unwrap());
+            let written = fingerprint::compute_local(&dest).await.unwrap();
+            assert_eq!((staged.size, staged.md5.clone()), written);
         }
     }
 
@@ -157,9 +176,11 @@ mod tests {
         for (dest, replaces) in [("out.bin", FileState::read(&was)), ("gone/out.bin", None)] {
             let staging = stage_path(tmp.path(), "op").unwrap();
             std::fs::write(&staging, b"hello").unwrap();
-            promote(&staging, &tmp.path().join(dest), replaces)
-                .await
+            let staged = Staged::new(staging.clone()).await.unwrap();
+            staged
+                .promote(&tmp.path().join(dest), replaces)
                 .unwrap_err();
+            drop(staged);
             assert!(!staging.exists());
             assert!(!tmp.path().join(dest).exists());
         }
@@ -198,7 +219,9 @@ mod tests {
             let replaces = FileState::read(&dest);
             change(&dest);
             let changed = std::fs::read(&dest).unwrap();
-            promote(&staging, &dest, replaces).await.unwrap_err();
+            let staged = Staged::new(staging.clone()).await.unwrap();
+            staged.promote(&dest, replaces).unwrap_err();
+            drop(staged);
             assert!(!staging.exists());
             assert_eq!(std::fs::read(&dest).unwrap(), changed);
         }

@@ -266,27 +266,6 @@ pub async fn drop_older(conn: &Connection, op: &PendingOperation) -> Result<()> 
     .map_err(Into::into)
 }
 
-/// Drop the other downloads that `op` makes useless once it has brought the version with
-/// `md5`: those queued before it, and those of that same version.
-pub async fn drop_settled_downloads(
-    conn: &Connection,
-    op: &PendingOperation,
-    md5: &str,
-) -> Result<()> {
-    let (id, item, md5) = (op.id, op.sync_item_id, md5.to_owned());
-    conn.call(move |c| {
-        c.execute(
-            "DELETE FROM pending_operation
-             WHERE sync_item_id = ?1 AND op = ?2
-               AND (id < ?3 OR (id > ?3 AND json_extract(payload, '$.md5') = ?4))",
-            params![item.0, Operation::Download.as_sql(), id.0, md5],
-        )?;
-        Ok(())
-    })
-    .await
-    .map_err(Into::into)
-}
-
 /// Move an operation's next attempt to `next_attempt_at` without counting one.
 pub async fn postpone(conn: &Connection, id: OpId, next_attempt_at: i64) -> Result<()> {
     conn.call(move |c| {
