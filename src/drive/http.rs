@@ -44,8 +44,8 @@ const RESUMABLE_CHUNK: u64 = 8 * 1024 * 1024;
 /// push a full [`RESUMABLE_CHUNK`].
 const RESUMABLE_CHUNK_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// How long [`DriveHttp::probe`] waits for an answer.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a request sent only once waits for an answer.
+const ONCE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default REST base URL when `AIR_DRIVE_DRIVE_BASE_URL` is unset.
 pub const DEFAULT_DRIVE_BASE: &str = "https://www.googleapis.com/drive/v3";
@@ -256,16 +256,24 @@ impl DriveHttp {
     /// Ask Drive for something that depends on no item, once: a transient error tells that
     /// Drive cannot be reached or is unavailable.
     pub async fn probe(&self) -> Result<()> {
+        empty_or_err(self.get_once("about", &[("fields", "kind")]).await?).await
+    }
+
+    /// [`Self::get_json`] without retries, for a caller that asks again later.
+    pub async fn get_json_once(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+        json_or_err(self.get_once(path, query).await?).await
+    }
+
+    async fn get_once(&self, path: &str, query: &[(&str, &str)]) -> Result<reqwest::Response> {
         self.inner.limiter.acquire().await;
         let req = self
             .inner
             .client
-            .get(self.url("about"))
-            .query(&[("fields", "kind")])
-            .timeout(PROBE_TIMEOUT);
+            .get(self.url(path))
+            .query(query)
+            .timeout(ONCE_TIMEOUT);
         let req = self.with_bearer(req).await?;
-        let resp = req.send().await.map_err(map_reqwest)?;
-        empty_or_err(resp).await
+        req.send().await.map_err(map_reqwest)
     }
 
     /// `PATCH <upload_base>/files/<file_id>?uploadType=media` — overwrites the

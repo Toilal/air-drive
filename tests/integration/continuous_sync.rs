@@ -3402,6 +3402,84 @@ async fn us2_20_edit_of_a_file_changed_and_trashed_on_drive_goes_to_the_desktop_
 }
 
 // ---------------------------------------------------------------------------
+// a folder that Drive does not answer for
+// ---------------------------------------------------------------------------
+
+impl Synced {
+    /// A daemon that has not met the folder `d` yet, in which a file was just created on
+    /// Drive, along with another one out of it. Drive answers `status` for `d`.
+    async fn with_a_folder_answering(status: u16) -> Self {
+        let mut s = Self::start(&["d/"]).await;
+        s.wait_first_poll().await;
+        s.stop().await;
+        s.mock.insert_file(Some(&s.ids["d"]), "a.txt", b"v0");
+        s.mock.insert_file(Some(&s.root_id), "b.txt", b"v0");
+        let id = s.ids["d"].clone();
+        s.mock.set_metadata_error(id, status);
+        s.run().await;
+        s
+    }
+
+    /// Wait until two more polls started: the first one is over.
+    async fn wait_two_polls(&self) {
+        let polls = || self.mock.state.lock().unwrap().polls;
+        let before = polls();
+        let polled = wait_until(T_REMOTE_TO_LOCAL, || async { polls() >= before + 2 });
+        assert!(polled.await, "Drive should be polled");
+    }
+
+    async fn applies_all_once_the_folder_answers(self) {
+        self.mock.state.lock().unwrap().metadata_errors.clear();
+        self.converges(&[
+            ("b.txt", "new", V0),
+            ("d", "d", FOLDER),
+            ("d/a.txt", "new", V0),
+        ])
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn us2_21_change_in_a_folder_drive_fails_on_is_applied_once_it_answers() {
+    let s = Synced::with_a_folder_answering(503).await;
+    let token = s.page_token();
+    s.wait_two_polls().await;
+    assert_eq!(s.page_token(), token);
+    assert!(s.status()["last_error"].is_null(), "{:#}", s.status());
+    s.applies_all_once_the_folder_answers().await;
+}
+
+#[tokio::test]
+async fn us2_21_change_read_while_the_account_is_refused_is_applied_once_it_is_linked() {
+    let s = Synced::with_a_folder_answering(401).await;
+    let token = s.page_token();
+    s.wait_two_polls().await;
+    assert_eq!(s.page_token(), token);
+    assert_eq!(s.status()["last_error"]["kind"], "auth", "{:#}", s.status());
+    // `air-drive link` clears it.
+    with_state_db(&s.fx, |c| {
+        c.execute("UPDATE state_meta SET blocked_kind = NULL", [])
+    })
+    .unwrap();
+    s.applies_all_once_the_folder_answers().await;
+}
+
+#[tokio::test]
+async fn us2_21_change_in_a_folder_that_is_not_accessible_is_skipped() {
+    for status in [404, 403] {
+        let mut s = Synced::with_a_folder_answering(status).await;
+        let downloaded = wait_until(T_REMOTE_TO_LOCAL, || async {
+            item_state(&s.fx, "b.txt").as_deref() == Some("synced")
+        });
+        assert!(downloaded.await, "{status}");
+        let reported = s.mock.state.lock().unwrap().change_log.len();
+        assert_eq!(s.page_token(), reported.to_string(), "{status}");
+        assert_eq!(item_state(&s.fx, "d/a.txt"), None, "{status}");
+        s.stop().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // what is downloaded goes where the file is
 // ---------------------------------------------------------------------------
 

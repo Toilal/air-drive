@@ -113,18 +113,25 @@ then (`drive::root::RemoteRoot`), as after a start with Drive unreachable, each 
 it first: no change is read and the `pageToken` stays where it is, so nothing is missed. The
 operations that need the folder wait for it too.
 
+A change only names the parent of its file. To place it, the poller walks the folders above
+up to the synced one, with one `files.get` for each it does not know yet. A folder that is
+not accessible (404, 403) is the end of the walk: the file is out of the synced folder, and
+its change is skipped. One that Drive fails on tells nothing, and the changes
+[wait](#a-folder-drive-fails-on).
+
 ## From events to operations
 
 The reconciler (`reconcile::continuous`) has two entry points consumed by the
 daemon loop:
 
 - `apply_local(WatchEvent)` — local change → `pending_operation` rows.
-- `apply_remote(RemoteChange)` — remote change → `pending_operation` rows.
+- `apply_batch(RemoteBatch)` — the remote changes of a poll → `pending_operation` rows, with
+  one `apply_remote(RemoteChange)` for each.
 
 They run one at a time, and the dispatcher picks no operation meanwhile.
 
-Both are **stateless beyond the database**: they read/write SQLite and never
-talk to the engine. The dispatcher (`daemon::runtime`) is what actually executes
+Both are **stateless beyond the database**, but for what was applied of a batch that comes
+[again](#a-folder-drive-fails-on): they read/write SQLite and never talk to the engine. The dispatcher (`daemon::runtime`) is what actually executes
 operations. This separation means a crash between "enqueue" and "execute" loses
 nothing — the op is durably queued.
 
@@ -545,6 +552,27 @@ stalling silently. It never takes the place of a terminal kind (`meta::set_trans
 The next poll that succeeds, or the next operation if Drive then answers a probe, clears it
 (`meta::clear_if_transient`, which leaves the terminal kinds in place), so `status`
 reports healthy again on its own once Drive recovers.
+
+### A folder Drive fails on
+
+`changes.list` can answer while the `files.get` of a folder above a changed file fails, for
+one of the reasons that tell nothing about the folder (`Error::is_access_failure`):
+
+- **The account is refused**: the poll ends there and sets the `auth` block, as when
+  `changes.list` is refused.
+- **Drive fails on the folder**: the changes of a poll are applied together, as what was
+  moved out of a deleted folder has to be moved first. So none is applied, the cursor does
+  not move, and the next poll reads them all again. No block is set, since Drive is not
+  unreachable. The folder is asked for once at each poll, without the retries of the HTTP
+  layer.
+
+A folder that has failed for `MAX_FAILED_POLLS` (10) polls in a row does not hold the other
+changes any longer. They are applied without those of the files in it, nor the deletion of a
+folder that one of these files, or folders, is still in on the computer: it may have been
+moved out of it on Drive, and would be deleted along. The cursor stays where it is until the
+folder answers (`RemoteBatch::new_token` is `None`), so each poll, and a restart, reads
+everything again. `continuous::apply_batch` skips the changes it has already applied: each
+time would queue their operations once more.
 
 ### Access-token refresh
 

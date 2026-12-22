@@ -219,38 +219,20 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
         let activity_remote = activity_tx.clone();
         let batch_gate_remote = batch_gate.clone();
         tokio::spawn(async move {
+            let mut applied = continuous::Applied::default();
             loop {
                 tokio::select! {
                     biased;
                     _ = cancel_remote.cancelled() => return,
                     maybe = remote_rx.recv() => {
                         let Some(batch) = maybe else { return; };
-                        let mut all_applied = true;
-                        let mut any_applied = false;
                         let applying = batch_gate_remote.lock().await;
-                        for change in batch.changes {
-                            match continuous::apply_remote(change, &db, mapping_id, &local_root, &in_flight_remote).await {
-                                Ok(()) => any_applied = true,
-                                Err(e) => {
-                                    all_applied = false;
-                                    tracing::warn!(error = %e, "apply_remote failed; cursor will not advance past this batch");
-                                }
-                            }
-                        }
+                        let any_applied = continuous::apply_batch(batch, &mut applied, &db, mapping_id, &local_root, &in_flight_remote).await;
                         drop(applying);
                         if any_applied {
                             wake_remote.notify_one();
                             // Remote changes touched item states → refresh emblems.
                             let _ = activity_remote.send(());
-                        }
-                        // Advance the cursor ONLY when the whole batch applied —
-                        // otherwise the poller re-fetches it next tick and the
-                        // failed change is retried (apply_remote is idempotent on
-                        // re-delivery) instead of being silently lost.
-                        if all_applied {
-                            if let Err(e) = crate::state::cursor::set(db.connection(), mapping_id, &batch.new_token, crate::state::unix_now()).await {
-                                tracing::warn!(error = %e, "failed to persist new cursor");
-                            }
                         }
                     }
                 }

@@ -3,7 +3,8 @@
 //! Two entry points consumed by the daemon's main loop:
 //!
 //! - [`apply_local`] — `WatchEvent` → SQL inserts into `pending_operation`.
-//! - [`apply_remote`] — `RemoteChange` → same, on the Drive side.
+//! - [`apply_batch`] — `RemoteBatch` → same, on the Drive side, one [`apply_remote`] for
+//!   each change.
 //!
 //! Both consult `sync_item` to suppress echoes (a change we caused via our own
 //! upload) and to represent native Google Docs as local shortcut files
@@ -12,14 +13,16 @@
 //! The functions are stateless beyond the database — they don't talk to the
 //! engine; the dispatcher (`daemon::runtime`) does.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::config::SymlinkPolicy;
 use crate::daemon::in_flight::InFlightOps;
-use crate::drive::changes::{FileSnapshot, FolderRef, RemoteChange};
+use crate::drive::changes::{FileSnapshot, FolderRef, RemoteBatch, RemoteChange};
 use crate::error::{Error, Result};
 use crate::reconcile::{conflict, shortcut};
 use crate::state::Db;
+use crate::state::cursor;
 use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
@@ -309,6 +312,57 @@ fn collect_subtree(
         }
     }
     Ok(())
+}
+
+/// The last change applied to each Drive item since the cursor is held.
+#[derive(Default)]
+pub struct Applied(HashMap<String, RemoteChange>);
+
+/// Apply a batch of remote changes, then advance the cursor. Returns whether something was
+/// applied.
+///
+/// The cursor stays when a change fails, for the poller to fetch it again: a change can be
+/// applied twice. While other changes are held back, the same batch comes at each poll:
+/// what is in `applied` is not applied again, as each time would queue its operations once
+/// more.
+pub async fn apply_batch(
+    batch: RemoteBatch,
+    applied: &mut Applied,
+    db: &Db,
+    mapping_id: MappingId,
+    local_root: &Path,
+    in_flight: &InFlightOps,
+) -> bool {
+    let is_held = batch.new_token.is_none();
+    let mut all_applied = true;
+    let mut any_applied = false;
+    for change in batch.changes {
+        if is_held && applied.0.get(&change.file_id) == Some(&change) {
+            continue;
+        }
+        match apply_remote(change.clone(), db, mapping_id, local_root, in_flight).await {
+            Ok(()) => {
+                any_applied = true;
+                if is_held {
+                    applied.0.insert(change.file_id.clone(), change);
+                }
+            }
+            Err(e) => {
+                all_applied = false;
+                tracing::warn!(error = %e, "apply_remote failed; cursor will not advance past this batch");
+            }
+        }
+    }
+    let Some(new_token) = batch.new_token else {
+        return any_applied;
+    };
+    applied.0.clear();
+    if all_applied
+        && let Err(e) = cursor::set(db.connection(), mapping_id, &new_token, unix_now()).await
+    {
+        tracing::warn!(error = %e, "failed to persist new cursor");
+    }
+    any_applied
 }
 
 /// Convert a `RemoteChange` into `pending_operation` rows. Filters native
