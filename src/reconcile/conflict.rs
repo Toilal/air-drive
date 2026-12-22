@@ -33,23 +33,47 @@ use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::conflicts;
 use crate::state::items::ItemId;
+use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
+use crate::state::{clashes, unix_now};
+
+/// The longest file name that the usual filesystems take.
+const MAX_NAME_BYTES: usize = 255;
 
 /// Compute the conflict-renamed sibling for a local path:
 /// `doc.txt` → `doc.conflict-20260518T093000Z.txt`. Extension-less files get
-/// the suffix appended directly (`README` → `README.conflict-...`).
+/// the suffix appended directly (`README` → `README.conflict-...`). A long name is cut to
+/// leave room for it.
 pub fn conflict_path_for(canonical: &Path, unix_now: i64) -> PathBuf {
     let parent = canonical.parent().unwrap_or_else(|| Path::new(""));
     let file_name = canonical
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
-    let ts = format_iso_z(unix_now);
-    let new_name = match file_name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => format!("{stem}.conflict-{ts}.{ext}"),
-        _ => format!("{file_name}.conflict-{ts}"),
+    let mark = format!(".conflict-{}", format_iso_z(unix_now));
+    let room = MAX_NAME_BYTES - mark.len();
+    let (stem, ext) = match file_name.rfind('.') {
+        Some(dot) if dot > 0 && file_name.len() - dot < room => file_name.split_at(dot),
+        _ => (file_name, ""),
     };
-    parent.join(new_name)
+    let mut end = stem.len().min(room - ext.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    parent.join(format!("{}{mark}{ext}", &stem[..end]))
+}
+
+/// The name of the file that `name`, given by [`conflict_path_for`], is a copy of: the
+/// former one, unless it was cut. `None` when it is not such a name.
+pub fn original_name(name: &str) -> Option<String> {
+    let (stem, rest) = name.rsplit_once(".conflict-")?;
+    let (time, ext) = rest.split_at_checked("YYYYMMDDTHHMMSSZ".len())?;
+    let is_time = time.bytes().enumerate().all(|(i, byte)| match i {
+        8 => byte == b'T',
+        15 => byte == b'Z',
+        _ => byte.is_ascii_digit(),
+    });
+    (is_time && (ext.is_empty() || ext.starts_with('.'))).then(|| format!("{stem}{ext}"))
 }
 
 /// Rename the canonical local file to its conflict path and record the pair
@@ -67,12 +91,7 @@ pub async fn open_conflict(
     local_root: &Path,
     unix_now: i64,
 ) -> Result<PathBuf> {
-    let mut named_at = unix_now;
-    let mut conflict_local = conflict_path_for(canonical_local, named_at);
-    while is_there(&conflict_local) {
-        named_at += 1;
-        conflict_local = conflict_path_for(canonical_local, named_at);
-    }
+    let conflict_local = free_conflict_path(canonical_local, unix_now);
     if canonical_local.exists() {
         std::fs::rename(canonical_local, &conflict_local).map_err(|e| {
             Error::Mapping(format!(
@@ -110,8 +129,50 @@ pub async fn open_conflict(
     Ok(conflict_local)
 }
 
+/// Keep the local file at `path` as the local version of a conflict, for `keeper` to take its
+/// name: a Drive item renamed there, or not on disk yet. Unlike in [`open_conflict`], the file
+/// is not that Drive item: its own row, and its Drive file if it has one, are renamed with it
+/// (see [`clashes::set_aside`]).
+///
+/// Nothing is changed when it fails.
+pub async fn move_aside(
+    db: &Db,
+    mapping_id: MappingId,
+    local_root: &Path,
+    path: &Path,
+    keeper: Option<ItemId>,
+) -> Result<()> {
+    let now = unix_now();
+    let aside = free_conflict_path(path, now);
+    let from = strip_root(path, local_root)?;
+    let to = strip_root(&aside, local_root)?;
+    tokio::fs::rename(path, &aside).await?;
+    if let Err(e) = clashes::set_aside(db.connection(), mapping_id, keeper, &from, &to, now).await {
+        tokio::fs::rename(&aside, path).await?;
+        return Err(e);
+    }
+    tracing::warn!(
+        canonical = %from,
+        conflict = %to,
+        "a file from Drive takes the name of a local one, which is kept as a conflict"
+    );
+    Ok(())
+}
+
+/// [`conflict_path_for`], later by as many seconds as it takes for nothing to be there: a file
+/// can have two conflicts within a second.
+fn free_conflict_path(canonical: &Path, mut unix_now: i64) -> PathBuf {
+    loop {
+        let path = conflict_path_for(canonical, unix_now);
+        if !is_there(&path) {
+            return path;
+        }
+        unix_now += 1;
+    }
+}
+
 /// Whether the rename of `from`, the path of `item`, to `to` is the one [`open_conflict`]
-/// made. The user can make the same one later: `from` then holds nothing any more, while
+/// or [`move_aside`] made. The user can make the same one later: `from` then holds nothing any more, while
 /// the version from Drive is there, or on its way, after the daemon's.
 pub async fn set_aside(
     db: &Db,
@@ -151,7 +212,8 @@ pub async fn cleanup_on_local_delete(db: &Db, relative_path: &str) -> Result<()>
     Ok(())
 }
 
-fn strip_root(absolute: &Path, root: &Path) -> Result<String> {
+/// The `/`-separated path of `absolute`, relative to `root`.
+pub(crate) fn strip_root(absolute: &Path, root: &Path) -> Result<String> {
     let rel = absolute
         .strip_prefix(root)
         .map_err(|e| Error::Mapping(format!("strip_prefix: {e}")))?;
@@ -228,6 +290,58 @@ mod tests {
         let canonical = Path::new("/x/.env");
         let got = conflict_path_for(canonical, TS_FIXED);
         assert_eq!(got.to_string_lossy(), format!("/x/.env.conflict-{TS_STR}"));
+    }
+
+    #[test]
+    fn a_copy_tells_the_name_of_its_original() {
+        for name in ["doc.txt", "README", ".env", "a.b.c", "a.conflict-1.txt"] {
+            let copy = conflict_path_for(Path::new(name), TS_FIXED);
+            let copy = copy.to_str().unwrap();
+            assert_eq!(original_name(copy).as_deref(), Some(name));
+            let again = conflict_path_for(Path::new(copy), TS_FIXED);
+            assert_eq!(
+                original_name(again.to_str().unwrap()).as_deref(),
+                Some(copy)
+            );
+        }
+        for name in [
+            "doc.txt",
+            "a.conflict-20240506T125320.txt",
+            "a.conflict-20240506T125320Ztxt",
+            "a.conflict-2024-506T125320Z.txt",
+            "a.conflict-é",
+        ] {
+            assert_eq!(original_name(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_long_name_leaves_room_for_the_mark() {
+        let mark = format!(".conflict-{TS_STR}");
+        let room = 255 - mark.len();
+        let name = |stem: &str, ext: &str| format!("{stem}{mark}{ext}");
+        for (file, expected) in [
+            (
+                "a".repeat(room - 4) + ".txt",
+                name(&"a".repeat(room - 4), ".txt"),
+            ),
+            (
+                "a".repeat(room - 3) + ".txt",
+                name(&"a".repeat(room - 4), ".txt"),
+            ),
+            ("a".repeat(255), name(&"a".repeat(room), "")),
+            (
+                "é".repeat(125) + ".txt",
+                name(&"é".repeat((room - 4) / 2), ".txt"),
+            ),
+            (
+                format!("a.{}", "b".repeat(250)),
+                name(&format!("a.{}", "b".repeat(room - 2)), ""),
+            ),
+        ] {
+            let copy = conflict_path_for(Path::new(&file), TS_FIXED);
+            assert_eq!(copy.to_string_lossy(), expected);
+        }
     }
 
     #[tokio::test]

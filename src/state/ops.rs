@@ -123,8 +123,7 @@ impl Operation {
 // type, and a mismatch is a compile error.
 // ---------------------------------------------------------------------------
 
-/// Payload for `RenameLocal`: where Drive has the item. `RenameRemote` has none: it moves
-/// the Drive item to where its row is when it runs.
+/// Payload for `RenameLocal`: where Drive has the item.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RenamePayload {
     /// New `/`-separated relative path, when the operation was queued.
@@ -133,6 +132,15 @@ pub struct RenamePayload {
     /// `None` at the root.
     #[serde(default)]
     pub folder_id: Option<String>,
+}
+
+/// Payload for `RenameRemote`. Without one, the Drive item is moved to where its row is when
+/// the operation runs.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RenameRemotePayload {
+    /// Only change its name, whatever the folder it is in on Drive.
+    #[serde(default)]
+    pub in_place: bool,
 }
 
 /// Payload for `DeleteLocal`: whether to keep a tombstone (a remote *trash*, so a
@@ -342,6 +350,21 @@ pub async fn retry_given_up(conn: &Connection, now: i64) -> Result<usize> {
     .map_err(Into::into)
 }
 
+/// Whether an operation of the same kind was queued after `op` for its item.
+pub async fn is_superseded(conn: &Connection, op: &PendingOperation) -> Result<bool> {
+    let (id, item, kind) = (op.id, op.sync_item_id, op.op);
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pending_operation
+                            WHERE sync_item_id = ?1 AND op = ?2 AND id > ?3)",
+            params![item.0, kind.as_sql(), id.0],
+            |r| r.get(0),
+        )?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Drop the operations of the same kind queued before `op` for its item.
 pub async fn drop_older(conn: &Connection, op: &PendingOperation) -> Result<()> {
     let (id, item, kind) = (op.id, op.sync_item_id, op.op);
@@ -402,25 +425,10 @@ pub async fn local_rename_below(
     folder: &str,
     max_attempts: i64,
 ) -> Result<Option<PendingOperation>> {
-    let below = format!("{folder}/");
+    let folder = folder.to_owned();
     conn.call(move |c| {
-        Ok(c.query_row(
-            "SELECT o.id, o.sync_item_id, o.op, o.payload, o.attempts, o.next_attempt_at,
-                    o.last_error, o.enqueued_at
-             FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
-             WHERE i.mapping_id = ?1 AND substr(i.relative_path, 1, length(?2)) = ?2
-               AND o.op = ?3 AND o.attempts < ?4
-             ORDER BY o.next_attempt_at ASC, o.id ASC
-             LIMIT 1",
-            params![
-                mapping_id.0,
-                below,
-                Operation::RenameLocal.as_sql(),
-                max_attempts
-            ],
-            row_to_pending,
-        )
-        .optional()?)
+        let renames = local_renames_below(c, mapping_id, &folder, max_attempts)?;
+        Ok(renames.into_iter().next())
     })
     .await
     .map_err(Into::into)
@@ -569,6 +577,85 @@ fn local_delete_of(
         row_to_pending,
     )
     .optional()
+}
+
+/// The first `op` queued for an item that was tried fewer than `max_attempts` times.
+pub(super) fn queued(
+    conn: &rusqlite::Connection,
+    id: ItemId,
+    op: Operation,
+    max_attempts: i64,
+) -> rusqlite::Result<Option<PendingOperation>> {
+    conn.query_row(
+        "SELECT id, sync_item_id, op, payload, attempts, next_attempt_at, last_error,
+                enqueued_at
+         FROM pending_operation
+         WHERE sync_item_id = ?1 AND op = ?2 AND attempts < ?3
+         ORDER BY id LIMIT 1",
+        params![id.0, op.as_sql(), max_attempts],
+        row_to_pending,
+    )
+    .optional()
+}
+
+/// Every pending `RenameLocal` of something below `folder` (see [`local_rename_below`]).
+pub(super) fn local_renames_below(
+    conn: &rusqlite::Connection,
+    mapping_id: MappingId,
+    folder: &str,
+    max_attempts: i64,
+) -> rusqlite::Result<Vec<PendingOperation>> {
+    conn.prepare(
+        "SELECT o.id, o.sync_item_id, o.op, o.payload, o.attempts, o.next_attempt_at,
+                o.last_error, o.enqueued_at
+         FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+         WHERE i.mapping_id = ?1 AND substr(i.relative_path, 1, length(?2)) = ?2
+           AND o.op = ?3 AND o.attempts < ?4
+         ORDER BY o.next_attempt_at ASC, o.id ASC",
+    )?
+    .query_map(
+        params![
+            mapping_id.0,
+            format!("{folder}/"),
+            Operation::RenameLocal.as_sql(),
+            max_attempts
+        ],
+        row_to_pending,
+    )?
+    .collect()
+}
+
+/// Have what is directly in `folder` deleted instead of it when its `DeleteLocal` is queued:
+/// `moving`, renamed on Drive, takes its place. What was moved out of it there stays, for its
+/// own rename to be carried out.
+pub(super) fn delete_local_all_but(
+    conn: &rusqlite::Connection,
+    folder: &SyncItem,
+    moving: ItemId,
+) -> rusqlite::Result<()> {
+    let never_sent = encode_payload(&DeleteLocalPayload { tombstone: false });
+    conn.execute(
+        "INSERT INTO pending_operation
+            (sync_item_id, op, payload, attempts, next_attempt_at, last_error, enqueued_at)
+         SELECT i.id, o.op, CASE WHEN i.remote_id IS NULL THEN ?1 ELSE o.payload END,
+                o.attempts, o.next_attempt_at, o.last_error, o.enqueued_at
+         FROM pending_operation o JOIN sync_item i ON i.mapping_id = ?2
+          AND substr(i.relative_path, 1, length(?3)) = ?3
+          AND instr(substr(i.relative_path, length(?3) + 1), '/') = 0
+         WHERE o.sync_item_id = ?4 AND o.op = ?5 AND i.id != ?6 AND i.trashed_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM pending_operation
+                           WHERE sync_item_id = i.id AND op IN (?5, ?7))",
+        params![
+            never_sent,
+            folder.mapping_id.0,
+            format!("{}/", folder.relative_path),
+            folder.id.0,
+            Operation::DeleteLocal.as_sql(),
+            moving.0,
+            Operation::RenameLocal.as_sql()
+        ],
+    )?;
+    Ok(())
 }
 
 /// Drop the pending `DeleteLocal` of an item, if any.

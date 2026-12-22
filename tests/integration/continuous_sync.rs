@@ -1910,7 +1910,7 @@ impl Synced {
                 (f.id.clone(), path, f.trashed)
             })
             .collect();
-        out.sort_by(|a, b| a.1.cmp(&b.1));
+        out.sort_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)));
         out
     }
 
@@ -3968,6 +3968,477 @@ async fn us2_17_rename_into_a_new_folder_under_a_former_name_is_not_redirected()
             ("e/a.txt", "d/a.txt", V0),
         ])
         .await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// a rename made on Drive to a name that is taken locally
+// ---------------------------------------------------------------------------
+
+const MINE: Option<&[u8]> = Some(b"mine");
+
+impl Synced {
+    /// The local version of the only open conflict, about `original`.
+    async fn wait_copy(&self, original: &str) -> String {
+        let opened = wait_until(T_REMOTE_TO_LOCAL, || async { !self.conflicts().is_empty() });
+        assert!(opened.await, "a conflict should be open");
+        let conflicts = self.conflicts();
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].0, original);
+        conflicts[0].1.clone()
+    }
+
+    /// Give a local file a content of its own, and wait until it is on Drive.
+    async fn write_sent(&mut self, path: &str, content: &[u8]) {
+        self.write(path, content);
+        self.wait_content(path, content).await;
+        self.nothing_waits().await;
+        self.uploads = self.mock.upload_count().await;
+    }
+
+    fn is_trashed(&self, was: &str) -> bool {
+        self.mock.state.lock().unwrap().files[&self.ids[was]].trashed
+    }
+}
+
+/// When the local file is created: before Drive reports the rename, after, or so late that
+/// the rename runs before the daemon sees the file.
+#[derive(Debug, Clone, Copy)]
+enum Created {
+    Before,
+    After,
+    JustBeforeTheRenameRuns,
+}
+
+const CREATED: [Created; 3] = [
+    Created::Before,
+    Created::After,
+    Created::JustBeforeTheRenameRuns,
+];
+
+/// `d/a.txt` renamed to `d/b.txt` on Drive, where a new local file holds `content`.
+async fn renamed_onto_a_new_file(created: Created, content: &[u8]) -> Synced {
+    let s = Synced::start_held(&["d/", "d/a.txt"], Held::Paused).await;
+    s.wait_first_poll().await;
+    if matches!(created, Created::Before) {
+        s.write("d/b.txt", content);
+        s.wait_queued("upload", 1).await;
+    }
+    s.move_on_drive("d/a.txt", "d", "b.txt");
+    s.wait_queued("rename_local", 1).await;
+    if !matches!(created, Created::Before) {
+        s.write("d/b.txt", content);
+    }
+    if matches!(created, Created::After) {
+        s.wait_queued("upload", 1).await;
+    }
+    s.release(Held::Paused);
+    s
+}
+
+#[tokio::test]
+async fn us2_18_rename_on_drive_keeps_a_local_file_not_sent_yet() {
+    for created in CREATED {
+        let s = renamed_onto_a_new_file(created, b"mine").await;
+        let copy = s.wait_copy("d/b.txt").await;
+        s.converges(&[
+            ("d", "d", FOLDER),
+            (&copy, "new", MINE),
+            ("d/b.txt", "d/a.txt", V0),
+        ])
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn us2_18_rename_on_drive_keeps_a_local_file_already_sent() {
+    let mut s = Synced::start(&["d/", "d/a.txt", "d/b.txt"]).await;
+    s.write_sent("d/b.txt", b"v1").await;
+    s.move_on_drive("d/a.txt", "d", "b.txt");
+    let copy = s.wait_copy("d/b.txt").await;
+    s.converges(&[
+        ("d", "d", FOLDER),
+        (&copy, "d/b.txt", V1),
+        ("d/b.txt", "d/a.txt", V0),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn us2_18_rename_on_drive_onto_the_same_content_leaves_one_file() {
+    for created in CREATED {
+        let mut s = renamed_onto_a_new_file(created, b"v0").await;
+        s.nothing_waits().await;
+        if matches!(created, Created::Before) {
+            // It was sent first, as it was queued first.
+            s.uploads = s.mock.upload_count().await;
+        }
+        assert_eq!(s.conflicts(), []);
+        s.converges(&[("d", "d", FOLDER), ("d/b.txt", "d/a.txt", V0)])
+            .await;
+    }
+
+    let s = Synced::start(&["d/", "d/a.txt", "d/b.txt"]).await;
+    s.move_on_drive("d/a.txt", "d", "b.txt");
+    let trashed = wait_until(T_REMOTE_TO_LOCAL, || async { s.is_trashed("d/b.txt") });
+    assert!(trashed.await);
+    assert_eq!(s.conflicts(), []);
+    s.converges(&[("d", "d", FOLDER), ("d/b.txt", "d/a.txt", V0)])
+        .await;
+}
+
+/// The local file has the content the renamed one is about to lose.
+#[tokio::test]
+async fn us2_18_file_changed_and_renamed_on_drive_keeps_a_local_file() {
+    let s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    s.wait_first_poll().await;
+    s.write("b.txt", b"v0");
+    s.wait_queued("upload", 1).await;
+    s.edit_on_drive("a.txt", b"v1");
+    s.move_on_drive("a.txt", "", "b.txt");
+    s.wait_downloads(1, 0).await;
+    s.release(Held::Paused);
+    let copy = s.wait_copy("b.txt").await;
+    s.converges(&[(&copy, "new", V0), ("b.txt", "a.txt", V1)])
+        .await;
+}
+
+#[tokio::test]
+async fn us2_18_rename_on_drive_run_at_start_up_keeps_a_file_created_meanwhile() {
+    for queued_before in [false, true] {
+        let mut s = Synced::start_held(&["d/", "d/a.txt"], Held::Paused).await;
+        s.wait_first_poll().await;
+        if queued_before {
+            s.move_on_drive("d/a.txt", "d", "b.txt");
+            s.wait_queued("rename_local", 1).await;
+        }
+        s.stop().await;
+        if !queued_before {
+            s.move_on_drive("d/a.txt", "d", "b.txt");
+        }
+        s.write("d/b.txt", b"mine");
+        s.run().await;
+        let copy = s.wait_copy("d/b.txt").await;
+        s.converges(&[
+            ("d", "d", FOLDER),
+            (&copy, "new", MINE),
+            ("d/b.txt", "d/a.txt", V0),
+        ])
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn us2_18_file_renamed_on_drive_onto_a_local_one_is_still_synced() {
+    for content in [b"mine", b"v0  "] {
+        let content = content.trim_ascii_end();
+        let s = renamed_onto_a_new_file(Created::After, content).await;
+        s.nothing_waits().await;
+        s.edit_on_drive("d/a.txt", b"later");
+        let reached = wait_until(T_REMOTE_TO_LOCAL, || async {
+            std::fs::read(s.local("d/b.txt")).unwrap() == b"later"
+        });
+        assert!(reached.await);
+        s.nothing_waits().await;
+        s.write("d/b.txt", b"local");
+        s.wait_content("d/a.txt", b"local").await;
+        let mut s = s;
+        s.stop().await;
+    }
+}
+
+/// What is on Drive under each path, by content.
+fn files_on_drive(s: &Synced) -> Vec<(String, Vec<u8>)> {
+    s.live()
+        .into_iter()
+        .filter_map(|(path, _, content)| Some((path, content?)))
+        .collect()
+}
+
+async fn folder_renamed_onto_a_local_one(is_sent: bool) {
+    let paths = ["d/", "d/a.txt", "d/k/", "d/k/a.txt", "d/k/one.txt"];
+    let sent = ["e/", "e/a.txt", "e/k/", "e/k/a.txt", "e/k/two.txt"];
+    let mut s = if is_sent {
+        let mut s = Synced::start(&[&paths[..], &sent[..]].concat()).await;
+        s.write_sent("e/k/a.txt", b"mine").await;
+        s.move_on_drive("d", "", "e");
+        s
+    } else {
+        let s = Synced::start_held(&paths, Held::Paused).await;
+        s.wait_first_poll().await;
+        s.move_on_drive("d", "", "e");
+        s.wait_queued("rename_local", 1).await;
+        std::fs::create_dir_all(s.local("e/k")).unwrap();
+        s.write("e/a.txt", b"v0");
+        s.write("e/k/two.txt", b"v0");
+        s.write("e/k/a.txt", b"mine");
+        for path in ["e/a.txt", "e/k/two.txt", "e/k/a.txt"] {
+            s.wait_row(path).await;
+        }
+        s.release(Held::Paused);
+        s
+    };
+    let copy = s.wait_copy("e/k/a.txt").await;
+    assert!(copy.starts_with("e/k/a.conflict-"));
+    let v0 = |path: &str| (path.to_owned(), b"v0".to_vec());
+    let expected = [
+        v0("e/a.txt"),
+        (copy, b"mine".to_vec()),
+        v0("e/k/a.txt"),
+        v0("e/k/one.txt"),
+        v0("e/k/two.txt"),
+    ];
+    s.nothing_waits().await;
+    let settled = || files_on_drive(&s) == expected && s.fx.walk_local() == expected;
+    let reached = wait_until(T_REMOTE_TO_LOCAL, || async { settled() }).await;
+    assert!(reached, "{:?} {:?}", files_on_drive(&s), s.fx.walk_local());
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        settled(),
+        "{:?} {:?}",
+        files_on_drive(&s),
+        s.fx.walk_local()
+    );
+    let renamed = s.live().into_iter().find(|(_, was, _)| was == "d/k/a.txt");
+    assert_eq!(renamed.unwrap().0, "e/k/a.txt");
+    if is_sent {
+        assert_eq!(s.mock.upload_count().await, s.uploads);
+        assert!(s.is_trashed("e/a.txt"));
+        let st = s.mock.state.lock().unwrap();
+        let folder = st.files[&s.ids["e/k/a.txt"]].parent_id.as_ref();
+        assert_eq!(folder, Some(&s.ids["e/k"]), "it may be shared");
+    }
+    assert!(!s.local("d").exists());
+
+    s.write("e/new.txt", b"new");
+    let is_in_the_renamed_folder = wait_until(T_LOCAL_TO_REMOTE, || async {
+        let st = s.mock.state.lock().unwrap();
+        let sent = st.files.values().find(|f| f.name == "new.txt");
+        sent.is_some_and(|f| f.parent_id.as_ref() == Some(&s.ids["d"]))
+    });
+    assert!(is_in_the_renamed_folder.await);
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn us2_18_folder_renamed_on_drive_onto_a_new_local_one_keeps_every_file() {
+    folder_renamed_onto_a_local_one(false).await;
+}
+
+#[tokio::test]
+async fn us2_18_folder_renamed_on_drive_onto_a_synced_one_keeps_every_file() {
+    folder_renamed_onto_a_local_one(true).await;
+}
+
+/// The local file that had the name was deleted, or renamed: there is no clash.
+#[tokio::test]
+async fn us2_18_rename_on_drive_to_a_name_just_given_up_locally() {
+    for (is_deleted, is_seen) in [(true, true), (true, false), (false, false)] {
+        let s = Synced::start_held(&["a.txt", "b.txt"], Held::Paused).await;
+        s.wait_first_poll().await;
+        s.move_on_drive("a.txt", "", "b.txt");
+        s.wait_queued("rename_local", 1).await;
+        if is_deleted {
+            std::fs::remove_file(s.local("b.txt")).unwrap();
+        } else {
+            s.rename("b.txt", "c.txt");
+        }
+        if is_seen {
+            s.wait_queued("delete_remote", 1).await;
+        }
+        s.release(Held::Paused);
+        let expected: &[Live<'_>] = if is_deleted {
+            &[("b.txt", "a.txt", V0)]
+        } else {
+            &[("b.txt", "a.txt", V0), ("c.txt", "b.txt", V0)]
+        };
+        s.converges(expected).await;
+    }
+}
+
+#[tokio::test]
+async fn us2_18_name_taken_on_drive_then_left_is_no_clash() {
+    let mut s = Synced::start(&["a.txt", "b.txt"]).await;
+    s.write_sent("b.txt", b"v1").await;
+    s.wait_first_poll().await;
+    s.cli("pause");
+    s.move_on_drive("a.txt", "", "b.txt");
+    s.wait_queued("rename_local", 1).await;
+    s.move_on_drive("a.txt", "", "c.txt");
+    s.wait_queued("rename_local", 2).await;
+    s.release(Held::Paused);
+    s.converges(&[("b.txt", "b.txt", V1), ("c.txt", "a.txt", V0)])
+        .await;
+}
+
+#[tokio::test]
+async fn us2_18_ignored_files_of_a_folder_renamed_onto_a_local_one_are_kept_here() {
+    let s = Synced::start(&["d/", "d/a.txt", "e/", "e/b.txt"]).await;
+    s.wait_first_poll().await;
+    s.write("d/Thumbs.db", b"of d");
+    s.write("e/Thumbs.db", b"of e");
+    s.move_on_drive("d", "", "e");
+    let is_merged = wait_until(T_REMOTE_TO_LOCAL, || async { !s.local("d").exists() });
+    assert!(is_merged.await);
+    s.nothing_waits().await;
+    let mut contents: Vec<_> = s.fx.walk_local().into_iter().map(|(_, c)| c).collect();
+    contents.sort();
+    let expected: [&[u8]; 4] = [b"of d", b"of e", b"v0", b"v0"];
+    assert_eq!(contents, expected);
+    let on_drive = [
+        ("d", "e", false),
+        ("e", "e", false),
+        ("d/a.txt", "e/a.txt", false),
+        ("e/b.txt", "e/b.txt", false),
+    ];
+    s.settle(&on_drive).await;
+}
+
+/// The names of the documents on Drive stay what they are there.
+#[tokio::test]
+async fn us2_18_google_doc_renamed_on_drive_to_the_name_of_another_one() {
+    let mut s = Synced::start(&[]).await;
+    s.wait_first_poll().await;
+    for name in ["Draft", "Notes"] {
+        let id = s.mock.insert_file(Some(&s.root_id), name, b"");
+        let mut st = s.mock.state.lock().unwrap();
+        st.files.get_mut(&id).unwrap().mime_type = "application/vnd.google-apps.document".into();
+        s.report(&mut st, &id);
+        drop(st);
+        s.ids.insert(name.to_owned(), id);
+    }
+    let doc_at = |path: &str| {
+        let shortcut = std::fs::read(s.local(path)).unwrap_or_default();
+        let shortcut: serde_json::Value = serde_json::from_slice(&shortcut).unwrap_or_default();
+        shortcut["doc_id"].as_str().map(str::to_owned)
+    };
+    for name in ["Draft", "Notes"] {
+        let path = format!("{name}.gdoc");
+        let written = wait_until(T_REMOTE_TO_LOCAL, || async {
+            doc_at(&path).as_ref() == Some(&s.ids[name])
+        });
+        assert!(written.await, "{path}");
+    }
+    s.nothing_waits().await;
+    s.move_on_drive("Draft", "", "Notes");
+    let copy = s.wait_copy("Notes.gdoc").await;
+    s.report_again().await;
+    s.nothing_waits().await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(doc_at("Notes.gdoc").as_ref(), Some(&s.ids["Draft"]));
+    assert_eq!(doc_at(&copy).as_ref(), Some(&s.ids["Notes"]));
+    assert_eq!(s.fx.walk_local().len(), 2);
+    let names: Vec<_> = s.remote().into_iter().map(|(_, path, _)| path).collect();
+    assert_eq!(names, ["Notes", "Notes"]);
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn us2_18_folder_that_takes_the_place_of_its_trashed_parent() {
+    let paths = ["d/", "d/old.txt", "d/k/", "d/k/a.txt", "d/a.txt"];
+    let s = Synced::start(&paths).await;
+    s.wait_first_poll().await;
+    s.cli("pause");
+    s.move_on_drive("d/k", "", "d");
+    {
+        let mut st = s.mock.state.lock().unwrap();
+        st.files.get_mut(&s.ids["d"]).unwrap().trashed = true;
+        st.trash_below(&s.ids["d"]);
+        s.report(&mut st, &s.ids["d"]);
+    }
+    s.wait_queued("delete_local", 1).await;
+    s.release(Held::Paused);
+    s.converges(&[("d", "d/k", FOLDER), ("d/a.txt", "d/k/a.txt", V0)])
+        .await;
+}
+
+#[tokio::test]
+async fn us2_18_folder_renamed_on_drive_to_the_name_of_one_deleted_while_stopped() {
+    let mut s = Synced::start(&["d/", "d/a.txt", "e/"]).await;
+    s.wait_first_poll().await;
+    s.stop().await;
+    std::fs::remove_dir(s.local("e")).unwrap();
+    s.move_on_drive("d", "", "e");
+    s.run().await;
+    let is_renamed = wait_until(T_REMOTE_TO_LOCAL, || async {
+        s.fx.walk_local() == [("e/a.txt".to_owned(), b"v0".to_vec())]
+    });
+    assert!(is_renamed.await);
+    s.nothing_waits().await;
+    s.stop().await;
+}
+
+/// Drive reports first the file that takes the name, then the one that gave it up.
+#[tokio::test]
+async fn us2_18_rename_on_drive_to_a_name_just_given_up_there() {
+    for (is_trashed, is_folder) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (paths, new, old) = if is_folder {
+            (vec!["d/", "d/a.txt", "e/", "e/a.txt"], "d", "e")
+        } else {
+            (vec!["a.txt", "b.txt"], "a.txt", "b.txt")
+        };
+        let mut s = Synced::start(&paths).await;
+        let edited = if is_folder { "e/a.txt" } else { "b.txt" };
+        s.write_sent(edited, b"v1").await;
+        s.wait_first_poll().await;
+        s.cli("pause");
+        s.move_on_drive(new, "", old);
+        if is_trashed {
+            let mut st = s.mock.state.lock().unwrap();
+            st.files.get_mut(&s.ids[old]).unwrap().trashed = true;
+            st.trash_below(&s.ids[old]);
+            s.report(&mut st, &s.ids[old]);
+        } else {
+            s.move_on_drive(old, "", "z");
+            s.wait_queued("rename_local", 2).await;
+        }
+        s.wait_queued("delete_local", i64::from(is_trashed)).await;
+        s.release(Held::Paused);
+        let mut expected: Vec<Live<'_>> = match is_folder {
+            true => vec![("e", "d", FOLDER), ("e/a.txt", "d/a.txt", V0)],
+            false => vec![("b.txt", "a.txt", V0)],
+        };
+        match (is_trashed, is_folder) {
+            (true, _) => {}
+            (false, true) => expected.extend([("z", "e", FOLDER), ("z/a.txt", "e/a.txt", V1)]),
+            (false, false) => expected.push(("z", "b.txt", V1)),
+        }
+        s.converges(&expected).await;
+    }
+}
+
+/// Each takes the name of the other one.
+#[tokio::test]
+async fn us2_18_files_that_swap_their_names_on_drive_are_both_kept() {
+    for content in [b"v0", b"v1"] {
+        let mut s = Synced::start(&["a.txt", "b.txt"]).await;
+        if content != b"v0" {
+            s.write_sent("b.txt", content).await;
+        }
+        s.wait_first_poll().await;
+        s.cli("pause");
+        s.move_on_drive("a.txt", "", "b.txt");
+        s.move_on_drive("b.txt", "", "a.txt");
+        s.wait_queued("rename_local", 2).await;
+        s.release(Held::Paused);
+        s.wait_queued("rename_local", 0).await;
+        s.nothing_waits().await;
+        tokio::time::sleep(SETTLE).await;
+        let mut contents: Vec<_> = s
+            .live()
+            .into_iter()
+            .map(|(path, was, content)| (was, std::fs::read(s.local(&path)).ok(), content))
+            .collect();
+        contents.sort();
+        let of = |was: &str, content: &[u8]| {
+            (
+                was.to_owned(),
+                Some(content.to_vec()),
+                Some(content.to_vec()),
+            )
+        };
+        assert_eq!(contents, [of("a.txt", b"v0"), of("b.txt", content)]);
+        s.stop().await;
     }
 }
 

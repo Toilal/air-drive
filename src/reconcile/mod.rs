@@ -363,8 +363,7 @@ pub async fn initial(
 /// same thing during bootstrap and during continuous sync. Folders are synced whatever
 /// their name.
 fn is_ignored(matcher: &GlobSet, rel_path: &str) -> bool {
-    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    matcher.is_match(name)
+    crate::watch::has_ignored_name(Path::new(rel_path), matcher)
 }
 
 /// Take up the local renames that had not reached Drive when the daemon stopped. Must run
@@ -861,10 +860,12 @@ mod tests {
         assert!(is_ignored(&m, ".DS_Store"));
         assert!(is_ignored(&m, "docs/notes/.DS_Store"));
         assert!(is_ignored(&m, "deep/dir/scratch.swp"));
+        assert!(is_ignored(&m, "d/.DS_Store.conflict-20260101T000000Z"));
 
         // Non-ignored files are kept.
         assert!(!is_ignored(&m, "keep.txt"));
         assert!(!is_ignored(&m, "docs/keep.txt"));
+        assert!(!is_ignored(&m, "keep.conflict-20260101T000000Z.txt"));
         // The pattern matches the name, not a path segment.
         assert!(!is_ignored(&m, "swp/keep.txt"));
     }

@@ -221,7 +221,8 @@ While its `rename_remote` is queued, an item is **waiting**: Drive still has it 
 former name. Its row and Drive are matched by Drive id, never by name:
 
 - **The operation holds no path.** It moves the Drive item to where its row is when it
-  runs, so that several renames end up right.
+  runs, so that several renames end up right. That of a [conflict copy](#conflicts) only
+  changes the name.
 - **What is sent to Drive** in a folder that waits goes to the id of its row
   (`runtime::ensure_remote_folder`). A folder on Drive whose name is out of date is never
   taken for a new local one of that name. The order of the operations does not matter,
@@ -250,12 +251,12 @@ comes while it is being created, the `rename_remote` is queued once its Drive id
 A `rename_local` can be queued before a local rename and run after it:
 
 - **It goes to the folder of its item on Drive**, found by its Drive id
-  (`runtime::path_on_disk`), whatever its path was when the operation was queued. A folder
+  (`clashes::path_on_disk`), whatever its path was when the operation was queued. A folder
   renamed since, on either side, takes the renamed file along, and a new one under its
   former name does not get it. The queued path is for a folder that has no row yet.
 - **It is dropped by a local rename of its own item**, which wins (`renames::follow_local`).
-- **It drops those queued before it for its item** (`ops::drop_older`): one that waits for a
-  retry would bring back an older name.
+- **Only the last one of an item runs** (`ops::is_superseded`, `ops::drop_older`): another
+  would bring back an older name, or clash with a local file for a name it no longer has.
 - **It is not queued, or not run, when its item would go into itself**: the folder it was
   moved into on Drive was moved into it locally. The local move wins, and a
   `rename_remote` puts the item back on Drive (`renames::stays_out`). Drive refuses the
@@ -267,9 +268,36 @@ A `rename_local` can be queued before a local rename and run after it:
 - **It brings back a folder deleted locally**, for the item moved into it on Drive to stay on
   both sides. The `delete_remote` of the folder waits for it (`ops::local_rename_into`), and
   is replaced by that of each other item the folder contained (`renames::bring_back`).
+- **It keeps a local file that already has the name** (`daemon::moves`). The disk is looked
+  at just before the rename, so a file the daemon has not seen yet is kept too:
+  - with **the same content**, a single file is left. The Drive file of the local one, if it
+    has one, is deleted by its id (`clashes::merge_into`). A file whose new version waits to be
+    downloaded has another content, and one renamed on Drive too is no duplicate;
+  - with **another content**, the renamed item keeps the name as on Drive, and the local file
+    becomes the local version of a [conflict](#conflicts) (`conflict::move_aside`). The
+    shortcut of a [Google Doc](#native-google-docs) is renamed here only: Drive can have two
+    documents of the same name. It stays so while its name is taken
+    (`clashes::stays_aside`).
+- **A folder joins a local one of the same name**, file by file, as above. The local folder
+  is that of the renamed one from then on. If it was being deleted, as the parent folder the
+  renamed one was moved out of, what else it contains still is
+  (`ops::delete_local_all_but`). If it was on Drive too, Drive keeps the two folders of that
+  name, each with its files.
+- **It waits for a name that is being given up**, without counting an attempt
+  (`clashes::to_run_before`): by an item deleted or renamed on Drive too, whose
+  `delete_local` or `rename_local` has not run yet, or by a folder Drive has under another
+  name, whose `rename_remote` has not run yet. What is still to be downloaded in the renamed
+  folder and clashes is waited for too, to be compared; if it cannot be downloaded, the local
+  file is set aside. Two files that swap their names do
+  not wait for each other, and one becomes a conflict copy.
+- **It is retried when its name was held by a file that is gone from the disk**
+  (`clashes::settle_clashes`), for the deletion or the rename of that file to be reported.
+  If its deletion is already queued, the row is set apart like that of a replaced item.
+  Nothing reports a folder deleted while the daemon was stopped: after `SETTLING_ATTEMPTS`,
+  it gives its name up.
 
-The local version of a [conflict](#conflicts), which the daemon renames itself, does not
-take the row along: it is a new file, and the row stays with the Drive file.
+The version from Drive of an [edit conflict](#conflicts) keeps the row: the local version,
+which the daemon renames itself, does not take it along and is a new file.
 
 ## Deletions on Drive
 
@@ -350,8 +378,9 @@ parent path:
 When a directory `rename_local` finds its destination already populated (a child
 downloaded into the new path first, under an eventual-consistency cascade), it
 **merges** the source subtree into the destination and drops the emptied source
-instead of failing with `ENOTEMPTY`; the DB rewrite drops the stale source row
-on a path collision. Together these make a remote folder rename converge however
+instead of failing with `ENOTEMPTY`. The DB rewrite (`items::rename_subtree`) drops the
+source row when the one at the new path is that of the same Drive item, or of one still to
+be downloaded; another file there is an error, never dropped. Together these make a remote folder rename converge however
 Drive orders or splits the underlying change events (issue #19).
 
 ## Native Google Docs
@@ -421,6 +450,13 @@ surfaced via `air-drive status`.
 One is looked for when a change is read from Drive (`apply_remote`), and again when the
 bytes of its [download](#from-events-to-operations) are there: the file may have been
 edited while it waited, was tried again, or while the daemon was stopped.
+
+A file renamed on Drive to the name of a local one with another content opens one too. The
+renamed file keeps the name, and unlike the local version of an edit, the local file is one
+of its own: its row goes with it, so its Drive file is renamed, or it is uploaded under its
+new name if it was not on Drive (`clashes::set_aside`). That `rename_remote` leaves the file
+in its folder on Drive, which may be shared, even when the renamed folder it comes with has
+taken the place of that one on the computer.
 
 The two paths **follow the renames** of either file, or of a folder above it, made locally
 or on Drive, in the transaction that moves the rows (`conflicts::follow`). The user settles

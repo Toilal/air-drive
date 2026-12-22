@@ -9,9 +9,12 @@ use rusqlite::types::Type as SqlType;
 use rusqlite::{OptionalExtension, params};
 use tokio_rusqlite::Connection;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::state::clashes;
 use crate::state::conflicts;
 use crate::state::mapping::MappingId;
+use crate::state::ops;
+use crate::state::renames;
 
 /// Strongly-typed primary key for a [`SyncItem`] row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -295,13 +298,23 @@ pub async fn set_relative_path(conn: &Connection, id: ItemId, new_path: &str) ->
     .map_err(Into::into)
 }
 
-/// Rewrite the `relative_path` of a directory **and all its descendants** in a
+/// Rewrite the `relative_path` of a file, or of a directory **and all its descendants**, in a
 /// single transaction, replacing the leading `old_prefix` with `new_prefix`.
 ///
-/// Used when a folder is renamed or moved on Drive: the filesystem `mv` relocates the
+/// Used when it is renamed or moved on Drive: the filesystem `mv` relocates the
 /// whole subtree at once and emits no per-descendant events, so the daemon rewrites the
 /// rows itself (see [`crate::state::renames`] for the local renames). Each item keeps its
 /// `remote_id` — no re-upload. The open conflicts follow.
+///
+/// A row may already be at a new path:
+///
+/// - the same Drive item, or one still to be written: under a Drive eventual-consistency
+///   cascade (#19) a child can be imported at the *new* path before its folder is renamed.
+///   It wins, and the moving row is dropped;
+/// - a tombstone only holds the path for its own file, and gives way;
+/// - a folder gives way to a moving one: they are a single one on disk. If it was to be
+///   deleted, what else it contains still is;
+/// - anything else is another file, and an error: nothing is changed.
 pub async fn rename_subtree(
     conn: &Connection,
     mapping_id: MappingId,
@@ -310,58 +323,39 @@ pub async fn rename_subtree(
 ) -> Result<()> {
     let old = old_prefix.to_owned();
     let new = new_prefix.to_owned();
-    conn.call(move |c| {
-        let tx = c.transaction()?;
-        let below = format!("{old}/");
-        let affected: Vec<(i64, String)> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, relative_path FROM sync_item \
-                 WHERE mapping_id = ?1 \
-                   AND (relative_path = ?2 OR substr(relative_path, 1, length(?3)) = ?3)",
-            )?;
-            let rows = stmt.query_map(params![mapping_id.0, old, below], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?;
-            rows.collect::<std::result::Result<_, _>>()?
-        };
-        for (id, path) in affected {
-            // `path` is either exactly `old` or starts with `old/`; splitting at
-            // `old.len()` is a valid char boundary since `old` is a prefix.
-            let new_path = format!("{}{}", new, &path[old.len()..]);
-            // Collision: a row already sits at the destination. Under a Drive
-            // eventual-consistency cascade (#19) a child can be imported at the
-            // *new* path (carrying the correct remote_id) before this rename
-            // runs, so renaming the stale source row onto it would hit the unique
-            // index on (mapping_id, relative_path). The already-applied target row
-            // wins — drop the source row instead, so the move converges rather
-            // than wedging the queue. A tombstone is no such row: it holds the path
-            // for its own file only, and gives way.
-            let occupant: Option<(i64, bool)> = tx
-                .query_row(
-                    "SELECT id, trashed_at IS NOT NULL FROM sync_item \
-                     WHERE mapping_id = ?1 AND relative_path = ?2 AND id != ?3",
-                    params![mapping_id.0, new_path, id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if let Some((_, false)) = occupant {
-                tx.execute("DELETE FROM sync_item WHERE id = ?1", params![id])?;
-                continue;
+    let taken = conn
+        .call(move |c| {
+            let tx = c.transaction()?;
+            for row in renames::subtree(&tx, mapping_id, &old)? {
+                let path = format!("{new}{}", &row.relative_path[old.len()..]);
+                let there = renames::item_at(&tx, mapping_id, &path)?.filter(|t| t.id != row.id);
+                if let Some(there) = there {
+                    let are_folders = row.kind == ItemKind::Dir && there.kind == ItemKind::Dir;
+                    if there.trashed_at.is_some() {
+                        renames::delete(&tx, &there)?;
+                    } else if row.trashed_at.is_some()
+                        || clashes::is_already_there(&tx, &row, &there)?
+                    {
+                        renames::delete(&tx, &row)?;
+                        continue;
+                    } else if are_folders {
+                        ops::delete_local_all_but(&tx, &there, row.id)?;
+                        renames::delete(&tx, &there)?;
+                    } else {
+                        return Ok(Some(path));
+                    }
+                }
+                renames::set_path(&tx, &row, &path)?;
             }
-            if let Some((tombstone, true)) = occupant {
-                tx.execute("DELETE FROM sync_item WHERE id = ?1", params![tombstone])?;
-            }
-            tx.execute(
-                "UPDATE sync_item SET relative_path = ?1 WHERE id = ?2",
-                params![new_path, id],
-            )?;
-        }
-        conflicts::follow(&tx, mapping_id, &old, &new)?;
-        tx.commit()?;
-        Ok(())
-    })
-    .await
-    .map_err(Into::into)
+            conflicts::follow(&tx, mapping_id, &old, &new)?;
+            tx.commit()?;
+            Ok(None)
+        })
+        .await?;
+    match taken {
+        None => Ok(()),
+        Some(path) => Err(Error::Mapping(format!("another item is at {path}"))),
+    }
 }
 
 /// Settle the rows of a folder whose local copy is gone, and of everything below
@@ -905,34 +899,132 @@ mod tests {
         assert!(get_by_id(conn, waiting).await.unwrap().is_some());
     }
 
-    /// The Drive id at `new/a.txt` after renaming `old`, which holds one, onto it.
-    async fn rename_onto_an_occupied_path(occupant_is_trashed: bool) -> Option<String> {
+    /// The rows, by Drive id, after renaming the folder `old` onto `new`, which has a file
+    /// and a folder of the same names in it. `None` when it is refused.
+    async fn rename_onto_a_folder(set_there: &str) -> Option<Vec<(String, String)>> {
         let (_tmp, db, mapping_id) = open_temp_with_mapping().await;
         let conn = db.connection();
-        for (path, remote_id) in [("old/a.txt", "moved"), ("new/a.txt", "occupant")] {
+        for (path, id, kind) in [
+            ("old", "old", ItemKind::Dir),
+            ("old/a", "a", ItemKind::File),
+            ("old/k", "k", ItemKind::Dir),
+            ("new", "new", ItemKind::Dir),
+            ("new/a", "a there", ItemKind::File),
+            ("new/k", "k there", ItemKind::Dir),
+            ("new/k/z", "z", ItemKind::File),
+        ] {
             let row = NewSyncItem {
-                remote_id: Some(remote_id.to_owned()),
+                remote_id: Some(id.to_owned()),
+                kind,
                 ..sample(mapping_id, path)
             };
-            let id = insert(conn, &row).await.unwrap();
-            if occupant_is_trashed && remote_id == "occupant" {
-                mark_trashed(conn, id, 1).await.unwrap();
-            }
+            insert(conn, &row).await.unwrap();
         }
-        rename_subtree(conn, mapping_id, "old", "new")
-            .await
-            .unwrap();
-        let rows = list_for_mapping(conn, mapping_id).await.unwrap();
-        assert_eq!(rows.len(), 1);
-        rows[0].remote_id.clone()
+        let sql = format!("UPDATE sync_item SET {set_there} WHERE remote_id = 'a there'");
+        conn.call(move |c| Ok(c.execute(&sql, [])?)).await.unwrap();
+        let rows = async || -> Vec<(String, String)> {
+            let rows = list_for_mapping(conn, mapping_id).await.unwrap();
+            let pair = |i: SyncItem| (i.remote_id.unwrap(), i.relative_path);
+            rows.into_iter().map(pair).collect()
+        };
+        let before = rows().await;
+        let renamed = rename_subtree(conn, mapping_id, "old", "new").await;
+        let after = rows().await;
+        if renamed.is_err() {
+            assert_eq!(after, before);
+            return None;
+        }
+        Some(after)
     }
 
     #[tokio::test]
-    async fn rename_subtree_replaces_a_tombstone_but_not_a_live_row() {
-        let holder = rename_onto_an_occupied_path(true).await;
-        assert_eq!(holder.as_deref(), Some("moved"));
-        let holder = rename_onto_an_occupied_path(false).await;
-        assert_eq!(holder.as_deref(), Some("occupant"));
+    async fn rename_subtree_drops_a_row_only_for_what_stands_for_it() {
+        let merged = |a: &str| {
+            pairs(&[
+                ("old", "new"),
+                (a, "new/a"),
+                ("k", "new/k"),
+                ("z", "new/k/z"),
+            ])
+        };
+        for (set_there, expected) in [
+            ("trashed_at = 1", Some(merged("a"))),
+            ("state = 'pending_local'", Some(merged("a there"))),
+            ("remote_id = 'a'", Some(merged("a"))),
+            ("size = 2", None),
+        ] {
+            assert_eq!(
+                rename_onto_a_folder(set_there).await,
+                expected,
+                "{set_there}"
+            );
+        }
+    }
+
+    /// `e` was trashed on Drive, once `e/k` was moved out of it under its name.
+    #[tokio::test]
+    async fn a_folder_that_takes_the_place_of_its_parent_leaves_the_rest_to_be_deleted() {
+        let (_tmp, db, mapping_id) = open_temp_with_mapping().await;
+        let conn = db.connection();
+        for (path, kind, remote_id) in [
+            ("e", ItemKind::Dir, Some("e")),
+            ("e/new", ItemKind::File, None),
+            ("e/old", ItemKind::File, Some("old")),
+            ("e/moved", ItemKind::File, Some("moved")),
+            ("e/k", ItemKind::Dir, Some("k")),
+            ("e/k/s", ItemKind::Dir, Some("k/s")),
+            ("e/k/x", ItemKind::File, Some("k/x")),
+            ("e/s", ItemKind::Dir, Some("s")),
+            ("e/s/deep", ItemKind::File, Some("s/deep")),
+            ("e2", ItemKind::File, Some("e2")),
+        ] {
+            let row = NewSyncItem {
+                kind,
+                remote_id: remote_id.map(str::to_owned),
+                ..sample(mapping_id, path)
+            };
+            insert(conn, &row).await.unwrap();
+        }
+        let e = get_by_relative_path(conn, mapping_id, "e").await.unwrap();
+        let payload = Some(r#"{"tombstone":true}"#);
+        let deletion = ops::enqueue(conn, e.unwrap().id, ops::Operation::DeleteLocal, payload, 1);
+        ops::mark_attempt(conn, deletion.await.unwrap(), None, 7)
+            .await
+            .unwrap();
+        let moved = get_by_relative_path(conn, mapping_id, "e/moved")
+            .await
+            .unwrap();
+        ops::enqueue(
+            conn,
+            moved.unwrap().id,
+            ops::Operation::RenameLocal,
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        rename_subtree(conn, mapping_id, "e/k", "e").await.unwrap();
+
+        let deletions = conn.call(|c| {
+            let sql =
+                "SELECT i.relative_path || ' ' || o.attempts || ' ' || o.next_attempt_at || ' '
+                              || o.payload
+                       FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+                       WHERE o.op = 'delete_local' ORDER BY 1";
+            Ok(c.prepare(sql)?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?)
+        });
+        assert_eq!(
+            deletions.await.unwrap(),
+            [
+                r#"e/new 1 7 {"tombstone":false}"#,
+                r#"e/old 1 7 {"tombstone":true}"#,
+                r#"e/s/deep 1 7 {"tombstone":true}"#,
+            ]
+        );
+        let e = get_by_relative_path(conn, mapping_id, "e").await.unwrap();
+        assert_eq!(e.unwrap().remote_id.as_deref(), Some("k"));
     }
 
     /// The path of each row, by Drive id, after renaming `from`. Each path is its own id.

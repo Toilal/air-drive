@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{LocalDeleteMode, SymlinkPolicy};
 use crate::daemon::in_flight::InFlightOps;
+use crate::daemon::moves;
 use crate::daemon::pause::PauseState;
 use crate::drive::http::DriveHttp;
 use crate::engine::staging::{FileState, Staged, is_there};
@@ -34,6 +35,7 @@ use crate::engine::{RemoteFile, SyncEngine};
 use crate::error::{Error, Result};
 use crate::reconcile::{conflict, continuous, fingerprint};
 use crate::state::Db;
+use crate::state::clashes::{self, Settled};
 use crate::state::items;
 use crate::state::mapping::MappingId;
 use crate::state::meta::{self, BlockedKind};
@@ -322,11 +324,37 @@ fn uploaded_fingerprint(remote: RemoteFile, size: i64, md5: String) -> (i64, Str
 /// An upload waits for the download of the same file: it would replace on Drive a version
 /// not seen here yet, which the download compares with the local one (see [`place`]).
 ///
+/// An item renamed on Drive waits for its new name to be free (see
+/// [`clashes::to_run_before`]), without counting an attempt.
+///
 /// What was given up is not waited for, nor what is in `stalled`.
 async fn next_op(db: &Db, now: i64, stalled: &[OpId]) -> Result<Option<PendingOperation>> {
     let conn = db.connection();
-    // The cap lets an operation go soon after the one it waits for is cancelled.
-    let wait_for = |other: &PendingOperation| other.next_attempt_at.min(now + MAX_BACKOFF_SECS);
+    while let Some(op) = next_candidate(db, now, stalled).await? {
+        if op.op != Operation::RenameLocal {
+            return Ok(Some(op));
+        }
+        let Some(other) = clashes::to_run_before(conn, &op, MAX_ATTEMPTS, stalled).await? else {
+            return Ok(Some(op));
+        };
+        // The local event of what frees the name is looked up by that name: it has to be
+        // handled before another item takes it.
+        let seen_within = 1 + RENAME_SEEN_WITHIN.as_secs() as i64;
+        let later = wait_for(&other, now).max(now) + seen_within;
+        ops::postpone(conn, op.id, later).await?;
+    }
+    Ok(None)
+}
+
+/// When to look again at what waits for `other`. The cap lets it go soon after `other` is
+/// cancelled.
+fn wait_for(other: &PendingOperation, now: i64) -> i64 {
+    other.next_attempt_at.min(now + MAX_BACKOFF_SECS)
+}
+
+/// [`next_op`], a rename made on Drive not having been checked for its new name.
+async fn next_candidate(db: &Db, now: i64, stalled: &[OpId]) -> Result<Option<PendingOperation>> {
+    let conn = db.connection();
     while let Some(op) = ops::next_due(conn, now).await? {
         let rename = match ops::remote_rename_before(conn, op.id, MAX_ATTEMPTS, stalled).await? {
             None => ops::local_rename_into(conn, op.id, MAX_ATTEMPTS).await?,
@@ -336,7 +364,7 @@ async fn next_op(db: &Db, now: i64, stalled: &[OpId]) -> Result<Option<PendingOp
             None => {}
             Some(rename) if rename.next_attempt_at <= now => return Ok(Some(rename)),
             Some(rename) => {
-                ops::postpone(conn, op.id, wait_for(&rename)).await?;
+                ops::postpone(conn, op.id, wait_for(&rename, now)).await?;
                 continue;
             }
         }
@@ -347,7 +375,7 @@ async fn next_op(db: &Db, now: i64, stalled: &[OpId]) -> Result<Option<PendingOp
             if download.next_attempt_at <= now {
                 return Ok(Some(download));
             }
-            ops::postpone(conn, op.id, wait_for(&download)).await?;
+            ops::postpone(conn, op.id, wait_for(&download, now)).await?;
             continue;
         }
         if op.op != Operation::DeleteLocal {
@@ -363,14 +391,14 @@ async fn next_op(db: &Db, now: i64, stalled: &[OpId]) -> Result<Option<PendingOp
             None => (op, item.relative_path),
             Some((folder, path)) if folder.next_attempt_at <= now => (folder, path),
             Some((folder, _)) => {
-                ops::postpone(conn, op.id, wait_for(&folder)).await?;
+                ops::postpone(conn, op.id, wait_for(&folder, now)).await?;
                 continue;
             }
         };
         match ops::local_rename_below(conn, item.mapping_id, &path, MAX_ATTEMPTS).await? {
             None => return Ok(Some(op)),
             Some(rename) if rename.next_attempt_at <= now => return Ok(Some(rename)),
-            Some(rename) => ops::postpone(conn, op.id, wait_for(&rename)).await?,
+            Some(rename) => ops::postpone(conn, op.id, wait_for(&rename, now)).await?,
         }
     }
     Ok(None)
@@ -732,16 +760,27 @@ async fn execute(
                 return Ok(());
             };
             let (parent_rel, new_name) = split_parent(&item.relative_path);
-            let new_parent_id = ensure_remote_folder(
-                engine,
-                http,
-                db,
-                item.mapping_id,
-                local_root,
-                remote_root_id,
-                parent_rel,
-            )
-            .await?;
+            let stays = op.payload.is_some()
+                && ops::decode_payload::<ops::RenameRemotePayload>(&op.payload)?.in_place;
+            let current = match stays {
+                true => crate::drive::metadata::parents_of(http, rid).await?,
+                false => Vec::new(),
+            };
+            let new_parent_id = match current.into_iter().next() {
+                Some(folder) => folder,
+                None => {
+                    ensure_remote_folder(
+                        engine,
+                        http,
+                        db,
+                        item.mapping_id,
+                        local_root,
+                        remote_root_id,
+                        parent_rel,
+                    )
+                    .await?
+                }
+            };
             // Mark in-flight: Drive emits a change event for the renamed file,
             // and even though our md5 echo check would handle it, suppressing
             // the round-trip saves the poller a redundant `apply_remote` walk.
@@ -751,9 +790,14 @@ async fn execute(
 
         Operation::RenameLocal => {
             let payload: ops::RenamePayload = ops::decode_payload(&op.payload)?;
+            if ops::is_superseded(db.connection(), op).await? {
+                return Ok(());
+            }
             ops::drop_older(db.connection(), op).await?;
-            let new_rel = path_on_disk(db, payload).await?;
-            if renames::stays_out(db.connection(), &item, &new_rel, unix_now()).await? {
+            let new_rel = clashes::path_on_disk(db.connection(), payload).await?;
+            if renames::stays_out(db.connection(), &item, &new_rel, unix_now()).await?
+                || clashes::stays_aside(db.connection(), &item, &new_rel).await?
+            {
                 return Ok(());
             }
             let is_settling = op.attempts < SETTLING_ATTEMPTS;
@@ -915,29 +959,14 @@ async fn is_folder_missing(
     Ok(false)
 }
 
-/// Where an item renamed on Drive goes: into the folder that is there on Drive, wherever a
-/// rename made since on either side has put it.
-async fn path_on_disk(db: &Db, renamed: ops::RenamePayload) -> Result<String> {
-    let path = renamed.new_relative_path;
-    let Some(folder_id) = renamed.folder_id else {
-        return Ok(path);
-    };
-    let folder = items::get_by_remote_id(db.connection(), &folder_id).await?;
-    Ok(
-        match folder.filter(|folder| !renames::is_replaced(folder)) {
-            Some(folder) => format!("{}/{}", folder.relative_path, split_parent(&path).1),
-            None => path,
-        },
-    )
-}
-
 /// Rename `item`, with everything in it, to `new_rel` on disk.
 ///
 /// The disk can be ahead of the rows: with `is_settling`, a file or a folder that is not
 /// where its row tells is an error, for the rename or the deletion that explains it to be
 /// reported before the next attempt. Otherwise the rows alone are left to move.
 ///
-/// A folder deleted locally comes back for what was moved into it on Drive.
+/// A folder deleted locally comes back for what was moved into it on Drive. What is already
+/// at `new_rel` is kept (see [`moves`]).
 async fn rename_on_disk(
     db: &Db,
     local_root: &Path,
@@ -947,12 +976,33 @@ async fn rename_on_disk(
 ) -> Result<()> {
     let old_local = local_root.join(&item.relative_path);
     let new_local = local_root.join(new_rel);
+    let conn = db.connection();
+    let root = local_root.to_owned();
+    let on_disk = move |path: &str| is_there(&root.join(path));
 
-    let mut renamed = tokio::fs::rename(&old_local, &new_local).await;
+    let clash = clashes::settle_clashes(
+        conn,
+        item,
+        new_rel,
+        is_settling,
+        on_disk.clone(),
+        unix_now(),
+    );
+    match clash.await? {
+        Settled::Waits(path) => {
+            return Err(Error::Mapping(format!(
+                "what was at {path} is still to be settled"
+            )));
+        }
+        Settled::Free(in_the_way) => {
+            for (keeper, path) in in_the_way {
+                let path = local_root.join(path);
+                conflict::move_aside(db, item.mapping_id, local_root, &path, Some(keeper)).await?;
+            }
+        }
+    }
+    let mut renamed = moves::rename(db, item.mapping_id, local_root, &old_local, &new_local).await;
     if is_not_found(&renamed) && is_there(&old_local) {
-        let root = local_root.to_owned();
-        let on_disk = move |path: &str| is_there(&root.join(path));
-        let conn = db.connection();
         let was_deleted =
             renames::bring_back(conn, item.mapping_id, new_rel, on_disk, unix_now()).await?;
         if is_settling
@@ -967,38 +1017,20 @@ async fn rename_on_disk(
         if let Some(folder) = new_local.parent() {
             tokio::fs::create_dir_all(folder).await.map_err(Error::Io)?;
         }
-        renamed = tokio::fs::rename(&old_local, &new_local).await;
+        renamed = moves::rename(db, item.mapping_id, local_root, &old_local, &new_local).await;
     }
-    match renamed {
-        Ok(()) => Ok(()),
-        // Already moved, by an attempt that was interrupted or by the user.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if is_settling && !is_there(&new_local) {
-                return Err(Error::Mapping(format!("{} is gone", old_local.display())));
-            }
-            Ok(())
-        }
-        // Destination already exists and is non-empty: under a Drive
-        // eventual-consistency cascade a child can be downloaded into the
-        // *new* path before this rename runs (#19), so a plain rename
-        // would `ENOTEMPTY` forever. Merge the source subtree into the
-        // destination and drop the emptied source instead — the op then
-        // converges. `AlreadyExists` covers backends that report EEXIST.
-        Err(e)
-            if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
-                || e.kind() == std::io::ErrorKind::AlreadyExists =>
-        {
-            tokio::task::spawn_blocking(move || merge_move_dir(&old_local, &new_local))
-                .await
-                .map_err(|e| Error::Mapping(format!("merge_move_dir join: {e}")))?
-                .map_err(Error::Io)
-        }
-        Err(e) => Err(Error::Io(e)),
+    if !is_not_found(&renamed) {
+        return renamed;
     }
+    // Already moved, by an attempt that was interrupted or by the user.
+    if is_settling && !is_there(&new_local) {
+        return Err(Error::Mapping(format!("{} is gone", old_local.display())));
+    }
+    Ok(())
 }
 
-fn is_not_found(result: &std::io::Result<()>) -> bool {
-    matches!(result, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+fn is_not_found(result: &Result<()>) -> bool {
+    matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Walk `parent_rel` segment by segment under `root_id`, creating missing Drive
@@ -1044,9 +1076,12 @@ async fn ensure_remote_folder(
             current = id.clone();
             continue;
         }
+        // Two folders on Drive can have the same name: the one of the row is the right one.
+        let linked = row.as_ref().and_then(|r| r.remote_id.as_ref());
         let existing = children
             .into_iter()
-            .find(|c| c.is_folder() && c.name == seg && !misnamed.contains(&c.id));
+            .filter(|c| c.is_folder() && c.name == seg && !misnamed.contains(&c.id))
+            .min_by_key(|c| linked != Some(&c.id));
         current = match existing {
             Some(f) => f.id,
             None if !local_root.join(&cumulative).is_dir() => {
@@ -1111,33 +1146,6 @@ fn split_parent(rel: &str) -> (&str, &str) {
         Some((parent, name)) => (parent, name),
         None => ("", rel),
     }
-}
-
-/// Move every entry of `src` into `dst` (which already exists), recursing into
-/// subdirectories that exist on both sides, then remove the emptied `src`. Used
-/// when a directory `RenameLocal` finds its destination already populated — a
-/// file having been downloaded into the new path before the rename ran, under a
-/// Drive eventual-consistency cascade (#19). A plain `fs::rename` `ENOTEMPTY`s
-/// there; merging converges instead. Overwriting a file with the byte-identical
-/// copy that already arrived is harmless (same Drive object).
-///
-/// Synchronous (`std::fs`) so it can recurse without boxing; the caller runs it
-/// on a blocking thread.
-fn merge_move_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() && to.is_dir() {
-            merge_move_dir(&from, &to)?;
-        } else {
-            // File / symlink, or a directory whose destination doesn't exist yet:
-            // a plain rename moves it (overwriting a destination file).
-            std::fs::rename(&from, &to)?;
-        }
-    }
-    std::fs::remove_dir(src)
 }
 
 /// How long to wait before trying Drive again when it could not be reached: a minute at
@@ -1594,6 +1602,49 @@ mod tests {
         assert_eq!(d.blocked().await, Some(BlockedKind::Transient));
     }
 
+    /// What it leaves to do on Drive waits, and holds nothing else.
+    #[tokio::test]
+    async fn a_rename_made_on_drive_keeps_every_file_while_drive_is_unreachable() {
+        for (mine, left_to_do) in [
+            ("content", vec![Operation::DeleteRemote]),
+            ("mine", vec![Operation::RenameRemote, Operation::Upload]),
+        ] {
+            let d = Dispatch::new(503, unreachable).await;
+            let conn = d.q.db.connection();
+            let first = d.push("first", Operation::Upload).await;
+            for (path, to) in [("a", "b"), ("b", ""), ("c", "e")] {
+                let id = d.push(path, Operation::Upload).await;
+                ops::delete(conn, id).await.unwrap();
+                if !to.is_empty() {
+                    let payload = format!(r#"{{"new_relative_path": "{to}"}}"#);
+                    let item = items::get_by_relative_path(conn, d.q.mapping_id, path);
+                    let id = item.await.unwrap().unwrap().id;
+                    ops::enqueue(conn, id, Operation::RenameLocal, Some(&payload), 1)
+                        .await
+                        .unwrap();
+                }
+            }
+            std::fs::write(d.root.path().join("b"), mine).unwrap();
+
+            let is_renamed = |path: &str| d.root.path().join(path).exists();
+            d.run_until(async || is_renamed("e") && d.nothing_is_due().await)
+                .await;
+            assert!(!is_renamed("a") && !is_renamed("c"));
+            let mut contents: Vec<_> = std::fs::read_dir(d.root.path())
+                .unwrap()
+                .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+                .collect();
+            contents.sort();
+            let copies: &[&str] = if mine == "mine" { &[mine] } else { &[] };
+            assert_eq!(contents, [&["content"; 3], copies].concat());
+            let mut queued = d.queued().await;
+            queued.retain(|op| op.id != first);
+            let kinds: Vec<_> = queued.iter().map(|op| op.op).collect();
+            assert_eq!(kinds, left_to_do);
+            assert!(queued.iter().all(|op| op.attempts == 0));
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_account_counts_no_attempt() {
         let d = Dispatch::new(200, |_: &str| Err(Error::Oauth("revoked".into()))).await;
@@ -1666,6 +1717,27 @@ mod tests {
             items::detach_remote(conn, row.id).await.unwrap();
         }
         d.run_until(async || d.queued().await.is_empty()).await;
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_name_to_be_free_is_no_attempt() {
+        let q = Queue::new().await;
+        let deletion = q.push("b", Operation::DeleteLocal, 9).await;
+        q.push("a", Operation::Upload, 99).await;
+        let conn = q.db.connection();
+        let item = items::get_by_relative_path(conn, q.mapping_id, "a");
+        let id = item.await.unwrap().unwrap().id;
+        let payload = r#"{"new_relative_path": "b"}"#;
+        let rename = ops::enqueue(conn, id, Operation::RenameLocal, Some(payload), 1);
+        let rename = rename.await.unwrap();
+
+        assert_eq!(q.next(1).await, None);
+        assert_eq!(q.next(9).await, Some(deletion));
+        ops::delete(conn, deletion).await.unwrap();
+        // The local event of the deletion has the time to be handled.
+        assert_eq!(q.next(10).await, None);
+        let due = next_op(&q.db, 11, &[]).await.unwrap().unwrap();
+        assert_eq!((due.id, due.attempts), (rename, 0));
     }
 
     #[tokio::test]
@@ -2156,7 +2228,12 @@ mod tests {
                 new_relative_path: "d/a.txt".to_owned(),
                 folder_id: folder_id.map(str::to_owned),
             };
-            assert_eq!(path_on_disk(&q.db, payload).await.unwrap(), expected);
+            assert_eq!(
+                clashes::path_on_disk(q.db.connection(), payload)
+                    .await
+                    .unwrap(),
+                expected
+            );
         }
     }
 
@@ -2211,34 +2288,57 @@ mod tests {
         }
     }
 
+    /// The local file is known, or the daemon has not seen it yet.
+    #[tokio::test]
+    async fn a_file_that_cannot_be_downloaded_does_not_hold_its_folder() {
+        for is_known in [true, false] {
+            let r = Received::new(None, Some("theirs")).await;
+            let (q, conn, root) = (&r.q, r.q.db.connection(), r.root.path());
+            items::set_state(conn, r.item, items::ItemState::PendingLocal)
+                .await
+                .unwrap();
+            for folder in ["d", "e"] {
+                q.push(&format!("{folder}/"), Operation::CreateDirLocal, 9)
+                    .await;
+                std::fs::create_dir(root.join(folder)).unwrap();
+            }
+            items::set_relative_path(conn, r.item, "d/a.txt")
+                .await
+                .unwrap();
+            std::fs::write(root.join("e/a.txt"), "mine").unwrap();
+            if is_known {
+                q.push("e/a.txt", Operation::Upload, 9).await;
+            }
+
+            let folder = items::get_by_relative_path(conn, q.mapping_id, "d").await;
+            let folder = folder.unwrap().unwrap();
+            rename_on_disk(&q.db, root, &folder, "e", true)
+                .await
+                .unwrap();
+            items::rename_subtree(conn, q.mapping_id, "d", "e")
+                .await
+                .unwrap();
+            assert!(!root.join("d").exists());
+            assert_eq!(root.join("e/a.txt").exists(), !is_known);
+
+            r.place().await;
+            let open = crate::state::conflicts::list_unresolved(conn)
+                .await
+                .unwrap();
+            let [conflict] = &open[..] else {
+                panic!("{open:?}");
+            };
+            assert_eq!(conflict.original_relative_path, "e/a.txt");
+            let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+            assert_eq!(read("e/a.txt"), "theirs");
+            assert_eq!(read(&conflict.conflict_relative_path), "mine");
+        }
+    }
+
     #[test]
     fn split_parent_works() {
         assert_eq!(split_parent("a.txt"), ("", "a.txt"));
         assert_eq!(split_parent("dir/a.txt"), ("dir", "a.txt"));
         assert_eq!(split_parent("a/b/c.txt"), ("a/b", "c.txt"));
-    }
-
-    #[test]
-    fn merge_move_dir_merges_into_existing_destination() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("docs");
-        let dst = tmp.path().join("documents");
-        // Source subtree (the pre-rename local copy).
-        std::fs::create_dir_all(src.join("sub")).unwrap();
-        std::fs::write(src.join("spec.txt"), b"payload").unwrap();
-        std::fs::write(src.join("sub/nested.txt"), b"nested").unwrap();
-        // Destination already exists with a byte-identical overlapping file — the
-        // child the cascade downloaded into the new path before the rename ran.
-        std::fs::create_dir_all(&dst).unwrap();
-        std::fs::write(dst.join("spec.txt"), b"payload").unwrap();
-
-        merge_move_dir(&src, &dst).unwrap();
-
-        assert!(!src.exists(), "emptied source dir must be removed");
-        assert_eq!(std::fs::read(dst.join("spec.txt")).unwrap(), b"payload");
-        assert_eq!(
-            std::fs::read(dst.join("sub/nested.txt")).unwrap(),
-            b"nested"
-        );
     }
 }

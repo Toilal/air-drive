@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 
 use crate::config::SymlinkPolicy;
 use crate::error::{Error, Result};
+use crate::reconcile::conflict;
 
 /// How long a buffered rename `From` half-event waits for its matching `To`
 /// before being treated as a move *out* of the watched tree. Linux inotify
@@ -424,9 +425,14 @@ fn deletion(path: PathBuf, ignore: &GlobSet) -> WatchEvent {
 
 /// Does the name of `path` match one of the `watch.ignore_patterns` globs? They
 /// apply to files only: a folder is synced whatever its name.
-fn has_ignored_name(path: &Path, ignore: &GlobSet) -> bool {
-    path.file_name()
-        .is_some_and(|name| ignore.is_match(Path::new(name)))
+///
+/// The local version of a conflict is ignored as its original is: `Thumbs.db` can match a
+/// pattern that `Thumbs.conflict-….db` does not.
+pub(crate) fn has_ignored_name(path: &Path, ignore: &GlobSet) -> bool {
+    path.file_name().is_some_and(|name| {
+        let original = name.to_str().and_then(conflict::original_name);
+        ignore.is_match(Path::new(name)) || original.is_some_and(|name| ignore.is_match(name))
+    })
 }
 
 /// Remove and return the source paths of buffered rename `From` halves older

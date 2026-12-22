@@ -101,6 +101,52 @@ pub(super) fn follow(
     Ok(())
 }
 
+/// Open the conflict of `original`, the name `keeper` is about to take, and `copy`, in place
+/// of the one these two files may already have. `holder` is the item it is closed with.
+pub(super) fn reopen(
+    tx: &Transaction<'_>,
+    holder: ItemId,
+    keeper: ItemId,
+    original: &str,
+    copy: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM conflict_record
+         WHERE EXISTS (
+            SELECT 1 FROM sync_item WHERE id = ?1
+              AND ((original_relative_path = relative_path AND conflict_relative_path = ?2)
+                OR (original_relative_path = ?2 AND conflict_relative_path = relative_path)))",
+        params![keeper.0, copy],
+    )?;
+    tx.execute(
+        "INSERT INTO conflict_record
+            (sync_item_id, original_relative_path, conflict_relative_path, detected_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![holder.0, original, copy, now],
+    )?;
+    Ok(())
+}
+
+/// Whether the conflict of `original` and `copy` is open.
+pub(super) fn is_open(tx: &Transaction<'_>, original: &str, copy: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM conflict_record
+                        WHERE original_relative_path = ?1 AND conflict_relative_path = ?2)",
+        params![original, copy],
+        |r| r.get(0),
+    )
+}
+
+/// Have the open conflicts of `from` held by `to`.
+pub(super) fn hand_over(tx: &Transaction<'_>, from: ItemId, to: ItemId) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE conflict_record SET sync_item_id = ?1 WHERE sync_item_id = ?2",
+        params![to.0, from.0],
+    )?;
+    Ok(())
+}
+
 /// Remove a resolved conflict.
 pub async fn delete(conn: &Connection, id: ConflictId) -> Result<()> {
     conn.call(move |c| {

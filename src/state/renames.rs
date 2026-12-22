@@ -17,7 +17,8 @@ use crate::state::items::{ItemId, ItemKind, ItemState, SyncItem, row_to_item};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, OpId, Operation};
 
-const ITEM: &str = "SELECT id, mapping_id, relative_path, kind, remote_id, size, md5, local_inode,
+pub(super) const ITEM: &str =
+    "SELECT id, mapping_id, relative_path, kind, remote_id, size, md5, local_inode,
                            last_synced_at, state, trashed_at FROM sync_item";
 
 /// A path no synced item can have, for the row of an item that has none any more.
@@ -59,7 +60,7 @@ pub async fn follow_local(conn: &Connection, id: ItemId, to: &str, now: i64) -> 
     .map_err(Into::into)
 }
 
-fn follow(tx: &Transaction<'_>, id: ItemId, to: &str, now: i64) -> rusqlite::Result<()> {
+pub(super) fn follow(tx: &Transaction<'_>, id: ItemId, to: &str, now: i64) -> rusqlite::Result<()> {
     let Some(item) = tx
         .query_row(&format!("{ITEM} WHERE id = ?1"), [id.0], row_to_item)
         .optional()?
@@ -71,10 +72,7 @@ fn follow(tx: &Transaction<'_>, id: ItemId, to: &str, now: i64) -> rusqlite::Res
         return Ok(());
     }
     // The local rename wins over those made on Drive that have not run.
-    tx.execute(
-        "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2",
-        params![id.0, Operation::RenameLocal.as_sql()],
-    )?;
+    drop_queued(tx, id, Operation::RenameLocal)?;
     // Queued before the deletion of what is replaced, which may be the folder it was in.
     if item.remote_id.is_some() && item.trashed_at.is_none() {
         // The first one keeps its rank, which the deletions of folders go by, and may be
@@ -181,7 +179,7 @@ fn make_room(
 /// Set the row of a replaced item apart, until its deletion has reached Drive. It is
 /// marked as trashed, since nothing is left of it on disk. What a folder contained leaves
 /// Drive with it, but what waits to be moved into it there is deleted by itself.
-fn replace(tx: &Transaction<'_>, item: &SyncItem, now: i64) -> rusqlite::Result<()> {
+pub(super) fn replace(tx: &Transaction<'_>, item: &SyncItem, now: i64) -> rusqlite::Result<()> {
     if item.kind == ItemKind::Dir && item.remote_id.is_some() {
         let (inside, elsewhere) = by_place(tx, item)?;
         for row in elsewhere {
@@ -215,7 +213,7 @@ fn replace(tx: &Transaction<'_>, item: &SyncItem, now: i64) -> rusqlite::Result<
     Ok(())
 }
 
-fn item_at(
+pub(super) fn item_at(
     tx: &Transaction<'_>,
     mapping_id: MappingId,
     path: &str,
@@ -229,7 +227,7 @@ fn item_at(
 }
 
 /// The row at `path` and those below it, parents first.
-fn subtree(
+pub(super) fn subtree(
     tx: &Transaction<'_>,
     mapping_id: MappingId,
     path: &str,
@@ -243,7 +241,7 @@ fn subtree(
     .collect()
 }
 
-fn is_below(row: &SyncItem, folder: &str) -> bool {
+pub(super) fn is_below(row: &SyncItem, folder: &str) -> bool {
     row.relative_path
         .strip_prefix(folder)
         .is_some_and(|rest| rest.starts_with('/'))
@@ -269,7 +267,7 @@ fn by_place(
     Ok((inside, elsewhere))
 }
 
-fn set_path(tx: &Transaction<'_>, item: &SyncItem, path: &str) -> rusqlite::Result<()> {
+pub(super) fn set_path(tx: &Transaction<'_>, item: &SyncItem, path: &str) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE sync_item SET relative_path = ?1 WHERE id = ?2",
         params![path, item.id.0],
@@ -277,12 +275,24 @@ fn set_path(tx: &Transaction<'_>, item: &SyncItem, path: &str) -> rusqlite::Resu
     Ok(())
 }
 
-fn delete(tx: &Transaction<'_>, item: &SyncItem) -> rusqlite::Result<()> {
+pub(super) fn drop_queued(tx: &Transaction<'_>, id: ItemId, op: Operation) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2",
+        params![id.0, op.as_sql()],
+    )?;
+    Ok(())
+}
+
+pub(super) fn delete(tx: &Transaction<'_>, item: &SyncItem) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM sync_item WHERE id = ?1", [item.id.0])?;
     Ok(())
 }
 
-fn has_op(tx: &Transaction<'_>, item: &SyncItem, op: Operation) -> rusqlite::Result<bool> {
+pub(super) fn has_op(
+    tx: &Transaction<'_>,
+    item: &SyncItem,
+    op: Operation,
+) -> rusqlite::Result<bool> {
     tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2)",
         params![item.id.0, op.as_sql()],
@@ -553,7 +563,8 @@ pub async fn queued_with_a_path(
         Ok(c.prepare(
             "SELECT o.id, i.id, json_extract(o.payload, '$.new_relative_path')
              FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
-             WHERE i.mapping_id = ?1 AND o.op = ?2 AND o.payload IS NOT NULL
+             WHERE i.mapping_id = ?1 AND o.op = ?2
+               AND json_extract(o.payload, '$.new_relative_path') IS NOT NULL
              ORDER BY o.id",
         )?
         .query_map(
@@ -580,22 +591,22 @@ pub async fn forget_path(conn: &Connection, op: OpId) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::state::Db;
     use crate::state::items::{self, NewSyncItem};
     use crate::state::tests::open_temp;
     use crate::state::{accounts, mapping};
 
-    struct State {
+    pub(in crate::state) struct State {
         _tmp: tempfile::TempDir,
-        db: Db,
-        mapping_id: MappingId,
+        pub db: Db,
+        pub mapping_id: MappingId,
     }
 
     impl State {
         /// Synced items, each path being its own Drive id: folders end with a `/`.
-        async fn new(paths: &[&str]) -> Self {
+        pub async fn new(paths: &[&str]) -> Self {
             let (tmp, db) = open_temp().await;
             let conn = db.connection();
             let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
@@ -613,7 +624,7 @@ mod tests {
             state
         }
 
-        async fn add(&self, path: &str, remote_id: Option<&str>, state: ItemState) -> ItemId {
+        pub async fn add(&self, path: &str, remote_id: Option<&str>, state: ItemState) -> ItemId {
             let kind = match path.ends_with('/') {
                 true => ItemKind::Dir,
                 false => ItemKind::File,
@@ -632,7 +643,7 @@ mod tests {
             items::insert(self.db.connection(), &row).await.unwrap()
         }
 
-        async fn id(&self, path: &str) -> ItemId {
+        pub async fn id(&self, path: &str) -> ItemId {
             items::get_by_relative_path(self.db.connection(), self.mapping_id, path)
                 .await
                 .unwrap()
@@ -640,20 +651,20 @@ mod tests {
                 .id
         }
 
-        async fn queue(&self, path: &str, op: Operation) {
+        pub async fn queue(&self, path: &str, op: Operation) {
             let id = self.id(path).await;
             ops::enqueue(self.db.connection(), id, op, None, 1)
                 .await
                 .unwrap();
         }
 
-        async fn rename(&self, from: &str, to: &str) {
+        pub async fn rename(&self, from: &str, to: &str) {
             let id = self.id(from).await;
             follow_local(self.db.connection(), id, to, 1).await.unwrap();
         }
 
         /// `path = Drive id: queued operations`, a replaced item having no path.
-        async fn rows(&self) -> Vec<String> {
+        pub async fn rows(&self) -> Vec<String> {
             let rows = items::list_for_mapping(self.db.connection(), self.mapping_id)
                 .await
                 .unwrap();
