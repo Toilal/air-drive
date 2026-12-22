@@ -970,6 +970,7 @@ mod tests {
             ("e", ItemKind::Dir, Some("e")),
             ("e/new", ItemKind::File, None),
             ("e/old", ItemKind::File, Some("old")),
+            ("e/moved", ItemKind::File, Some("moved")),
             ("e/k", ItemKind::Dir, Some("k")),
             ("e/k/s", ItemKind::Dir, Some("k/s")),
             ("e/k/x", ItemKind::File, Some("k/x")),
@@ -986,15 +987,30 @@ mod tests {
         }
         let e = get_by_relative_path(conn, mapping_id, "e").await.unwrap();
         let payload = Some(r#"{"tombstone":true}"#);
-        ops::enqueue(conn, e.unwrap().id, ops::Operation::DeleteLocal, payload, 1)
+        let deletion = ops::enqueue(conn, e.unwrap().id, ops::Operation::DeleteLocal, payload, 1);
+        ops::mark_attempt(conn, deletion.await.unwrap(), None, 7)
             .await
             .unwrap();
+        let moved = get_by_relative_path(conn, mapping_id, "e/moved")
+            .await
+            .unwrap();
+        ops::enqueue(
+            conn,
+            moved.unwrap().id,
+            ops::Operation::RenameLocal,
+            None,
+            1,
+        )
+        .await
+        .unwrap();
         rename_subtree(conn, mapping_id, "e/k", "e").await.unwrap();
 
         let deletions = conn.call(|c| {
-            let sql = "SELECT i.relative_path || ' ' || o.op || ' ' || o.payload
+            let sql =
+                "SELECT i.relative_path || ' ' || o.attempts || ' ' || o.next_attempt_at || ' '
+                              || o.payload
                        FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
-                       ORDER BY 1";
+                       WHERE o.op = 'delete_local' ORDER BY 1";
             Ok(c.prepare(sql)?
                 .query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<String>>>()?)
@@ -1002,9 +1018,9 @@ mod tests {
         assert_eq!(
             deletions.await.unwrap(),
             [
-                r#"e/new delete_local {"tombstone":false}"#,
-                r#"e/old delete_local {"tombstone":true}"#,
-                r#"e/s/deep delete_local {"tombstone":true}"#,
+                r#"e/new 1 7 {"tombstone":false}"#,
+                r#"e/old 1 7 {"tombstone":true}"#,
+                r#"e/s/deep 1 7 {"tombstone":true}"#,
             ]
         );
         let e = get_by_relative_path(conn, mapping_id, "e").await.unwrap();
