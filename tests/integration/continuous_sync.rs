@@ -3014,6 +3014,23 @@ impl Synced {
         .unwrap();
     }
 
+    /// Wait until an operation has failed because Drive cannot be reached.
+    async fn wait_unreachable(&self) {
+        let waiting = wait_until(T_REMOTE_TO_LOCAL, || async {
+            with_state_db(&self.fx, |c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM pending_operation
+                     WHERE last_error LIKE '%503%' AND next_attempt_at > unixepoch()",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .unwrap()
+                > 0
+        });
+        assert!(waiting.await, "Drive should be found unreachable");
+    }
+
     fn status(&self) -> serde_json::Value {
         let out = common::air_drive_cmd(&self.fx, &self.mock)
             .args(["status", "--json"])
@@ -3043,19 +3060,7 @@ async fn us2_19_changes_wait_as_long_as_drive_is_unreachable() {
     s.wait_queued("upload", 4).await;
     s.one_attempt_left();
 
-    let waiting = wait_until(T_REMOTE_TO_LOCAL, || async {
-        with_state_db(&s.fx, |c| {
-            c.query_row(
-                "SELECT COUNT(*) FROM pending_operation
-                 WHERE last_error LIKE '%503%' AND next_attempt_at > unixepoch()",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-        })
-        .unwrap()
-            > 0
-    });
-    assert!(waiting.await, "Drive should be found unreachable");
+    s.wait_unreachable().await;
     let status = s.status();
     assert_eq!(status["last_error"]["kind"], "transient", "{status:#}");
     assert_eq!(status["failed"]["count"], 0, "{status:#}");
@@ -3123,6 +3128,42 @@ async fn us2_19_what_fails_on_its_own_is_given_up_until_the_next_start() {
     s.run().await;
     s.converges(&[("private.txt", "new", V1), ("remote.txt", "remote.txt", V1)])
         .await;
+}
+
+#[tokio::test]
+async fn us2_19_edit_of_a_file_whose_download_waits_for_drive_to_be_reachable_is_kept() {
+    let s = Synced::start(&["a.txt"]).await;
+    s.wait_first_poll().await;
+    s.downloads(|d| d.failing = true);
+    s.edit_on_drive("a.txt", b"theirs");
+    s.wait_downloads(1, 1).await;
+    s.mock.fail_next_n(usize::MAX);
+    s.downloads(|d| d.failing = false);
+    s.write("a.txt", b"mine");
+    s.wait_queued("upload", 1).await;
+    s.one_attempt_left();
+    s.wait_unreachable().await;
+    s.mock.lift_failures();
+    s.keeps_both_edits("a.txt").await;
+}
+
+#[tokio::test]
+async fn us2_19_edit_made_while_stopped_of_a_file_whose_download_was_given_up_is_kept() {
+    let mut s = Synced::start(&["a.txt"]).await;
+    s.wait_first_poll().await;
+    s.downloads(|d| d.failing = true);
+    s.edit_on_drive("a.txt", b"theirs");
+    s.wait_downloads(1, 1).await;
+    s.one_attempt_left();
+    let given_up = wait_until(T_LOCAL_TO_REMOTE, || async {
+        s.status()["failed"]["count"] == 1
+    });
+    assert!(given_up.await, "{:#}", s.status());
+    s.stop().await;
+    s.downloads(|d| d.failing = false);
+    s.write("a.txt", b"mine");
+    s.run().await;
+    s.keeps_both_edits("a.txt").await;
 }
 
 // ---------------------------------------------------------------------------
