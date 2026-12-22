@@ -18,7 +18,7 @@ use crate::reconcile::{conflict, fingerprint};
 use crate::state::items::{self, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
-use crate::state::{Db, renames, unix_now};
+use crate::state::{Db, clashes, unix_now};
 
 /// Rename `from` to `to` on disk, `from` keeping its row for the caller to move.
 pub(super) async fn rename(
@@ -92,7 +92,7 @@ async fn make_way(
         };
         let path = conflict::strip_root(to, local_root)?;
         let conn = db.connection();
-        return renames::merge_into(conn, mapping_id, keeper, &path, unix_now()).await;
+        return clashes::merge_into(conn, mapping_id, keeper, &path, unix_now()).await;
     }
     conflict::move_aside(db, mapping_id, local_root, to, keeper).await
 }

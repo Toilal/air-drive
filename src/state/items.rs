@@ -10,6 +10,7 @@ use rusqlite::{OptionalExtension, params};
 use tokio_rusqlite::Connection;
 
 use crate::error::{Error, Result};
+use crate::state::clashes;
 use crate::state::conflicts;
 use crate::state::mapping::MappingId;
 use crate::state::renames;
@@ -331,7 +332,7 @@ pub async fn rename_subtree(
                     if there.trashed_at.is_some() {
                         renames::delete(&tx, &there)?;
                     } else if row.trashed_at.is_some()
-                        || renames::is_already_there(&tx, &row, &there)?
+                        || clashes::is_already_there(&tx, &row, &there)?
                     {
                         renames::delete(&tx, &row)?;
                         continue;

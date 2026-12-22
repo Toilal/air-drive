@@ -270,14 +270,14 @@ A `rename_local` can be queued before a local rename and run after it:
 - **It keeps a local file that already has the name** (`daemon::moves`). The disk is looked
   at just before the rename, so a file the daemon has not seen yet is kept too:
   - with **the same content**, a single file is left. The Drive file of the local one, if it
-    has one, is deleted by its id (`renames::merge_into`). A file whose new version waits to be
+    has one, is deleted by its id (`clashes::merge_into`). A file whose new version waits to be
     downloaded has another content, and one renamed on Drive too is no duplicate;
   - with **another content**, the renamed item keeps the name as on Drive, and the local file
     becomes the local version of a [conflict](#conflicts) (`conflict::move_aside`).
 - **A folder joins a local one of the same name**, file by file, as above. The local folder
   is that of the renamed one from then on. If the former was on Drive too, Drive keeps the
   two folders of that name, each with its files.
-- **It waits for a name that is being given up** (`renames::settle_clashes`):
+- **It waits for a name that is being given up** (`clashes::settle_clashes`):
   - by a file that is gone from the disk, whose deletion or rename is about to be reported.
     If its deletion is already queued, the row is set apart like that of a replaced item;
   - by an item deleted or renamed on Drive too, whose `delete_local` or `rename_local` has
@@ -443,7 +443,7 @@ edited while it waited, was tried again, or while the daemon was stopped.
 A file renamed on Drive to the name of a local one with another content opens one too. The
 renamed file keeps the name, and unlike the local version of an edit, the local file is one
 of its own: its row goes with it, so its Drive file is renamed, or it is uploaded under its
-new name if it was not on Drive (`renames::set_aside`).
+new name if it was not on Drive (`clashes::set_aside`).
 
 The two paths **follow the renames** of either file, or of a folder above it, made locally
 or on Drive, in the transaction that moves the rows (`conflicts::follow`). The user settles

@@ -35,6 +35,7 @@ use crate::engine::{RemoteFile, SyncEngine};
 use crate::error::{Error, Result};
 use crate::reconcile::{conflict, continuous, fingerprint};
 use crate::state::Db;
+use crate::state::clashes;
 use crate::state::items;
 use crate::state::mapping::MappingId;
 use crate::state::meta::{self, BlockedKind};
@@ -953,7 +954,7 @@ async fn rename_on_disk(
     let root = local_root.to_owned();
     let on_disk = move |path: &str| is_there(&root.join(path));
 
-    let clash = renames::settle_clashes(
+    let clash = clashes::settle_clashes(
         conn,
         item,
         new_rel,

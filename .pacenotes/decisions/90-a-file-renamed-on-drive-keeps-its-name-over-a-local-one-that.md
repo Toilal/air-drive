@@ -1,7 +1,7 @@
 ---
 issue: 90
 date: 2026-12-22
-paths: ["src/daemon/moves.rs", "src/state/renames.rs", "src/reconcile/conflict.rs"]
+paths: ["src/daemon/moves.rs", "src/state/clashes.rs", "src/reconcile/conflict.rs"]
 ---
 # A file renamed on Drive keeps its name over a local one that has it
 

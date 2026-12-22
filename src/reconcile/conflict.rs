@@ -35,7 +35,7 @@ use crate::state::conflicts;
 use crate::state::items::ItemId;
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
-use crate::state::{renames, unix_now};
+use crate::state::{clashes, unix_now};
 
 /// Compute the conflict-renamed sibling for a local path:
 /// `doc.txt` → `doc.conflict-20260518T093000Z.txt`. Extension-less files get
@@ -115,7 +115,7 @@ pub async fn open_conflict(
 /// Keep the local file at `path` as the local version of a conflict, for `keeper` to take its
 /// name: a Drive item renamed there, or not on disk yet. Unlike in [`open_conflict`], the file
 /// is not that Drive item: its own row, and its Drive file if it has one, are renamed with it
-/// (see [`renames::set_aside`]).
+/// (see [`clashes::set_aside`]).
 ///
 /// Nothing is changed when it fails.
 pub async fn move_aside(
@@ -130,7 +130,7 @@ pub async fn move_aside(
     let from = strip_root(path, local_root)?;
     let to = strip_root(&aside, local_root)?;
     tokio::fs::rename(path, &aside).await?;
-    if let Err(e) = renames::set_aside(db.connection(), mapping_id, keeper, &from, &to, now).await {
+    if let Err(e) = clashes::set_aside(db.connection(), mapping_id, keeper, &from, &to, now).await {
         tokio::fs::rename(&aside, path).await?;
         return Err(e);
     }

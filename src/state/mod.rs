@@ -13,6 +13,7 @@
 //! never world-readable.
 
 pub mod accounts;
+pub mod clashes;
 pub mod conflicts;
 pub mod cursor;
 pub mod items;
