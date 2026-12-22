@@ -124,6 +124,11 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     //     separately by the change poller from the persisted cursor. Skipped on
     //     the first sync, where the initial reconciliation already converged
     //     everything (running it there would just race that fresh state).
+    let retried =
+        crate::state::ops::retry_given_up(ctx.db.connection(), crate::state::unix_now()).await?;
+    if retried > 0 {
+        tracing::info!(retried, "trying again the operations that were given up");
+    }
     crate::reconcile::resume_local_renames(&ctx.db, ctx.mapping_id, &ctx.local_root).await?;
     if ctx.catch_up_offline_local {
         match crate::reconcile::startup_local_scan(

@@ -64,7 +64,9 @@ completes inside systemd's stop timeout.
    and executes them via the `SyncEngine`. On success the row is deleted; on
    failure it applies exponential back-off (1 s → 60 s, ±20 % jitter, max 10
    attempts) and reschedules. After the attempt cap the op is left in place with
-   its `last_error` set and surfaces as `status: blocked`.
+   its `last_error` set, in the `failed` section of `air-drive status`, until the next
+   start. An unreachable Drive counts no attempt, see
+   [failure handling](sync-model.md#failure-handling-and-back-off).
 
 The reconciler signals the dispatcher on a wake channel whenever it enqueues an
 op, so the dispatcher reacts immediately instead of waiting out its poll

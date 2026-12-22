@@ -93,8 +93,8 @@ Queued atomic operations awaiting the dispatcher.
 | `sync_item_id`    | INTEGER | FK → `sync_item(id)` `ON DELETE CASCADE`.                             |
 | `op`              | TEXT    | `upload`, `download`, `delete_local`, `delete_remote`, `rename_local`, `rename_remote`, `create_dir_local`, `create_dir_remote`, `write_shortcut`, `mark_conflict`. |
 | `payload`         | TEXT    | Op-specific JSON (nullable). None for `rename_remote`, and no path for `download`: both go by the path of the row. |
-| `attempts`        | INTEGER | Retry counter (default 0).                                            |
-| `next_attempt_at` | INTEGER | Unix epoch; indexed for due-row scans.                               |
+| `attempts`        | INTEGER | Failures of the operation's own (default 0), not those of an unreachable Drive. From 10 on it is given up, until the next start. |
+| `next_attempt_at` | INTEGER | Unix epoch; indexed for due-row scans. In the year 3000 once given up. |
 | `last_error`      | TEXT    | Last failure message (nullable).                                     |
 | `enqueued_at`     | INTEGER | Unix epoch.                                                          |
 

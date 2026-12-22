@@ -700,10 +700,8 @@ async fn us2_5_drop_and_recover_drains_queue() {
 
     let mut daemon = DaemonProcess::spawn(&fx, &mock, &["--remote-poll-interval", "10"]).await;
 
-    // Inject ~30 s worth of failures (5 requests with the dispatcher's 1 → 16 s
-    // exponential backoff sums to ~31 s). The spec's drop-and-recover target is
-    // 30 s; larger budgets would hit the dispatcher's MAX_ATTEMPTS guard and
-    // abandon the op for an hour, defeating the test's intent.
+    // Inject ~30 s worth of failures (5 requests with the HTTP layer's 1 → 16 s
+    // exponential backoff sums to ~31 s): the spec's drop-and-recover target.
     mock.fail_next_n(5);
 
     std::fs::write(fx.local_dir.join("queued-a.txt"), b"A").unwrap();
@@ -2997,6 +2995,133 @@ async fn us2_15_rename_given_up_is_tried_again_at_start_up() {
     .unwrap();
     s.run().await;
     s.converges(&[("c.txt", "b.txt", V0), ("z.txt", "a.txt", V0)])
+        .await;
+}
+
+// ---------------------------------------------------------------------------
+// what waits while Drive is unreachable, and what is given up
+// ---------------------------------------------------------------------------
+
+impl Synced {
+    /// Every queued operation is due, after failing as often as it may but once.
+    fn one_attempt_left(&self) {
+        with_state_db(&self.fx, |c| {
+            c.execute(
+                "UPDATE pending_operation SET attempts = 9, next_attempt_at = 0",
+                [],
+            )
+        })
+        .unwrap();
+    }
+
+    fn status(&self) -> serde_json::Value {
+        let out = common::air_drive_cmd(&self.fx, &self.mock)
+            .args(["status", "--json"])
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn us2_19_changes_wait_as_long_as_drive_is_unreachable() {
+    let s = Synced::start(&["changed.txt", "d/", "gone.txt", "old.txt", "remote.txt"]).await;
+    s.wait_first_poll().await;
+    s.downloads(|d| d.failing = true);
+    s.edit_on_drive("remote.txt", b"v1");
+    s.wait_downloads(1, 1).await;
+
+    s.mock.fail_next_n(usize::MAX);
+    s.downloads(|d| d.failing = false);
+    s.write("changed.txt", b"v1");
+    s.write("created.txt", b"v1");
+    s.write("d/created.txt", b"v1");
+    std::fs::remove_file(s.local("gone.txt")).unwrap();
+    s.rename("old.txt", "renamed.txt");
+    s.wait_queued("delete_remote", 1).await;
+    s.wait_queued("rename_remote", 1).await;
+    s.wait_queued("upload", 4).await;
+    s.one_attempt_left();
+
+    let waiting = wait_until(T_REMOTE_TO_LOCAL, || async {
+        with_state_db(&s.fx, |c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM pending_operation
+                 WHERE last_error LIKE '%503%' AND next_attempt_at > unixepoch()",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        })
+        .unwrap()
+            > 0
+    });
+    assert!(waiting.await, "Drive should be found unreachable");
+    let status = s.status();
+    assert_eq!(status["last_error"]["kind"], "transient", "{status:#}");
+    assert_eq!(status["failed"]["count"], 0, "{status:#}");
+    assert_eq!(status["pending"]["downloads"], 1, "{status:#}");
+
+    s.mock.lift_failures();
+    let recovered = wait_until(T_RECOVERY, || async {
+        let status = s.status();
+        status["last_error"].is_null() && status["state"] == "idle"
+    });
+    assert!(recovered.await, "{:#}", s.status());
+    s.converges(&[
+        ("changed.txt", "changed.txt", V1),
+        ("created.txt", "new", V1),
+        ("d", "d", FOLDER),
+        ("d/created.txt", "new", V1),
+        ("remote.txt", "remote.txt", V1),
+        ("renamed.txt", "old.txt", V0),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn us2_19_what_fails_on_its_own_is_given_up_until_the_next_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let set_mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let mut s = Synced::start(&["remote.txt"]).await;
+    s.wait_first_poll().await;
+    s.downloads(|d| d.failing = true);
+    s.edit_on_drive("remote.txt", b"v1");
+    s.wait_downloads(1, 1).await;
+    s.cli("pause");
+    s.write("private.txt", b"v1");
+    set_mode(&s.local("private.txt"), 0o000);
+    s.wait_queued("upload", 1).await;
+    s.one_attempt_left();
+    s.cli("resume");
+
+    let given_up = wait_until(T_LOCAL_TO_REMOTE, || async {
+        s.status()["failed"]["count"] == 2
+    });
+    assert!(given_up.await, "{:#}", s.status());
+    let status = s.status();
+    assert_eq!(status["state"], "idle");
+    assert_eq!(status["pending"]["uploads"], 0);
+    assert_eq!(status["pending"]["downloads"], 0);
+    for (path, error) in [
+        ("private.txt", "permission denied"),
+        ("remote.txt", "HTTP 400"),
+    ] {
+        let listed = status["failed"]["operations"].as_array().unwrap();
+        assert!(
+            listed
+                .iter()
+                .any(|f| f["path"] == path && f["error"].as_str().unwrap().contains(error)),
+            "{status:#}"
+        );
+    }
+
+    s.stop().await;
+    s.downloads(|d| d.failing = false);
+    set_mode(&s.local("private.txt"), 0o644);
+    s.run().await;
+    s.converges(&[("private.txt", "new", V1), ("remote.txt", "remote.txt", V1)])
         .await;
 }
 

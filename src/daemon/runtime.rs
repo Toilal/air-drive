@@ -4,9 +4,12 @@
 //! configured [`SyncEngine`]. On success the row is removed; on failure the
 //! dispatcher applies exponential back-off with ±20 % jitter (1 s → 60 s, max
 //! [`MAX_ATTEMPTS`] tries) and reschedules. After [`MAX_ATTEMPTS`] failures the
-//! op is parked far in the future ([`PARKED_FOREVER`]) — left in place with its
-//! `last_error` for inspection, but no longer reselected — and an error is
-//! logged; manual resolution is required to revive it.
+//! op is given up: parked far in the future ([`PARKED_FOREVER`]) with its `last_error`,
+//! which `air-drive status` shows, until the next start tries it again.
+//!
+//! A failure to reach Drive is not the operation's own and is not counted. While Drive is
+//! unreachable (the `transient` block), a single operation a minute tries it, the others
+//! that need it wait; they are all due as soon as it answers.
 //!
 //! The dispatcher loop wakes every [`POLL_INTERVAL`] or whenever a new op is
 //! enqueued via the wake channel (the reconciler signals on enqueue to skip
@@ -33,13 +36,10 @@ use crate::state::Db;
 use crate::state::items;
 use crate::state::mapping::MappingId;
 use crate::state::meta::{self, BlockedKind};
-use crate::state::ops::{self, Operation, PendingOperation};
+use crate::state::ops::{self, MAX_ATTEMPTS, Operation, PARKED_FOREVER, PendingOperation};
 use crate::state::renames;
 use crate::state::unix_now;
 use crate::watch::{WatchEvent, debounce};
-
-/// Maximum number of attempts before the dispatcher abandons an op.
-pub const MAX_ATTEMPTS: i64 = 10;
 
 /// How often the dispatcher checks for due ops when idle.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -53,11 +53,6 @@ const SETTLING_ATTEMPTS: i64 = 4;
 
 /// Hard cap on a single backoff delay before jitter.
 const MAX_BACKOFF_SECS: i64 = 60;
-
-/// `next_attempt_at` sentinel for an op abandoned after [`MAX_ATTEMPTS`]: far
-/// enough in the future (year ~3000) that `next_due` never reselects it, so it
-/// stops churning the queue while staying inspectable in `pending_operation`.
-const PARKED_FOREVER: i64 = 32_503_680_000;
 
 /// How long a local rename may take to reach the rows, with a wide margin.
 const RENAME_SEEN_WITHIN: Duration = debounce::DEFAULT_WINDOW.saturating_mul(5);
@@ -91,6 +86,8 @@ pub async fn run(
     // runs.
     batch_gate: Arc<Mutex<()>>,
 ) -> Result<()> {
+    // Until then no operation tries Drive, unless it answers in the meantime.
+    let mut drive_retry_at = 0;
     loop {
         // Block cooperatively while paused. `wait_for_resume` returns instantly
         // when running, so the running-path overhead is one atomic read.
@@ -104,9 +101,9 @@ pub async fn run(
         // Pause only on a TERMINAL block (`auth` → re-link, `remote` → folder
         // gone, `mapping` → local path gone): those need user action, and the
         // dispatcher can't make progress past them. A recoverable `transient`
-        // block (the poller couldn't reach Drive) must NOT pause local→remote
-        // work — the ops may succeed, and a successful op clears the transient
-        // block itself. Sleeping with a timeout keeps the cancel token responsive.
+        // block (Drive couldn't be reached) must NOT pause the dispatcher:
+        // some ops don't need Drive, and one of the others finds out whether it
+        // is back. Sleeping with a timeout keeps the cancel token responsive.
         if matches!(
             meta::get_blocked(db.connection()).await?,
             Some(b) if b.kind != BlockedKind::Transient
@@ -121,38 +118,22 @@ pub async fn run(
         let mut did_work = false;
         loop {
             let no_batch = batch_gate.lock().await;
-            let Some(op) = next_op(&db, unix_now()).await? else {
+            let now = unix_now();
+            let Some(op) = next_op(&db, now).await? else {
                 break;
             };
+            if op.op.needs_drive()
+                && now < drive_retry_at
+                && ops::hold_until(db.connection(), drive_retry_at).await? > 0
+            {
+                continue;
+            }
             // Kept while a local copy is removed or renamed: a restore reported meanwhile
             // has to find either a deletion it can cancel or a tombstone, and a local
             // rename rows that match the disk.
             let _changing_the_disk =
                 matches!(op.op, Operation::DeleteLocal | Operation::RenameLocal)
                     .then_some(no_batch);
-            if op.attempts >= MAX_ATTEMPTS {
-                tracing::error!(
-                    op_id = op.id.0,
-                    attempts = op.attempts,
-                    "abandoning operation — manual resolution required"
-                );
-                // Park it effectively forever so it stops being re-selected every
-                // hour (the old `+3600` churned the queue and kept bumping
-                // `attempts` unboundedly). It stays in `pending_operation` with its
-                // `last_error` for inspection; manual resolution (or a future
-                // requeue path) is required to revive it.
-                if let Err(e) = ops::mark_attempt(
-                    db.connection(),
-                    op.id,
-                    Some("max attempts reached"),
-                    PARKED_FOREVER,
-                )
-                .await
-                {
-                    tracing::warn!(op_id = op.id.0, error = %e, "failed to park abandoned op");
-                }
-                continue;
-            }
             match execute(
                 &db,
                 &engine,
@@ -193,23 +174,25 @@ pub async fn run(
                             tracing::warn!(op_id = op.id.0, error = %e, "failed to record sync cycle");
                         }
                     }
-                    // A completed op proves Drive is reachable again — clear any
-                    // recoverable `transient` block the poller left, so recovery
-                    // is reflected without waiting for the next poll tick.
-                    if let Ok(true) = meta::clear_if_transient(db.connection()).await {
-                        tracing::info!(op_id = op.id.0, "op succeeded — cleared transient block");
-                    }
                     // If the delete fails the op stays `pending` and would
                     // re-execute (a duplicate upload/download/rename) — surface it.
-                    if let Err(e) = ops::delete(db.connection(), op.id).await {
+                    if let Err(e) = ops::finish(db.connection(), &op).await {
                         tracing::warn!(op_id = op.id.0, error = %e, "failed to delete completed op — it may re-run");
+                    }
+                    // Not in itself a proof that Drive is back: the op may have had
+                    // nothing to send.
+                    if op.op.needs_drive()
+                        && is_drive_unreachable(&db).await
+                        && !drive_answers(&db, &http).await
+                    {
+                        drive_retry_at = unix_now() + drive_retry_delay();
                     }
                 }
                 Err(Error::Oauth(msg)) => {
                     // OAuth failure: refreshing the access token failed or
                     // the server responded 401. Persist the blocked state so
-                    // `air-drive status` surfaces it, then push the op far
-                    // into the future. The outer loop sees the blocked flag
+                    // `air-drive status` surfaces it, then put the op back
+                    // without counting an attempt. The outer loop sees the blocked flag
                     // and sleeps — no point burning retries on auth.
                     tracing::error!(
                         op_id = op.id.0,
@@ -222,31 +205,27 @@ pub async fn run(
                     {
                         tracing::warn!(op_id = op.id.0, error = %e, "failed to persist auth block");
                     }
-                    if let Err(e) = ops::mark_attempt(
-                        db.connection(),
-                        op.id,
-                        Some(&format!("blocked: {msg}")),
-                        unix_now() + 3600,
-                    )
-                    .await
-                    {
+                    let next = unix_now() + drive_retry_delay();
+                    if let Err(e) = ops::put_back(db.connection(), op.id, &msg, next).await {
                         tracing::warn!(op_id = op.id.0, error = %e, "failed to reschedule blocked op");
                     }
                     break; // exit the drain loop; the outer loop catches blocked
                 }
-                Err(e) => {
-                    let delay = backoff_seconds(op.attempts + 1);
-                    let next = unix_now() + delay;
-                    tracing::warn!(
-                        op_id = op.id.0,
-                        attempts = op.attempts + 1,
-                        retry_in_s = delay,
-                        error = %e,
-                        "op failed; will retry"
-                    );
+                Err(e) if e.is_transient() => {
+                    let next = unix_now() + drive_retry_delay();
+                    tracing::warn!(op_id = op.id.0, error = %e, "Drive unavailable; will retry");
                     if let Err(e) =
-                        ops::mark_attempt(db.connection(), op.id, Some(&e.to_string()), next).await
+                        ops::put_back(db.connection(), op.id, &e.to_string(), next).await
                     {
+                        tracing::warn!(op_id = op.id.0, error = %e, "failed to reschedule op");
+                    }
+                    // Drive can keep failing on a single item: only that one waits then.
+                    if !drive_answers(&db, &http).await {
+                        drive_retry_at = next;
+                    }
+                }
+                Err(e) => {
+                    if let Err(e) = count_attempt(&db, &op, &e).await {
                         tracing::warn!(op_id = op.id.0, error = %e, "failed to reschedule failed op");
                     }
                 }
@@ -263,6 +242,49 @@ pub async fn run(
             _ = cancel.cancelled() => return Ok(()),
             _ = wake.notified() => {}
             _ = tokio::time::sleep(POLL_INTERVAL) => {}
+        }
+    }
+}
+
+/// Record a failure of the operation's own: it is tried again later, or given up.
+async fn count_attempt(db: &Db, op: &PendingOperation, error: &Error) -> Result<()> {
+    let attempts = op.attempts + 1;
+    let next = if attempts >= MAX_ATTEMPTS {
+        tracing::error!(op_id = op.id.0, attempts, error = %error, "op given up until the next start");
+        PARKED_FOREVER
+    } else {
+        let delay = backoff_seconds(attempts);
+        tracing::warn!(op_id = op.id.0, attempts, retry_in_s = delay, error = %error, "op failed; will retry");
+        unix_now() + delay
+    };
+    ops::mark_attempt(db.connection(), op.id, Some(&error.to_string()), next).await
+}
+
+async fn is_drive_unreachable(db: &Db) -> bool {
+    matches!(
+        meta::get_blocked(db.connection()).await,
+        Ok(Some(b)) if b.kind == BlockedKind::Transient
+    )
+}
+
+/// Ask Drive whether it is reachable, and set or clear the `transient` block accordingly.
+async fn drive_answers(db: &Db, http: &DriveHttp) -> bool {
+    let conn = db.connection();
+    match http.probe().await {
+        Err(e) if e.is_transient() => {
+            if let Err(e) = meta::set_transient(conn, &e.to_string(), unix_now()).await {
+                tracing::warn!(error = %e, "failed to persist transient block");
+            }
+            false
+        }
+        // Any other error is an answer too.
+        _ => {
+            match meta::clear_if_transient(conn, unix_now()).await {
+                Ok(true) => tracing::info!("Drive answers again — cleared transient block"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(error = %e, "failed to clear transient block"),
+            }
+            true
         }
     }
 }
@@ -456,7 +478,7 @@ async fn execute(
                 Ok(v) => v,
                 Err(Error::Io(io)) if io.kind() == std::io::ErrorKind::PermissionDenied => {
                     return Err(Error::Mapping(format!(
-                        "EACCES on {} — caller will retry",
+                        "permission denied on {}",
                         local.display()
                     )));
                 }
@@ -1100,6 +1122,12 @@ fn merge_move_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::remove_dir(src)
 }
 
+/// How long to wait before trying Drive again when it could not be reached: a minute at
+/// most.
+fn drive_retry_delay() -> i64 {
+    backoff_seconds(i64::MAX).min(MAX_BACKOFF_SECS)
+}
+
 /// Exponential backoff with jitter. `attempt` is 1-indexed: 1, 2, 4, 8, ... s.
 fn backoff_seconds(attempt: i64) -> i64 {
     let base = INITIAL_BACKOFF_SECS << ((attempt - 1).clamp(0, 6) as u32);
@@ -1190,6 +1218,336 @@ mod tests {
         async fn next(&self, now: i64) -> Option<ops::OpId> {
             next_op(&self.db, now).await.unwrap().map(|op| op.id)
         }
+    }
+
+    /// An engine that carries out nothing, and answers as told.
+    struct StubEngine<F>(F, std::sync::atomic::AtomicUsize);
+
+    impl<F: Fn(&str) -> Result<()>> StubEngine<F> {
+        fn answer(&self, target: &str) -> Result<RemoteFile> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (self.0)(target)?;
+            Ok(RemoteFile {
+                id: format!("id of {target}"),
+                mime: String::new(),
+                size: 0,
+                md5: None,
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.1.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<F: Fn(&str) -> Result<()> + Send + Sync + 'static> SyncEngine for StubEngine<F> {
+        async fn upload(&self, _: &Path, _: &str, name: &str) -> Result<RemoteFile> {
+            self.answer(name)
+        }
+        async fn update(&self, id: &str, _: &Path) -> Result<RemoteFile> {
+            self.answer(id)
+        }
+        async fn download(&self, id: &str, local_root: &Path) -> Result<Staged> {
+            self.answer(id)?;
+            let path = staging::stage_path(local_root, id)?;
+            std::fs::write(&path, b"downloaded")?;
+            Staged::new(path).await
+        }
+        async fn move_remote(&self, id: &str, _: &str, _: &str) -> Result<()> {
+            self.answer(id).map(drop)
+        }
+        async fn delete_remote(&self, id: &str) -> Result<()> {
+            self.answer(id).map(drop)
+        }
+        async fn create_dir_remote(&self, _: &str, name: &str) -> Result<RemoteFile> {
+            self.answer(name)
+        }
+        async fn remove_dir_remote(&self, id: &str) -> Result<()> {
+            self.answer(id).map(drop)
+        }
+        async fn bulk_download(
+            &self,
+            _: &[crate::engine::BulkDownload],
+            _: &str,
+            _: &Path,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn bulk_upload(
+            &self,
+            _: &[crate::engine::BulkUpload],
+            _: &Path,
+            _: &str,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A dispatcher over a [`Queue`] and a Drive that answers every request with `status`.
+    struct Dispatch<F> {
+        q: Queue,
+        engine: Arc<StubEngine<F>>,
+        drive: wiremock::MockServer,
+        root: tempfile::TempDir,
+    }
+
+    impl<F: Fn(&str) -> Result<()> + Send + Sync + 'static> Dispatch<F> {
+        async fn new(status: u16, answer: F) -> Self {
+            let dispatch = Self {
+                q: Queue::new().await,
+                engine: Arc::new(StubEngine(answer, Default::default())),
+                drive: wiremock::MockServer::start().await,
+                root: tempfile::tempdir().unwrap(),
+            };
+            dispatch.drive_answers(status).await;
+            dispatch
+        }
+
+        async fn drive_answers(&self, status: u16) {
+            self.drive.reset().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    wiremock::ResponseTemplate::new(status)
+                        .set_body_json(serde_json::json!({ "files": [] })),
+                )
+                .mount(&self.drive)
+                .await;
+        }
+
+        /// Queue `op` for a new item that is on disk, due at once.
+        async fn push(&self, path: &str, op: Operation) -> ops::OpId {
+            match path.strip_suffix('/') {
+                Some(dir) => std::fs::create_dir(self.root.path().join(dir)).unwrap(),
+                None => std::fs::write(self.root.path().join(path), b"content").unwrap(),
+            }
+            let id = self.q.push(path, op, 1).await;
+            if op == Operation::Download {
+                let payload = ops::encode_payload(&ops::DownloadPayload {
+                    remote_id: path.to_owned(),
+                    size: 0,
+                    md5: String::new(),
+                });
+                self.set("payload", payload).await;
+            }
+            id
+        }
+
+        /// Set a column of every queued operation.
+        async fn set<V: rusqlite::ToSql + Send + 'static>(&self, column: &str, value: V) {
+            let sql = format!("UPDATE pending_operation SET {column} = ?1");
+            let conn = self.q.db.connection();
+            conn.call(move |c| Ok(c.execute(&sql, [value])?))
+                .await
+                .unwrap();
+        }
+
+        async fn queued(&self) -> Vec<PendingOperation> {
+            ops::all(self.q.db.connection()).await.unwrap()
+        }
+
+        async fn blocked(&self) -> Option<BlockedKind> {
+            let blocked = meta::get_blocked(self.q.db.connection()).await.unwrap();
+            blocked.map(|b| b.kind)
+        }
+
+        /// Run the dispatcher until `done`, then a little longer.
+        async fn run_until(&self, done: impl AsyncFn() -> bool) {
+            let cancel = CancellationToken::new();
+            let http = DriveHttp::with_bases(
+                Arc::new(crate::drive::auth::StaticToken::new("t")),
+                self.drive.uri(),
+                self.drive.uri(),
+            )
+            .unwrap();
+            let task = tokio::spawn(run(
+                self.q.db.clone(),
+                self.engine.clone(),
+                http,
+                self.root.path().to_owned(),
+                "root".to_owned(),
+                Arc::new(Notify::new()),
+                cancel.clone(),
+                InFlightOps::new(),
+                PauseState::new(),
+                broadcast::channel(1).0,
+                LocalDeleteMode::Permanent,
+                SymlinkPolicy::Skip,
+                Arc::default(),
+            ));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done().await {
+                assert!(Instant::now() < deadline, "{:?}", self.queued().await);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+            task.await.unwrap().unwrap();
+        }
+
+        async fn nothing_is_due(&self) -> bool {
+            let now = unix_now();
+            self.queued()
+                .await
+                .iter()
+                .all(|op| op.next_attempt_at > now)
+        }
+    }
+
+    fn unreachable(_: &str) -> Result<()> {
+        Err(Error::Network("no route to host".into()))
+    }
+
+    #[tokio::test]
+    async fn no_operation_is_given_up_while_drive_is_unreachable() {
+        for (path, op) in [
+            ("a.txt", Operation::Upload),
+            ("a.txt", Operation::Download),
+            ("a.txt", Operation::DeleteRemote),
+            ("d/", Operation::DeleteRemote),
+            ("a.txt", Operation::RenameRemote),
+        ] {
+            let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let is_up = up.clone();
+            let d = Dispatch::new(503, move |target| {
+                match is_up.load(std::sync::atomic::Ordering::Relaxed) {
+                    true => Ok(()),
+                    false => unreachable(target),
+                }
+            })
+            .await;
+            d.push(path, op).await;
+            for tried in 1..=MAX_ATTEMPTS as usize + 2 {
+                d.set("next_attempt_at", 1).await;
+                d.run_until(async || d.engine.calls() == tried && d.nothing_is_due().await)
+                    .await;
+            }
+            let [waiting] = &d.queued().await[..] else {
+                panic!("{op:?} should be queued");
+            };
+            assert_eq!(waiting.attempts, 0, "{op:?}");
+            assert!(waiting.next_attempt_at <= unix_now() + MAX_BACKOFF_SECS);
+            let error = waiting.last_error.as_deref();
+            assert_eq!(error, Some("network error: no route to host"));
+            assert_eq!(d.blocked().await, Some(BlockedKind::Transient));
+
+            up.store(true, std::sync::atomic::Ordering::Relaxed);
+            d.drive_answers(200).await;
+            meta::clear_if_transient(d.q.db.connection(), unix_now())
+                .await
+                .unwrap();
+            d.run_until(async || d.queued().await.is_empty()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_operation_tries_drive_while_it_is_unreachable() {
+        let d = Dispatch::new(503, unreachable).await;
+        d.push("a.txt", Operation::RenameRemote).await;
+        d.push("b.txt", Operation::DeleteRemote).await;
+        d.push("c.txt", Operation::Upload).await;
+        d.push("d/", Operation::CreateDirLocal).await;
+        let later = async || {
+            if d.nothing_is_due().await && d.queued().await.len() == 3 {
+                d.push("later.txt", Operation::Upload).await;
+            }
+            d.queued().await.len() == 4 && d.nothing_is_due().await
+        };
+        d.run_until(later).await;
+        assert_eq!(d.engine.calls(), 1);
+        assert!(d.queued().await.iter().all(|op| op.attempts == 0));
+
+        // The one that is due then finds Drive back, for all of them.
+        d.set("next_attempt_at", unix_now() + 50).await;
+        let d = Dispatch {
+            engine: Arc::new(StubEngine(|_: &str| Ok(()), Default::default())),
+            q: d.q,
+            drive: d.drive,
+            root: d.root,
+        };
+        d.drive_answers(200).await;
+        d.push("due.txt", Operation::RenameRemote).await;
+        d.run_until(async || d.queued().await.is_empty()).await;
+        assert_eq!(d.blocked().await, None);
+    }
+
+    #[tokio::test]
+    async fn an_item_drive_keeps_failing_on_holds_no_other() {
+        let d = Dispatch::new(200, |target: &str| match target {
+            "bad.txt" => Err(Error::DriveHttp {
+                status: 500,
+                body: "backend error".into(),
+            }),
+            _ => Ok(()),
+        })
+        .await;
+        let bad = d.push("bad.txt", Operation::RenameRemote).await;
+        d.push("a.txt", Operation::RenameRemote).await;
+        d.run_until(async || d.queued().await.len() == 1).await;
+        let left = &d.queued().await[0];
+        assert_eq!((left.id, left.attempts), (bad, 0));
+        assert_eq!(d.blocked().await, None);
+    }
+
+    #[tokio::test]
+    async fn an_operation_with_nothing_to_send_does_not_tell_that_drive_is_back() {
+        let d = Dispatch::new(503, unreachable).await;
+        let conn = d.q.db.connection();
+        d.push("a.txt", Operation::Upload).await;
+        let row = items::get_by_relative_path(conn, d.q.mapping_id, "a.txt")
+            .await
+            .unwrap()
+            .unwrap();
+        let (size, md5) = fingerprint::compute_local(&d.root.path().join("a.txt"))
+            .await
+            .unwrap();
+        items::update_fingerprint(conn, row.id, Some(size), Some(&md5), 1)
+            .await
+            .unwrap();
+        meta::set_transient(conn, "down", 1).await.unwrap();
+        d.run_until(async || d.queued().await.is_empty()).await;
+        assert_eq!(d.engine.calls(), 0);
+        assert_eq!(d.blocked().await, Some(BlockedKind::Transient));
+    }
+
+    #[tokio::test]
+    async fn a_refused_account_counts_no_attempt() {
+        let d = Dispatch::new(200, |_: &str| Err(Error::Oauth("revoked".into()))).await;
+        d.push("a.txt", Operation::RenameRemote).await;
+        d.run_until(async || d.nothing_is_due().await).await;
+        let waiting = &d.queued().await[0];
+        assert_eq!(waiting.attempts, 0);
+        assert_eq!(waiting.last_error.as_deref(), Some("revoked"));
+        assert_eq!(d.blocked().await, Some(BlockedKind::Auth));
+    }
+
+    #[tokio::test]
+    async fn a_failure_of_its_own_gives_an_operation_up_with_its_error() {
+        let d = Dispatch::new(200, |_: &str| {
+            Err(Error::DriveHttp {
+                status: 400,
+                body: "bad name".into(),
+            })
+        })
+        .await;
+        d.push("a.txt", Operation::RenameRemote).await;
+        for tried in 1..=MAX_ATTEMPTS as usize {
+            assert!(ops::given_up(d.q.db.connection()).await.unwrap().is_empty());
+            d.set("next_attempt_at", 1).await;
+            d.run_until(async || d.engine.calls() == tried && d.nothing_is_due().await)
+                .await;
+        }
+        let given_up = ops::given_up(d.q.db.connection()).await.unwrap();
+        assert_eq!(
+            given_up,
+            [ops::GivenUp {
+                op: Operation::RenameRemote,
+                relative_path: "a.txt".into(),
+                last_error: Some("drive API error: HTTP 400: bad name".into()),
+            }]
+        );
+        assert_eq!(d.queued().await[0].next_attempt_at, PARKED_FOREVER);
+        assert_eq!(d.blocked().await, None);
     }
 
     #[tokio::test]

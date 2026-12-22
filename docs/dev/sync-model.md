@@ -435,10 +435,29 @@ so it is treated as a no-op rather than a spurious conflict.
 
 ## Failure handling and back-off
 
-The dispatcher retries failed operations with exponential back-off: initial 1 s,
-doubling, capped at 60 s, with ±20 % jitter, up to `MAX_ATTEMPTS` (10). After the
-cap the op stays in `pending_operation` with `last_error` populated and the
-daemon reports `status: blocked`.
+What happens to an operation that fails depends on what the failure is about:
+
+- **The operation itself** (a 4xx answer about the item, an unreadable local file, a full
+  disk, …): it is retried with exponential back-off, initial 1 s, doubling, capped at
+  60 s, with ±20 % jitter, up to `MAX_ATTEMPTS` (10). It is then **given up**: it stays in
+  `pending_operation` with its `last_error`, is no longer selected, and `air-drive status`
+  lists it in the `failed` section, apart from the pending ones. It gets another round of
+  attempts at the next start, or leaves the queue when a later operation of the same kind
+  succeeds for its item.
+- **Drive, unreachable or unavailable** (`Error::is_transient`: network, 429, 5xx, 403
+  rate limit), or **the account** (`Error::Oauth`): no attempt is counted, so that an
+  outage, however long, loses nothing. The operation is tried again within a minute, or
+  once the account is linked again.
+
+After a transient failure the dispatcher asks Drive for something that depends on no item
+(`DriveHttp::probe`). If that fails too, it sets the `transient` block below and postpones
+the other operations that need Drive (`ops::hold_until`): while the block lasts, one
+operation a minute tries Drive instead of each spending its own retries. Those that only
+touch the disk go on. If Drive answers, only the operation that failed waits: an item
+Drive keeps failing on does not hold the others.
+
+When Drive answers again, clearing the block makes the operations that waited due at once,
+in the same transaction.
 
 rclone exits with the same code whether Drive is unreachable or the file is the problem.
 `RcloneEngine` therefore probes Drive when rclone fails, and returns the error of the probe
@@ -446,12 +465,13 @@ if it is transient or about the account: the dispatcher needs to know nothing of
 
 `blocked_kind` separates **terminal** failures that need user action — `auth`
 (re-link), `remote` (watched folder gone), `mapping` (local path missing) — from
-the **recoverable** `transient` kind. When a `changes.list` poll fails past the
-HTTP layer's own retry budget (network / 5xx), the poller flips to
-`transient` so `status` shows "Drive unreachable" instead of stalling silently.
-The first subsequent successful Drive call — a poll, or any dispatcher op —
-clears it (`meta::clear_if_transient`, which leaves the terminal kinds in place),
-so `status` reports healthy again on its own once Drive recovers.
+the **recoverable** `transient` kind. When a `changes.list` poll, or an operation,
+fails past the HTTP layer's own retry budget (network / 5xx), the poller or the
+dispatcher flips to `transient` so `status` shows "Drive unreachable" instead of
+stalling silently. It never takes the place of a terminal kind (`meta::set_transient`).
+The next poll that succeeds, or the next operation if Drive then answers a probe, clears it
+(`meta::clear_if_transient`, which leaves the terminal kinds in place), so `status`
+reports healthy again on its own once Drive recovers.
 
 ### Access-token refresh
 
@@ -472,11 +492,12 @@ without a restart (`link` also clears the `auth` block).
 
 ## Startup catch-up
 
-First, `reconcile::resume_local_renames` takes up the [local renames](#local-renames) that
-had not reached Drive: those given up after `MAX_ATTEMPTS` are tried again, as are the
-deletions of replaced items, since nothing on disk tells that they are due. A
-`rename_remote` with a path in its payload was queued by a version whose rows had not
-followed: they do now, unless the disk tells that the rename was undone.
+First, `ops::retry_given_up` gives the operations given up after `MAX_ATTEMPTS`, whatever
+their kind, another round of attempts.
+
+Then `reconcile::resume_local_renames` takes up the [local renames](#local-renames) that
+had not reached Drive. A `rename_remote` with a path in its payload was queued by a version
+whose rows had not followed: they do now, unless the disk tells that the rename was undone.
 
 The event paths only see changes that happen *while the daemon runs*. A change
 made while it was stopped is recovered at the next start, from both sides:

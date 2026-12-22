@@ -27,7 +27,6 @@ use std::time::Duration;
 use globset::GlobSet;
 
 use crate::config::SymlinkPolicy;
-use crate::daemon::runtime::MAX_ATTEMPTS;
 use crate::drive::http::DriveHttp;
 use crate::drive::metadata;
 use crate::engine::{BulkDownload, BulkUpload, SyncEngine};
@@ -372,7 +371,7 @@ fn is_ignored(matcher: &GlobSet, rel_path: &str) -> bool {
 /// before anything looks up a path, [`startup_local_scan`] included.
 ///
 /// Those queued by a version that left the rows at their former path are applied to the
-/// rows, unless the disk tells that they were undone since. Those given up are tried again.
+/// rows, unless the disk tells that they were undone since.
 pub async fn resume_local_renames(db: &Db, mapping_id: MappingId, local_root: &Path) -> Result<()> {
     let conn = db.connection();
     let on_disk = |rel: &str| std::fs::symlink_metadata(local_root.join(rel)).is_ok();
@@ -384,10 +383,6 @@ pub async fn resume_local_renames(db: &Db, mapping_id: MappingId, local_root: &P
         }
         // It keeps its rank, which the deletions of folders go by.
         renames::forget_path(conn, op).await?;
-    }
-    let retried = renames::retry_given_up(conn, mapping_id, MAX_ATTEMPTS, unix_now()).await?;
-    if retried > 0 {
-        tracing::info!(retried, "trying again the local renames that were given up");
     }
     Ok(())
 }

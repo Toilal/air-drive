@@ -10,6 +10,14 @@ use crate::error::Result;
 use crate::state::items::{ItemId, SyncItem};
 use crate::state::mapping::MappingId;
 
+/// How many times an operation may fail for a reason of its own before it is given up. One
+/// that reached this is no longer tried until the next start ([`retry_given_up`]).
+pub const MAX_ATTEMPTS: i64 = 10;
+
+/// `next_attempt_at` of an operation given up: far enough in the future (year ~3000) that
+/// [`next_due`] never selects it.
+pub const PARKED_FOREVER: i64 = 32_503_680_000;
+
 /// Strongly-typed primary key for a [`PendingOperation`] row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpId(pub i64);
@@ -42,7 +50,27 @@ pub enum Operation {
 }
 
 impl Operation {
-    pub(super) fn as_sql(self) -> &'static str {
+    /// The operations carried out on Drive, or that read from it.
+    const ON_DRIVE: [Operation; 5] = [
+        Operation::Upload,
+        Operation::Download,
+        Operation::DeleteRemote,
+        Operation::RenameRemote,
+        Operation::CreateDirRemote,
+    ];
+
+    /// Whether it can only be carried out while Drive is reachable.
+    pub fn needs_drive(self) -> bool {
+        Self::ON_DRIVE.contains(&self)
+    }
+
+    /// The kinds that need Drive, as a JSON array for `json_each`.
+    fn on_drive_sql() -> String {
+        serde_json::json!(Self::ON_DRIVE.map(Self::as_sql)).to_string()
+    }
+
+    /// Its name in the database and in `air-drive status --json`.
+    pub fn as_sql(self) -> &'static str {
         match self {
             Operation::Upload => "upload",
             Operation::Download => "download",
@@ -247,6 +275,63 @@ pub async fn mark_attempt(
             params![last_error, next_attempt_at, id.0],
         )?;
         Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Record a failure that is not the operation's own, without counting an attempt.
+pub async fn put_back(
+    conn: &Connection,
+    id: OpId,
+    last_error: &str,
+    next_attempt_at: i64,
+) -> Result<()> {
+    let last_error = last_error.to_owned();
+    conn.call(move |c| {
+        c.execute(
+            "UPDATE pending_operation SET last_error = ?1, next_attempt_at = ?2 WHERE id = ?3",
+            params![last_error, next_attempt_at, id.0],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Postpone to `until` the operations that need Drive and are due before, as long as the
+/// daemon is blocked. Returns how many there were: none once Drive answers again.
+pub async fn hold_until(conn: &Connection, until: i64) -> Result<usize> {
+    conn.call(move |c| {
+        Ok(c.execute(
+            "UPDATE pending_operation SET next_attempt_at = ?1
+             WHERE next_attempt_at < ?1 AND op IN (SELECT value FROM json_each(?2))
+               AND EXISTS (SELECT 1 FROM state_meta WHERE blocked_kind IS NOT NULL)",
+            params![until, Operation::on_drive_sql()],
+        )?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Make due at once the operations that waited for Drive.
+pub(super) fn release(conn: &rusqlite::Connection, now: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE pending_operation SET next_attempt_at = ?1
+         WHERE next_attempt_at > ?1 AND attempts < ?2
+           AND op IN (SELECT value FROM json_each(?3))",
+        params![now, MAX_ATTEMPTS, Operation::on_drive_sql()],
+    )
+}
+
+/// Give another round of attempts to the operations given up. Returns how many there were.
+pub async fn retry_given_up(conn: &Connection, now: i64) -> Result<usize> {
+    conn.call(move |c| {
+        Ok(c.execute(
+            "UPDATE pending_operation SET attempts = 0, next_attempt_at = ?1
+             WHERE attempts >= ?2",
+            params![now, MAX_ATTEMPTS],
+        )?)
     })
     .await
     .map_err(Into::into)
@@ -505,6 +590,22 @@ pub async fn is_queued(conn: &Connection, id: ItemId, op: Operation) -> Result<b
     .map_err(Into::into)
 }
 
+/// Every queued operation, oldest first.
+#[cfg(test)]
+pub(crate) async fn all(conn: &Connection) -> Result<Vec<PendingOperation>> {
+    conn.call(|c| {
+        Ok(c.prepare(
+            "SELECT id, sync_item_id, op, payload, attempts, next_attempt_at, last_error,
+                    enqueued_at
+             FROM pending_operation ORDER BY id",
+        )?
+        .query_map([], row_to_pending)?
+        .collect::<rusqlite::Result<_>>()?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Whether an operation is still queued.
 pub async fn exists(conn: &Connection, id: OpId) -> Result<bool> {
     conn.call(move |c| {
@@ -518,7 +619,23 @@ pub async fn exists(conn: &Connection, id: OpId) -> Result<bool> {
     .map_err(Into::into)
 }
 
-/// Remove a finished operation.
+/// Remove an operation that succeeded, with those of the same kind given up before for its
+/// item: it did what they could not.
+pub async fn finish(conn: &Connection, op: &PendingOperation) -> Result<()> {
+    let (id, item, kind) = (op.id, op.sync_item_id, op.op);
+    conn.call(move |c| {
+        c.execute(
+            "DELETE FROM pending_operation
+             WHERE id = ?1 OR (sync_item_id = ?2 AND op = ?3 AND id < ?1 AND attempts >= ?4)",
+            params![id.0, item.0, kind.as_sql(), MAX_ATTEMPTS],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Remove an operation.
 pub async fn delete(conn: &Connection, id: OpId) -> Result<()> {
     conn.call(move |c| {
         c.execute("DELETE FROM pending_operation WHERE id = ?1", params![id.0])?;
@@ -528,11 +645,14 @@ pub async fn delete(conn: &Connection, id: OpId) -> Result<()> {
     .map_err(Into::into)
 }
 
-/// Count pending operations grouped by [`Operation`] — used by the status command.
+/// Count pending operations grouped by [`Operation`], those given up apart
+/// ([`given_up`]) — used by the status command.
 pub async fn count_by_op(conn: &Connection) -> Result<HashMap<Operation, i64>> {
     conn.call(|c| {
-        let mut stmt = c.prepare("SELECT op, COUNT(*) FROM pending_operation GROUP BY op")?;
-        let rows = stmt.query_map([], |row| {
+        let mut stmt = c.prepare(
+            "SELECT op, COUNT(*) FROM pending_operation WHERE attempts < ?1 GROUP BY op",
+        )?;
+        let rows = stmt.query_map([MAX_ATTEMPTS], |row| {
             let op_s: String = row.get(0)?;
             let n: i64 = row.get(1)?;
             let op = Operation::from_sql(&op_s, 0)?;
@@ -544,6 +664,39 @@ pub async fn count_by_op(conn: &Connection) -> Result<HashMap<Operation, i64>> {
             out.insert(op, n);
         }
         Ok(out)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// An operation given up after [`MAX_ATTEMPTS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GivenUp {
+    /// What could not be done.
+    pub op: Operation,
+    /// `/`-separated path of its item, relative to the synced folder.
+    pub relative_path: String,
+    /// Its last failure.
+    pub last_error: Option<String>,
+}
+
+/// The operations given up, oldest first.
+pub async fn given_up(conn: &Connection) -> Result<Vec<GivenUp>> {
+    conn.call(|c| {
+        Ok(c.prepare(
+            "SELECT o.op, i.relative_path, o.last_error
+             FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+             WHERE o.attempts >= ?1 ORDER BY o.id",
+        )?
+        .query_map([MAX_ATTEMPTS], |row| {
+            let op: String = row.get(0)?;
+            Ok(GivenUp {
+                op: Operation::from_sql(&op, 0)?,
+                relative_path: row.get(1)?,
+                last_error: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
     })
     .await
     .map_err(Into::into)
@@ -659,6 +812,116 @@ mod tests {
         let counts = count_by_op(db.connection()).await.unwrap();
         assert_eq!(counts.get(&Operation::Upload).copied().unwrap_or(0), 2);
         assert_eq!(counts.get(&Operation::Download).copied().unwrap_or(0), 1);
+    }
+
+    /// Queue `op`, tried `attempts` times and due at `at`.
+    async fn queue(db: &Db, item: ItemId, op: Operation, attempts: i64, at: i64) -> OpId {
+        let id = enqueue(db.connection(), item, op, None, at).await.unwrap();
+        db.connection()
+            .call(move |c| {
+                Ok(c.execute(
+                    "UPDATE pending_operation SET attempts = ?1 WHERE id = ?2",
+                    params![attempts, id.0],
+                )?)
+            })
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn get(db: &Db, id: OpId) -> PendingOperation {
+        let queued = all(db.connection()).await.unwrap();
+        queued.into_iter().find(|op| op.id == id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn operations_that_need_drive_wait_for_it_until_it_answers() {
+        use crate::state::meta::{self, BlockedKind};
+
+        let (_tmp, db, item) = open_temp_with_item().await;
+        let conn = db.connection();
+        let upload = queue(&db, item, Operation::Upload, 0, 5).await;
+        let retried = queue(&db, item, Operation::DeleteRemote, 3, 40).await;
+        let local = queue(&db, item, Operation::RenameLocal, 0, 5).await;
+        let parked = queue(&db, item, Operation::Upload, MAX_ATTEMPTS, PARKED_FOREVER).await;
+        let due = async || {
+            let mut due = Vec::new();
+            for id in [upload, retried, local, parked] {
+                due.push(get(&db, id).await.next_attempt_at);
+            }
+            due
+        };
+
+        assert_eq!(hold_until(conn, 60).await.unwrap(), 0, "Drive answers");
+        meta::set_transient(conn, "down", 1).await.unwrap();
+        assert_eq!(hold_until(conn, 60).await.unwrap(), 2);
+        assert_eq!(due().await, [60, 60, 5, PARKED_FOREVER]);
+
+        assert!(meta::clear_if_transient(conn, 20).await.unwrap());
+        assert_eq!(due().await, [20, 20, 5, PARKED_FOREVER]);
+
+        // Only what waited for Drive is brought forward.
+        postpone(conn, upload, 90).await.unwrap();
+        assert!(!meta::clear_if_transient(conn, 20).await.unwrap());
+        meta::set_blocked(conn, BlockedKind::Remote, "gone", 1)
+            .await
+            .unwrap();
+        assert!(!meta::clear_if_transient(conn, 20).await.unwrap());
+        assert_eq!(get(&db, upload).await.next_attempt_at, 90);
+    }
+
+    #[tokio::test]
+    async fn operations_given_up_are_apart_until_they_are_tried_again() {
+        let (_tmp, db, item) = open_temp_with_item().await;
+        let conn = db.connection();
+        let kinds = [
+            Operation::Upload,
+            Operation::Download,
+            Operation::DeleteLocal,
+            Operation::DeleteRemote,
+            Operation::RenameLocal,
+            Operation::RenameRemote,
+            Operation::CreateDirLocal,
+            Operation::CreateDirRemote,
+            Operation::WriteShortcut,
+        ];
+        for op in kinds {
+            // Counted once more when it was parked, by an earlier version.
+            queue(&db, item, op, MAX_ATTEMPTS + 1, PARKED_FOREVER).await;
+        }
+        let last = queue(&db, item, Operation::Upload, MAX_ATTEMPTS - 1, 80).await;
+        assert_eq!(count_by_op(conn).await.unwrap()[&Operation::Upload], 1);
+        assert_eq!(count_by_op(conn).await.unwrap().len(), 1);
+        let given: Vec<_> = given_up(conn).await.unwrap().iter().map(|g| g.op).collect();
+        assert_eq!(given, kinds);
+
+        assert_eq!(retry_given_up(conn, 7).await.unwrap(), kinds.len());
+        assert!(given_up(conn).await.unwrap().is_empty());
+        for op in kinds {
+            let due = next_due(conn, 7).await.unwrap().unwrap();
+            assert_eq!((due.op, due.attempts), (op, 0));
+            delete(conn, due.id).await.unwrap();
+        }
+        assert!(next_due(conn, 7).await.unwrap().is_none());
+        let kept = get(&db, last).await;
+        assert_eq!(
+            (kept.attempts, kept.next_attempt_at),
+            (MAX_ATTEMPTS - 1, 80)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_operation_that_succeeds_settles_those_given_up_before_it() {
+        let (_tmp, db, item) = open_temp_with_item().await;
+        let conn = db.connection();
+        queue(&db, item, Operation::Upload, MAX_ATTEMPTS, PARKED_FOREVER).await;
+        let other = queue(&db, item, Operation::Download, MAX_ATTEMPTS, PARKED_FOREVER).await;
+        let retried = queue(&db, item, Operation::Upload, 2, 30).await;
+        let done = queue(&db, item, Operation::Upload, 0, 1).await;
+        let later = queue(&db, item, Operation::Upload, 0, 40).await;
+        finish(conn, &get(&db, done).await).await.unwrap();
+        let left: Vec<_> = all(conn).await.unwrap().iter().map(|op| op.id).collect();
+        assert_eq!(left, [other, retried, later]);
     }
 
     #[tokio::test]

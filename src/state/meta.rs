@@ -6,8 +6,8 @@
 //!   OAuth refresh failure (`auth`, cleared on `air-drive link`), the watched
 //!   remote folder disappearing (`remote`), or the local mapping target
 //!   becoming unreadable (`mapping`). The `transient` kind is **recoverable**:
-//!   the poller sets it when Drive is briefly unreachable (after the HTTP
-//!   layer's own retries) and clears it on the next successful Drive call, so
+//!   it is set when Drive is unreachable (after the HTTP layer's own retries)
+//!   and cleared as soon as Drive answers, so
 //!   `air-drive status` can tell "blocked, act now" from "hiccup, recovered".
 //! - **last_sync** — bumped by the dispatcher after each successful sync
 //!   cycle so the status surface can report "last successful sync at X".
@@ -19,6 +19,7 @@ use rusqlite::params;
 use tokio_rusqlite::Connection;
 
 use crate::error::Result;
+use crate::state::ops;
 
 /// Kinds that map to the JSON schema's `last_error.kind` enum. We only emit
 /// the subset that the daemon can self-detect; HTTP-derived kinds (`transient`,
@@ -122,6 +123,21 @@ pub async fn set_blocked(
     .map_err(Into::into)
 }
 
+/// Mark Drive as unreachable. A terminal block, which only the user can lift, stays.
+pub async fn set_transient(conn: &Connection, message: &str, at: i64) -> Result<()> {
+    let message = message.to_owned();
+    conn.call(move |c| {
+        c.execute(
+            "UPDATE state_meta SET blocked_kind = ?1, blocked_message = ?2, blocked_at = ?3 \
+             WHERE id = 1 AND (blocked_kind IS NULL OR blocked_kind = ?1)",
+            params![BlockedKind::Transient.as_sql(), message, at],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Clear the block flag unconditionally — the daemon believes it can make
 /// progress again. Called by `air-drive link` after a fresh token is on disk.
 pub async fn clear_blocked(conn: &Connection) -> Result<()> {
@@ -140,17 +156,22 @@ pub async fn clear_blocked(conn: &Connection) -> Result<()> {
 /// Clear the block flag ONLY if it is the recoverable [`BlockedKind::Transient`]
 /// kind — the signal that Drive was briefly unreachable. Terminal kinds
 /// (`auth`, `remote`, `mapping`) need explicit user action and are left in
-/// place. Called on every successful Drive call by the poller and dispatcher.
-/// Returns `true` if a transient block was actually cleared, so the caller can
-/// log the recovery exactly once.
-pub async fn clear_if_transient(conn: &Connection) -> Result<bool> {
-    conn.call(|c| {
-        let rows = c.execute(
+/// place. Called by the poller and dispatcher when Drive answers: the operations that
+/// waited for it are due at `now`, in the same transaction. Returns `true` if a transient
+/// block was actually cleared, so the caller can log the recovery exactly once.
+pub async fn clear_if_transient(conn: &Connection, now: i64) -> Result<bool> {
+    conn.call(move |c| {
+        let tx = c.transaction()?;
+        let rows = tx.execute(
             "UPDATE state_meta SET blocked_kind = NULL, blocked_message = NULL, \
                                    blocked_at = NULL \
              WHERE id = 1 AND blocked_kind = 'transient'",
             [],
         )?;
+        if rows > 0 {
+            ops::release(&tx, now)?;
+        }
+        tx.commit()?;
         Ok(rows > 0)
     })
     .await
@@ -245,20 +266,20 @@ mod tests {
         set_blocked(db.connection(), BlockedKind::Transient, "503 x3", 7)
             .await
             .unwrap();
-        assert!(clear_if_transient(db.connection()).await.unwrap());
+        assert!(clear_if_transient(db.connection(), 10).await.unwrap());
         assert!(get_blocked(db.connection()).await.unwrap().is_none());
 
         // A terminal auth block is left untouched (needs a re-link).
         set_blocked(db.connection(), BlockedKind::Auth, "revoked", 9)
             .await
             .unwrap();
-        assert!(!clear_if_transient(db.connection()).await.unwrap());
+        assert!(!clear_if_transient(db.connection(), 10).await.unwrap());
         let still = get_blocked(db.connection()).await.unwrap().unwrap();
         assert_eq!(still.kind, BlockedKind::Auth);
 
         // No-op when nothing is blocked.
         clear_blocked(db.connection()).await.unwrap();
-        assert!(!clear_if_transient(db.connection()).await.unwrap());
+        assert!(!clear_if_transient(db.connection(), 10).await.unwrap());
     }
 
     #[tokio::test]
@@ -270,5 +291,19 @@ mod tests {
         assert_eq!(at, Some(200));
         assert_eq!(up, 5);
         assert_eq!(down, 6);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_drive_does_not_hide_a_terminal_block() {
+        let (_tmp, db) = open_temp().await;
+        let conn = db.connection();
+        let kind = async || get_blocked(conn).await.unwrap().map(|b| b.kind);
+        set_transient(conn, "503", 1).await.unwrap();
+        assert_eq!(kind().await, Some(BlockedKind::Transient));
+        set_blocked(conn, BlockedKind::Remote, "gone", 2)
+            .await
+            .unwrap();
+        set_transient(conn, "503", 3).await.unwrap();
+        assert_eq!(kind().await, Some(BlockedKind::Remote));
     }
 }

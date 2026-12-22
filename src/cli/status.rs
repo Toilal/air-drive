@@ -10,9 +10,9 @@
 //! drops at end of scope) — no daemon is running.
 //!
 //! "syncing" vs "idle" comes from the `pending_operation` queue: any pending
-//! op flips the state to syncing. The richer states (`paused`, `blocked`,
-//! `error`) require the daemon to signal them via the control socket — for
-//! now we surface `idle`/`syncing` only.
+//! op flips the state to syncing, those given up excepted. The richer states
+//! (`paused`, `error`) require the daemon to signal them via the control
+//! socket.
 
 use std::path::Path;
 
@@ -57,6 +57,7 @@ pub async fn collect(db: &Db, pid: Option<u32>) -> Result<Value> {
     let account = accounts::get_single(db.connection()).await?;
     let mapping_row = mapping::get_single(db.connection()).await?;
     let op_counts = ops::count_by_op(db.connection()).await?;
+    let given_up = ops::given_up(db.connection()).await?;
     let conflict_rows = conflicts::list_unresolved(db.connection()).await?;
 
     let blocked = meta::get_blocked(db.connection()).await?;
@@ -79,7 +80,7 @@ pub async fn collect(db: &Db, pid: Option<u32>) -> Result<Value> {
     } else {
         // No daemon running. Surface "idle" — the user can re-start to act on
         // any backlog. We don't go through "error" until the control-socket
-        // path lands and we have a way to surface persistent failures.
+        // path lands. What was given up is in the `failed` section.
         "idle"
     };
 
@@ -133,6 +134,20 @@ pub async fn collect(db: &Db, pid: Option<u32>) -> Result<Value> {
     snapshot.insert("account".into(), account_json);
     snapshot.insert("mapping".into(), mapping_json);
     snapshot.insert("pending".into(), pending);
+    let failed: Vec<Value> = given_up
+        .into_iter()
+        .map(|f| {
+            json!({
+                "operation": f.op.as_sql(),
+                "path": f.relative_path,
+                "error": f.last_error,
+            })
+        })
+        .collect();
+    snapshot.insert(
+        "failed".into(),
+        json!({ "count": failed.len(), "operations": failed }),
+    );
     snapshot.insert(
         "last_sync".into(),
         match last_sync_at {
@@ -223,6 +238,18 @@ fn print_human(s: &Value) {
         p["renames"].as_i64().unwrap_or(0),
         p["deletes"].as_i64().unwrap_or(0),
     );
+    let failed = s["failed"]["count"].as_i64().unwrap_or(0);
+    if failed > 0 {
+        println!("failed         : {failed} given up until the next start");
+        for f in s["failed"]["operations"].as_array().unwrap_or(&Vec::new()) {
+            println!(
+                "  - {} ({}): {}",
+                f["path"].as_str().unwrap_or("?"),
+                f["operation"].as_str().unwrap_or("?"),
+                one_line(f["error"].as_str().unwrap_or("?")),
+            );
+        }
+    }
     let conflicts = s["conflicts"].as_array().map(|a| a.len()).unwrap_or(0);
     if conflicts > 0 {
         println!("conflicts      : {conflicts} unresolved");
@@ -247,8 +274,76 @@ fn print_human(s: &Value) {
     }
 }
 
+/// An error as a single line: Drive's and rclone's hold several.
+fn one_line(error: &str) -> String {
+    error.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn format_unix(t: i64) -> String {
     // No chrono dep; just print the seconds. The JSON output carries the
     // unix epoch verbatim — pretty formatting is a follow-up.
     format!("@{t}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::items::{ItemKind, ItemState, NewSyncItem};
+
+    #[tokio::test]
+    async fn operations_given_up_are_listed_apart_from_the_pending_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let mapping_id = mapping::upsert(conn, account, "/home/a", "root", None, None, 1)
+            .await
+            .unwrap();
+        let row = NewSyncItem {
+            mapping_id,
+            relative_path: "d/a.txt".into(),
+            kind: ItemKind::File,
+            remote_id: None,
+            size: None,
+            md5: None,
+            local_inode: None,
+            last_synced_at: 0,
+            state: ItemState::PendingLocal,
+        };
+        let item = items::insert(conn, &row).await.unwrap();
+        let op = ops::enqueue(conn, item, Operation::Upload, None, 1)
+            .await
+            .unwrap();
+        let body = collect(&db, Some(1)).await.unwrap();
+        assert_eq!(
+            (&body["state"], &body["failed"]["count"]),
+            (&json!("syncing"), &json!(0))
+        );
+
+        for _ in 0..ops::MAX_ATTEMPTS {
+            ops::mark_attempt(conn, op, Some("permission denied"), ops::PARKED_FOREVER)
+                .await
+                .unwrap();
+        }
+        let body = collect(&db, Some(1)).await.unwrap();
+        assert_eq!(body["state"], "idle");
+        assert_eq!(body["pending"]["uploads"], 0);
+        assert_eq!(
+            body["failed"],
+            json!({
+                "count": 1,
+                "operations": [
+                    { "operation": "upload", "path": "d/a.txt", "error": "permission denied" },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn an_error_is_shown_on_one_line() {
+        assert_eq!(
+            one_line("HTTP 400: {\n  \"error\": 1\n}\n"),
+            "HTTP 400: { \"error\": 1 }"
+        );
+    }
 }
