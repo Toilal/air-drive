@@ -408,8 +408,8 @@ unchecked, these "echoes" would ping-pong forever.
 The reconciler consults `sync_item` (the per-path record of last-synced size /
 md5 / inode) to recognise a change it caused itself and drop it. The `in_flight`
 tracker (`daemon/in_flight.rs`) covers the window where an op is mid-execution. When an
-update sent nothing, or a deletion found [another version](#a-new-version-on-drive-of-what-is-deleted-locally),
-Drive reports nothing more: what was skipped meanwhile was a change made there, and the
+update sent nothing, or a deletion failed or found
+[another version](#a-new-version-on-drive-of-what-is-deleted-locally), Drive reports nothing more: what was skipped meanwhile was a change made there, and the
 dispatcher applies it (`runtime::apply_skipped`).
 
 One subtlety: a freshly **locally-created** file/folder is uploaded, and its
