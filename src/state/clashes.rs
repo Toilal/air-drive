@@ -12,14 +12,16 @@ use crate::state::items::{ItemId, ItemKind, ItemState, SyncItem, row_to_item};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, OpId, Operation, PendingOperation, RenamePayload};
 use crate::state::renames::{
-    ITEM, delete, follow, has_op, is_below, is_replaced, item_at, replace, subtree,
+    ITEM, delete, drop_queued, follow, has_op, is_below, is_replaced, item_at, replace, set_path,
+    subtree,
 };
 
 /// The local file at `from` was renamed to `to` on disk, for `keeper` to take its name: open
 /// their conflict, and rename the row of the file as [`follow_local`] does.
 ///
 /// The row at `from` is not always that of the file: a Drive item that is not on disk yet,
-/// or `keeper` itself, keeps its row there. Without a `keeper`, neither file is known from
+/// or `keeper` itself, keeps its row there. That of a file which is not synced, such as the
+/// shortcut of a Google Doc, only changes here: its Drive item keeps its name. Without a `keeper`, neither file is known from
 /// Drive, and the row of the renamed one holds the conflict, if it has one.
 pub async fn set_aside(
     conn: &Connection,
@@ -38,6 +40,12 @@ pub async fn set_aside(
             Some(there) if Some(there.id) == keeper || is_to_be_written(&tx, &there)? => {
                 holder = Some(there.id);
             }
+            Some(there) if there.state == ItemState::Skipped => {
+                conflicts::follow(&tx, mapping_id, &from, &to)?;
+                drop_queued(&tx, there.id, Operation::RenameLocal)?;
+                set_path(&tx, &there, &to)?;
+                holder = keeper.or(Some(there.id));
+            }
             Some(there) => {
                 follow(&tx, there.id, &to, now)?;
                 holder = keeper.or(Some(there.id));
@@ -49,6 +57,22 @@ pub async fn set_aside(
         }
         tx.commit()?;
         Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Whether `item`, a file which is not synced, stays where [`set_aside`] put it although
+/// Drive has it at `path`: another item still has that path.
+pub async fn stays_aside(conn: &Connection, item: &SyncItem, path: &str) -> Result<bool> {
+    let (item, path) = (item.clone(), path.to_owned());
+    if item.state != ItemState::Skipped {
+        return Ok(false);
+    }
+    conn.call(move |c| {
+        let tx = c.transaction()?;
+        let is_taken = item_at(&tx, item.mapping_id, &path)?.is_some_and(|i| i.id != item.id);
+        Ok(is_taken && conflicts::is_open(&tx, &path, &item.relative_path)?)
     })
     .await
     .map_err(Into::into)
@@ -561,8 +585,12 @@ mod tests {
         let s = State::new(&["a", "b"]).await;
         s.add("new", Some("new"), ItemState::PendingLocal).await;
         s.add("unsent", None, ItemState::PendingLocal).await;
+        s.add("doc", Some("doc"), ItemState::Skipped).await;
+        for path in ["b", "doc"] {
+            s.queue(path, Operation::RenameLocal).await;
+        }
         let keeper = Some(s.id("a").await);
-        for path in ["b", "new", "unsent", "unseen"] {
+        for path in ["b", "new", "unsent", "unseen", "doc"] {
             let copy = format!("{path} copy");
             set_aside(s.db.connection(), s.mapping_id, keeper, path, &copy, 1)
                 .await
@@ -573,6 +601,7 @@ mod tests {
             [
                 "a = a: ",
                 "b copy = b: rename_remote upload",
+                "doc copy = doc: ",
                 "new = new: ",
                 "unsent copy = -: upload",
             ]
@@ -584,8 +613,33 @@ mod tests {
                 "new, new copy, new",
                 "unsent, unsent copy, a",
                 "unseen, unseen copy, a",
+                "doc, doc copy, a",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_doc_set_aside_stays_while_its_name_is_taken() {
+        let s = State::new(&["a", "b"]).await;
+        s.add("doc", Some("doc"), ItemState::Skipped).await;
+        let (conn, keeper) = (s.db.connection(), Some(s.id("a").await));
+        for path in ["b", "doc"] {
+            let copy = format!("{path} copy");
+            set_aside(conn, s.mapping_id, keeper, path, &copy, 1)
+                .await
+                .unwrap();
+        }
+        let stays = async |item: &str, path: &str| {
+            let item = items::get_by_id(conn, s.id(item).await).await.unwrap();
+            stays_aside(conn, &item.unwrap(), path).await.unwrap()
+        };
+        assert!(!stays("doc copy", "doc").await);
+        for path in ["b", "doc"] {
+            s.add(path, Some("taken"), ItemState::Synced).await;
+        }
+        assert!(stays("doc copy", "doc").await);
+        assert!(!stays("doc copy", "b").await);
+        assert!(!stays("b copy", "b").await);
     }
 
     /// The files of a conflict are renamed over each other on Drive, whichever is.

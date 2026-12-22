@@ -128,6 +128,16 @@ pub(super) fn reopen(
     Ok(())
 }
 
+/// Whether the conflict of `original` and `copy` is open.
+pub(super) fn is_open(tx: &Transaction<'_>, original: &str, copy: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM conflict_record
+                        WHERE original_relative_path = ?1 AND conflict_relative_path = ?2)",
+        params![original, copy],
+        |r| r.get(0),
+    )
+}
+
 /// Have the open conflicts of `from` held by `to`.
 pub(super) fn hand_over(tx: &Transaction<'_>, from: ItemId, to: ItemId) -> rusqlite::Result<()> {
     tx.execute(

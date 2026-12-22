@@ -72,10 +72,7 @@ pub(super) fn follow(tx: &Transaction<'_>, id: ItemId, to: &str, now: i64) -> ru
         return Ok(());
     }
     // The local rename wins over those made on Drive that have not run.
-    tx.execute(
-        "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2",
-        params![id.0, Operation::RenameLocal.as_sql()],
-    )?;
+    drop_queued(tx, id, Operation::RenameLocal)?;
     // Queued before the deletion of what is replaced, which may be the folder it was in.
     if item.remote_id.is_some() && item.trashed_at.is_none() {
         // The first one keeps its rank, which the deletions of folders go by, and may be
@@ -274,6 +271,14 @@ pub(super) fn set_path(tx: &Transaction<'_>, item: &SyncItem, path: &str) -> rus
     tx.execute(
         "UPDATE sync_item SET relative_path = ?1 WHERE id = ?2",
         params![path, item.id.0],
+    )?;
+    Ok(())
+}
+
+pub(super) fn drop_queued(tx: &Transaction<'_>, id: ItemId, op: Operation) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2",
+        params![id.0, op.as_sql()],
     )?;
     Ok(())
 }

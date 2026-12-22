@@ -273,7 +273,10 @@ A `rename_local` can be queued before a local rename and run after it:
     has one, is deleted by its id (`clashes::merge_into`). A file whose new version waits to be
     downloaded has another content, and one renamed on Drive too is no duplicate;
   - with **another content**, the renamed item keeps the name as on Drive, and the local file
-    becomes the local version of a [conflict](#conflicts) (`conflict::move_aside`).
+    becomes the local version of a [conflict](#conflicts) (`conflict::move_aside`). The
+    shortcut of a [Google Doc](#native-google-docs) is renamed here only: Drive can have two
+    documents of the same name. It stays so while its name is taken
+    (`clashes::stays_aside`).
 - **A folder joins a local one of the same name**, file by file, as above. The local folder
   is that of the renamed one from then on. If it was being deleted, as the parent folder the
   renamed one was moved out of, what else it contains still is. If the former was on Drive too, Drive keeps the

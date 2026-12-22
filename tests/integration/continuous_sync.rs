@@ -4268,6 +4268,45 @@ async fn us2_18_name_taken_on_drive_then_left_is_no_clash() {
         .await;
 }
 
+/// The names of the documents on Drive stay what they are there.
+#[tokio::test]
+async fn us2_18_google_doc_renamed_on_drive_to_the_name_of_another_one() {
+    let mut s = Synced::start(&[]).await;
+    s.wait_first_poll().await;
+    for name in ["Draft", "Notes"] {
+        let id = s.mock.insert_file(Some(&s.root_id), name, b"");
+        let mut st = s.mock.state.lock().unwrap();
+        st.files.get_mut(&id).unwrap().mime_type = "application/vnd.google-apps.document".into();
+        s.report(&mut st, &id);
+        drop(st);
+        s.ids.insert(name.to_owned(), id);
+    }
+    let doc_at = |path: &str| {
+        let shortcut = std::fs::read(s.local(path)).unwrap_or_default();
+        let shortcut: serde_json::Value = serde_json::from_slice(&shortcut).unwrap_or_default();
+        shortcut["doc_id"].as_str().map(str::to_owned)
+    };
+    for name in ["Draft", "Notes"] {
+        let path = format!("{name}.gdoc");
+        let written = wait_until(T_REMOTE_TO_LOCAL, || async {
+            doc_at(&path).as_ref() == Some(&s.ids[name])
+        });
+        assert!(written.await, "{path}");
+    }
+    s.nothing_waits().await;
+    s.move_on_drive("Draft", "", "Notes");
+    let copy = s.wait_copy("Notes.gdoc").await;
+    s.report_again().await;
+    s.nothing_waits().await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(doc_at("Notes.gdoc").as_ref(), Some(&s.ids["Draft"]));
+    assert_eq!(doc_at(&copy).as_ref(), Some(&s.ids["Notes"]));
+    assert_eq!(s.fx.walk_local().len(), 2);
+    let names: Vec<_> = s.remote().into_iter().map(|(_, path, _)| path).collect();
+    assert_eq!(names, ["Notes", "Notes"]);
+    s.stop().await;
+}
+
 #[tokio::test]
 async fn us2_18_folder_that_takes_the_place_of_its_trashed_parent() {
     let paths = ["d/", "d/old.txt", "d/k/", "d/k/a.txt", "d/a.txt"];

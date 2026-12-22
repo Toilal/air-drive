@@ -784,7 +784,9 @@ async fn execute(
             }
             ops::drop_older(db.connection(), op).await?;
             let new_rel = clashes::path_on_disk(db.connection(), payload).await?;
-            if renames::stays_out(db.connection(), &item, &new_rel, unix_now()).await? {
+            if renames::stays_out(db.connection(), &item, &new_rel, unix_now()).await?
+                || clashes::stays_aside(db.connection(), &item, &new_rel).await?
+            {
                 return Ok(());
             }
             let is_settling = op.attempts < SETTLING_ATTEMPTS;
