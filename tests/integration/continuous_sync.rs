@@ -3728,6 +3728,139 @@ async fn us2_17_file_renamed_on_drive_follows_its_folder() {
     }
 }
 
+/// What else is done on Drive to a file whose folder is renamed there, by the letter of the
+/// folder: whether the file is reported first, its name and its content.
+const DONE_WITH_THE_RENAME: [(char, bool, &str, &[u8]); 8] = [
+    ('a', false, "1.txt", b"v0"),
+    ('b', true, "1.txt", b"v0"),
+    ('c', false, "1.txt", b"v1"),
+    ('d', true, "1.txt", b"v1"),
+    ('e', false, "2.txt", b"v0"),
+    ('f', true, "2.txt", b"v0"),
+    ('g', false, "2.txt", b"v1"),
+    ('h', true, "2.txt", b"v1"),
+];
+
+impl Synced {
+    /// Have another client rename a folder and give a file of it a name and a content, in a
+    /// single poll. Each is given as `(path at the start, new name)`.
+    fn rename_on_drive_with(
+        &self,
+        st: &mut common::DriveState,
+        folder: (&str, &str),
+        file: (&str, &str),
+        content: &[u8],
+        file_first: bool,
+    ) {
+        let (folder_id, file_id) = (&self.ids[folder.0], &self.ids[file.0]);
+        st.files.get_mut(folder_id).unwrap().name = folder.1.to_owned();
+        let changed = st.files.get_mut(file_id).unwrap();
+        changed.name = file.1.to_owned();
+        changed.content = content.to_vec();
+        changed.md5 = common::hex_md5(content);
+        let mut reported = [folder_id, file_id];
+        if file_first {
+            reported.reverse();
+        }
+        for id in reported {
+            self.report(st, id);
+        }
+    }
+}
+
+async fn files_follow_what_is_done_with_the_rename_of_their_folder(paused: bool) {
+    let paths = DONE_WITH_THE_RENAME.map(|(c, ..)| [format!("{c}/"), format!("{c}/1.txt")]);
+    let paths: Vec<_> = paths.iter().flatten().map(String::as_str).collect();
+    let s = Synced::start(&paths).await;
+    s.wait_first_poll().await;
+    if paused {
+        s.cli("pause");
+    }
+    let before = s.page_token();
+    {
+        let mut st = s.mock.state.lock().unwrap();
+        for (c, file_first, name, content) in DONE_WITH_THE_RENAME {
+            let (folder, renamed) = (c.to_string(), format!("{c}-new"));
+            let file = format!("{c}/1.txt");
+            let (folder, file) = ((&*folder, &*renamed), (&*file, name));
+            s.rename_on_drive_with(&mut st, folder, file, content, file_first);
+        }
+    }
+    if paused {
+        let read = wait_until(T_REMOTE_TO_LOCAL, || async { s.page_token() != before });
+        assert!(read.await);
+        s.cli("resume");
+    }
+
+    let expected = DONE_WITH_THE_RENAME.map(|(c, _, name, content)| {
+        let file = (format!("{c}-new/{name}"), format!("{c}/1.txt"));
+        (format!("{c}-new"), c.to_string(), file, content)
+    });
+    let expected: Vec<Live<'_>> = expected
+        .iter()
+        .flat_map(|(folder, was, file, content)| {
+            let folder = (folder.as_str(), was.as_str(), FOLDER);
+            [folder, (file.0.as_str(), file.1.as_str(), Some(*content))]
+        })
+        .collect();
+    let drive = s.mock.state.clone();
+    s.converges(&expected).await;
+    let changed = DONE_WITH_THE_RENAME.iter().filter(|c| c.3 != b"v0");
+    assert_eq!(drive.lock().unwrap().downloads.started, changed.count());
+}
+
+#[tokio::test]
+async fn us2_17_file_changed_or_renamed_on_drive_with_its_folder_follows() {
+    files_follow_what_is_done_with_the_rename_of_their_folder(false).await;
+}
+
+#[tokio::test]
+async fn us2_17_file_changed_or_renamed_on_drive_with_its_folder_while_paused_follows() {
+    files_follow_what_is_done_with_the_rename_of_their_folder(true).await;
+}
+
+#[tokio::test]
+async fn us2_17_file_renamed_on_drive_with_its_folder_then_back_keeps_its_name() {
+    let s = Synced::start_held(&["d/", "d/a.txt"], Held::Paused).await;
+    s.wait_first_poll().await;
+    let renamed = s.page_token();
+    {
+        let mut st = s.mock.state.lock().unwrap();
+        s.rename_on_drive_with(&mut st, ("d", "e"), ("d/a.txt", "b.txt"), b"v0", false);
+    }
+    let read = wait_until(T_REMOTE_TO_LOCAL, || async { s.page_token() != renamed });
+    assert!(read.await);
+    let undone = s.page_token();
+    s.move_on_drive("d/a.txt", "d", "a.txt");
+    let read = wait_until(T_REMOTE_TO_LOCAL, || async { s.page_token() != undone });
+    assert!(read.await);
+    s.release(Held::Paused);
+    s.nothing_waits().await;
+    s.converges(&[("e", "d", FOLDER), ("e/a.txt", "d/a.txt", V0)])
+        .await;
+}
+
+#[tokio::test]
+async fn us2_17_file_changed_on_drive_with_its_folder_keeps_a_local_edit() {
+    let s = Synced::start_held(&["d/", "d/a.txt"], Held::Paused).await;
+    s.wait_first_poll().await;
+    s.write("d/a.txt", b"mine");
+    s.wait_queued("upload", 1).await;
+    {
+        let mut st = s.mock.state.lock().unwrap();
+        s.rename_on_drive_with(&mut st, ("d", "e"), ("d/a.txt", "a.txt"), b"theirs", true);
+    }
+    s.wait_downloads(1, 0).await;
+    s.release(Held::Paused);
+    let copy = s.wait_copy("e/a.txt").await;
+    s.converges(&[
+        ("e", "d", FOLDER),
+        (&copy, "new", MINE),
+        ("e/a.txt", "d/a.txt", Some(b"theirs")),
+    ])
+    .await;
+}
+
 /// The operations run once the folders are renamed on disk, and before the daemon sees it.
 #[tokio::test]
 async fn us2_17_rename_made_on_drive_runs_just_after_that_of_its_folder() {
