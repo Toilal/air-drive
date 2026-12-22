@@ -659,7 +659,7 @@ async fn execute(
 
         Operation::DeleteRemote => {
             if item.kind == items::ItemKind::Dir
-                && keep_for_downloads(db, batch_gate, local_root, &item).await?
+                && keep_for_downloads(db, batch_gate, local_root, op).await?
             {
                 return Ok(());
             }
@@ -784,7 +784,7 @@ async fn execute(
         }
 
         Operation::CreateDirLocal => {
-            create_dir_local(db, batch_gate, local_root, item).await?;
+            create_dir_local(db, batch_gate, local_root, op).await?;
         }
 
         Operation::WriteShortcut => {
@@ -885,11 +885,12 @@ async fn keep_for_downloads(
     db: &Db,
     batch_gate: &Mutex<()>,
     local_root: &Path,
-    folder: &items::SyncItem,
+    op: &PendingOperation,
 ) -> Result<bool> {
     let conn = db.connection();
-    let (mapping_id, path) = (folder.mapping_id, &folder.relative_path);
     let _settling = batch_gate.lock().await;
+    let folder = item_of(db, op).await?;
+    let (mapping_id, path) = (folder.mapping_id, &folder.relative_path);
     let Some(file) = renames::download_below(conn, mapping_id, path).await? else {
         return Ok(false);
     };
@@ -954,10 +955,14 @@ async fn create_dir_local(
     db: &Db,
     batch_gate: &Mutex<()>,
     local_root: &Path,
-    item: items::SyncItem,
+    op: &PendingOperation,
 ) -> Result<()> {
-    let item = once_rename_is_seen(db, local_root, item).await?;
+    once_rename_is_seen(db, local_root, item_of(db, op).await?).await?;
     let _creating = batch_gate.lock().await;
+    let item = item_of(db, op).await?;
+    if item.trashed_at.is_some() {
+        return Ok(());
+    }
     bring_back(db, local_root, item.mapping_id, &item.relative_path).await?;
     let local = local_root.join(&item.relative_path);
     tokio::fs::create_dir_all(&local).await.map_err(Error::Io)?;
@@ -2462,7 +2467,7 @@ mod tests {
         let new = new_folder(&r, "d/more").await;
         tokio::join!(
             async {
-                create_dir_local(&r.q.db, &r.gate, r.root.path(), new)
+                create_dir_local(&r.q.db, &r.gate, r.root.path(), &new)
                     .await
                     .unwrap();
             },
@@ -2472,14 +2477,49 @@ mod tests {
         assert_rest_is_deleted(&r, folder).await;
     }
 
-    async fn new_folder(r: &Received, path: &str) -> items::SyncItem {
-        r.q.push(&format!("{path}/"), Operation::CreateDirLocal, 9)
-            .await;
+    /// The rows follow a rename while an operation waits for the gate.
+    #[tokio::test]
+    async fn the_folder_of_an_operation_is_looked_up_once_the_rows_are_still() {
+        let r = Received::new(None, Some("v0")).await;
+        let (db, root) = (&r.q.db, r.root.path());
+        let folder = moved_out(&r).await;
+        std::fs::create_dir(root.join("d")).unwrap();
+        let new = new_folder(&r, "d/more").await;
+        let deletion = PendingOperation {
+            sync_item_id: folder,
+            ..new.clone()
+        };
+        let held = r.gate.lock().await;
+        let rename = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::fs::rename(root.join("d"), root.join("e")).unwrap();
+            renames::follow_local(db.connection(), folder, "e", 2)
+                .await
+                .unwrap();
+            drop(held);
+        };
+        let (created, kept, ()) = tokio::join!(
+            create_dir_local(db, &r.gate, root, &new),
+            keep_for_downloads(db, &r.gate, root, &deletion),
+            rename
+        );
+        created.unwrap();
+        assert!(kept.unwrap());
+        assert!(root.join("e/more").exists());
+        assert!(!root.join("d").exists());
+    }
+
+    async fn new_folder(r: &Received, path: &str) -> PendingOperation {
+        let op =
+            r.q.push(&format!("{path}/"), Operation::CreateDirLocal, 9)
+                .await;
+        let conn = r.q.db.connection();
         let id = item_at(r, path).await.id;
-        items::set_state(r.q.db.connection(), id, items::ItemState::PendingLocal)
+        items::set_state(conn, id, items::ItemState::PendingLocal)
             .await
             .unwrap();
-        item_at(r, path).await
+        let queued = ops::all(conn).await.unwrap();
+        queued.into_iter().find(|queued| queued.id == op).unwrap()
     }
 
     #[tokio::test]
