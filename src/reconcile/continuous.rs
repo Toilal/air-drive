@@ -324,7 +324,7 @@ pub async fn apply_remote(
     // First gate: is this an echo of a write the dispatcher is performing
     // right now? Eliminates the race between `engine.update` returning and
     // the dispatcher persisting the new fingerprint to `sync_item`.
-    if in_flight.contains(&change.file_id) {
+    if in_flight.skips(&change) {
         tracing::debug!(file_id = %change.file_id, "skipping in-flight echo");
         return Ok(());
     }
@@ -496,6 +496,13 @@ pub async fn apply_remote(
                 let op = Operation::Download;
                 return revive_tombstone(db, local_root, &item, &rel, op, &payload).await;
             }
+            // The content is the last one synced, or our own: that of an upload whose answer
+            // was lost, which is still queued and settles it.
+            let is_known = item.md5.as_deref() == Some(remote_md5.as_str())
+                && item.size == Some(remote_size)
+                || ops::maybe_sent(db.connection(), item.id)
+                    .await?
+                    .contains(&remote_md5);
             // Rename / move: the file's resolved path changed. Propagate the move
             // locally (mirrors the folder + gdoc rename branches) instead of
             // letting echo suppression swallow a pure rename (same md5). After
@@ -535,10 +542,8 @@ pub async fn apply_remote(
                     enqueue_local_rename(db, &item, &rel, &change.folders).await?;
                 }
                 // Rename + content edit: also pull the new bytes. A pure rename
-                // (unchanged md5) skips the Download.
-                if item.md5.as_deref() != Some(remote_md5.as_str())
-                    || item.size != Some(remote_size)
-                {
+                // skips the Download.
+                if !is_known {
                     let dl = ops::encode_payload(&ops::DownloadPayload {
                         remote_id: file.id.clone(),
                         size: remote_size,
@@ -555,9 +560,8 @@ pub async fn apply_remote(
                 }
                 return Ok(());
             }
-            // Echo suppression: same md5 means this is a notification of our
-            // own upload — nothing to do.
-            if item.md5.as_deref() == Some(remote_md5.as_str()) && item.size == Some(remote_size) {
+            // Echo suppression: a notification of our own upload — nothing to do.
+            if is_known {
                 return Ok(());
             }
             // Conflict detection, by comparing the local file's CURRENT md5 to
@@ -1415,6 +1419,36 @@ mod tests {
             item.remote_id.is_none(),
             "the pending upload op owns the remote-id link, not the echo path"
         );
+    }
+
+    /// Whether it is renamed there too or not.
+    #[tokio::test]
+    async fn what_an_upload_without_an_answer_sent_is_not_a_change_of_drive() {
+        for (rel, expected) in [
+            ("a.txt", vec!["upload"]),
+            ("b.txt", vec!["upload", "rename_local"]),
+        ] {
+            let (tmp, db, mapping_id) = setup().await;
+            let conn = db.connection();
+            let id = insert_synced(&db, mapping_id, "a.txt", ItemKind::File).await;
+            items::update_fingerprint(conn, id, Some(2), Some("v0"), 1)
+                .await
+                .unwrap();
+            std::fs::write(tmp.path().join("a.txt"), b"edited since").unwrap();
+            ops::enqueue(conn, id, Operation::Upload, None, 1)
+                .await
+                .unwrap();
+            let upload = ops::next_due(conn, 1).await.unwrap().unwrap();
+            ops::record_sending(conn, &upload, "m").await.unwrap();
+            let change = restored("a.txt", rel, "text/plain");
+            apply_remote(change, &db, mapping_id, tmp.path(), &InFlightOps::new())
+                .await
+                .unwrap();
+            let queued = ops::all(conn).await.unwrap();
+            let queued: Vec<_> = queued.iter().map(|op| op.op.as_sql()).collect();
+            assert_eq!(queued, expected);
+            assert!(tmp.path().join("a.txt").exists(), "no conflict");
+        }
     }
 
     fn restored(id: &str, rel: &str, mime: &str) -> RemoteChange {

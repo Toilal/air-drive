@@ -18,7 +18,7 @@ use serde_json::json;
 use crate::config::RemoteDeleteMode;
 use crate::drive::http::DriveHttp;
 use crate::engine::staging::{self, FileState, Staged};
-use crate::engine::{BulkDownload, BulkUpload, RemoteFile, SyncEngine};
+use crate::engine::{BulkDownload, BulkUpload, RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
 
 /// In-process HTTP engine.
@@ -90,6 +90,48 @@ pub(crate) fn parse_remote_file(v: &serde_json::Value) -> Result<RemoteFile> {
     })
 }
 
+/// What Drive has for a file about to be changed there.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OnDrive {
+    /// One of the versions expected, or one Drive does not tell the md5 of.
+    Expected {
+        /// Its MIME type, if Drive tells it.
+        mime: Option<String>,
+    },
+    /// Another version.
+    Other(RemoteFile),
+}
+
+/// Compare the version Drive has now with those `expected`, given by their md5. A file in
+/// Drive's trash is an error.
+pub(crate) async fn check_version(
+    http: &DriveHttp,
+    remote_id: &str,
+    expected: &[String],
+) -> Result<OnDrive> {
+    let fields = "id,mimeType,size,md5Checksum,trashed";
+    let file = match crate::drive::metadata::get_file_raw(http, remote_id, fields).await {
+        Ok(file) => file,
+        Err(e) if e.is_access_failure() => return Err(e),
+        Err(e) => {
+            tracing::debug!(remote_id, error = %e, "Drive does not tell which version it has");
+            return Ok(OnDrive::Expected { mime: None });
+        }
+    };
+    let text = |field: &str| file.get(field).and_then(|v| v.as_str());
+    if file.get("trashed").and_then(|v| v.as_bool()) == Some(true) {
+        return Err(Error::Drive(format!("file {remote_id} is in the trash")));
+    }
+    match text("md5Checksum") {
+        Some(md5) if !expected.iter().any(|e| e == md5) => {
+            Ok(OnDrive::Other(parse_remote_file(&file)?))
+        }
+        _ => Ok(OnDrive::Expected {
+            mime: text("mimeType").map(str::to_owned),
+        }),
+    }
+}
+
 #[async_trait::async_trait]
 impl SyncEngine for HttpEngine {
     async fn upload(&self, local: &Path, remote_parent_id: &str, name: &str) -> Result<RemoteFile> {
@@ -106,14 +148,17 @@ impl SyncEngine for HttpEngine {
         parse_remote_file(&response)
     }
 
-    async fn update(&self, remote_id: &str, local: &Path) -> Result<RemoteFile> {
+    async fn update(&self, remote_id: &str, local: &Path, replaces: &[String]) -> Result<Updated> {
         let content = tokio::fs::read(local).await?;
+        if let OnDrive::Other(version) = check_version(&self.http, remote_id, replaces).await? {
+            return Ok(Updated::OtherVersion(version));
+        }
         let name = local.file_name().and_then(|s| s.to_str()).unwrap_or("blob");
         let response = self
             .http
             .patch_upload_media(remote_id, Self::content_type_for(name), &content)
             .await?;
-        parse_remote_file(&response)
+        parse_remote_file(&response).map(Updated::Sent)
     }
 
     async fn download(&self, remote_id: &str, local_root: &Path) -> Result<Staged> {

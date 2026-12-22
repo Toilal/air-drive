@@ -44,8 +44,9 @@ use tokio::process::Command;
 use crate::config::RemoteDeleteMode;
 use crate::drive::auth::{RcloneToken, TokenProvider};
 use crate::drive::http::DriveHttp;
+use crate::engine::http::{OnDrive, check_version, parse_remote_file};
 use crate::engine::staging::{self, Staged};
-use crate::engine::{BulkDownload, BulkUpload, RemoteFile, SyncEngine};
+use crate::engine::{BulkDownload, BulkUpload, RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
 
 /// Where the `rclone` binary the engine drives came from. Surfaced via
@@ -352,14 +353,16 @@ impl SyncEngine for RcloneEngine {
         parse_lsjson_single(&raw)
     }
 
-    async fn update(&self, remote_id: &str, local: &Path) -> Result<RemoteFile> {
-        // Pin the current MIME type: without one, Drive re-detects it from the bytes.
-        let current =
-            crate::drive::metadata::get_file_raw(&self.http, remote_id, "mimeType").await?;
+    async fn update(&self, remote_id: &str, local: &Path, replaces: &[String]) -> Result<Updated> {
         let mut source = tokio::fs::File::open(local).await?;
+        let mime = match check_version(&self.http, remote_id, replaces).await? {
+            OnDrive::Expected { mime } => mime,
+            OnDrive::Other(version) => return Ok(Updated::OtherVersion(version)),
+        };
         let mut metadata = serde_json::Map::new();
-        if let Some(mime) = current.get("mimeType") {
-            metadata.insert("mimeType".to_owned(), mime.clone());
+        // Pin the current MIME type: without one, Drive re-detects it from the bytes.
+        if let Some(mime) = mime {
+            metadata.insert("mimeType".to_owned(), mime.into());
         }
         let modified = source.metadata().await?.modified()?;
         if let Ok(ts) = time::OffsetDateTime::from(modified)
@@ -376,7 +379,7 @@ impl SyncEngine for RcloneEngine {
                 &mut source,
             )
             .await?;
-        crate::engine::http::parse_remote_file(&file)
+        parse_remote_file(&file).map(Updated::Sent)
     }
 
     async fn download(&self, remote_id: &str, local_root: &Path) -> Result<Staged> {
@@ -903,7 +906,9 @@ mod tests {
             RemoteDeleteMode::Trash,
         );
 
-        let rf = engine.update("file-abc", &local).await.unwrap();
+        let Updated::Sent(rf) = engine.update("file-abc", &local, &[]).await.unwrap() else {
+            panic!("the content should be sent");
+        };
         assert_eq!(rf.id, "file-abc");
         assert_eq!(rf.size, 11);
         assert_eq!(rf.md5.as_deref(), Some("cafe"));

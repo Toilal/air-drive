@@ -128,6 +128,12 @@ impl SyncItem {
     pub fn is_import_pending(&self) -> bool {
         self.state == ItemState::PendingLocal && self.remote_id.is_some()
     }
+
+    /// The md5 of the last version synced: none for a file not on disk yet, whose row has
+    /// that of the version to import.
+    pub fn synced_md5(&self) -> Option<&str> {
+        self.md5.as_deref().filter(|_| !self.is_import_pending())
+    }
 }
 
 /// Owned struct without an id, used when inserting new rows.

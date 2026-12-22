@@ -393,7 +393,8 @@ pub async fn resume_local_renames(db: &Db, mapping_id: MappingId, local_root: &P
 /// changes are recovered by the change poller from the persisted cursor.
 ///
 /// A local modify/delete is only propagated when the **remote** is still at the
-/// last-synced fingerprint (verified with one `files.get`). If both sides
+/// last-synced fingerprint, or at that of an upload whose answer was lost (verified with
+/// one `files.get`). If both sides
 /// drifted while down it is left to the change poller's conflict handler, so the
 /// scan can never overwrite a concurrent remote edit.
 ///
@@ -472,7 +473,7 @@ pub async fn startup_local_scan(
                 let (size, md5) = fingerprint::compute_local(&abs).await?;
                 let changed_locally =
                     item.md5.as_deref() != Some(md5.as_str()) || item.size != Some(size);
-                if changed_locally && remote_matches_synced(http, &item).await {
+                if changed_locally && remote_matches_synced(http, db, &item).await? {
                     continuous::apply_local(
                         WatchEvent::Modified(abs),
                         db,
@@ -524,7 +525,7 @@ pub async fn startup_local_scan(
         {
             continue;
         }
-        if !remote_matches_synced(http, &item).await {
+        if !remote_matches_synced(http, db, &item).await? {
             tracing::info!(
                 relative_path = %item.relative_path,
                 "startup scan: local delete + remote drift — deferring to conflict handler"
@@ -545,18 +546,20 @@ pub async fn startup_local_scan(
     Ok(replayed)
 }
 
-/// Is `item`'s remote file still at the last-synced md5 (the remote side hasn't
-/// changed since we last synced)? A missing/404 remote, a fetch error, or a
+/// Is `item`'s remote file still at the last-synced md5, or at one an upload still queued
+/// tried to send (the remote side hasn't changed since we last synced)? A missing/404 remote, a fetch error, or a
 /// missing id all return `false` — meaning "can't confirm the remote is
 /// unchanged", so the caller defers to the change poller instead of acting.
-async fn remote_matches_synced(http: &DriveHttp, item: &SyncItem) -> bool {
+async fn remote_matches_synced(http: &DriveHttp, db: &Db, item: &SyncItem) -> Result<bool> {
     let Some(remote_id) = item.remote_id.as_deref() else {
-        return false;
+        return Ok(false);
     };
-    match metadata::get_file_raw(http, remote_id, "md5Checksum").await {
-        Ok(v) => v.get("md5Checksum").and_then(|x| x.as_str()) == item.md5.as_deref(),
-        Err(_) => false,
-    }
+    let Ok(file) = metadata::get_file_raw(http, remote_id, "md5Checksum").await else {
+        return Ok(false);
+    };
+    let on_drive = file.get("md5Checksum").and_then(|x| x.as_str());
+    let sent = ops::maybe_sent(db.connection(), item.id).await?;
+    Ok(on_drive == item.md5.as_deref() || sent.iter().any(|md5| Some(md5.as_str()) == on_drive))
 }
 
 /// Walk the local tree, returning every file and directory beneath `root` (excluding

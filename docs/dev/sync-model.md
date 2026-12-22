@@ -159,6 +159,27 @@ id would end up in Drive's trash, and that trash would come back through
 fingerprint Drive reports, not the hash taken before the transfer, so a file that
 changed in between is compared against what Drive actually holds.
 
+Just before it sends anything, `update` compares the md5 Drive has now with that of the
+versions the edit may replace, for a change made on Drive is only read by the next poll. This
+is part of the contract of `SyncEngine::update`:
+
+| On Drive                                       | What is done                              |
+| ---------------------------------------------- | ----------------------------------------- |
+| the last version synced (none for a file still to be imported) | the edit is sent          |
+| the content of the local file                  | nothing is sent, the fingerprint is recorded |
+| another version                                | nothing is sent, that version is queued for `download`, which opens a [conflict](#conflicts) |
+| in the trash                                   | nothing is sent, and the upload is retried until the poll reports it: the file then follows it to the [desktop trash](#deletions-on-drive), and the upload is dropped |
+| no md5, or refused for a reason about the file | the edit is sent                          |
+
+A change made on Drive while the bytes are being sent is replaced: Drive offers no conditional
+update.
+
+An answer can be lost although Drive got everything, when the daemon is killed for instance.
+The md5 of what is about to be sent is therefore kept in the payload of the `upload` first
+(`ops::record_sending`). As long as an `upload` of the file is queued, a version it tried to
+send is the daemon's own (`ops::maybe_sent`): a later edit may replace it, `apply_remote`
+takes it for an echo, and the [startup local scan](#startup-catch-up) for a synced one.
+
 An `upload` whose file is missing is retried: the file was just deleted, which drops the
 row and its operations, or renamed, which gives the row its new path.
 
@@ -192,10 +213,11 @@ retry, or while the bytes arrived, and the disk can be ahead of the row:
 The fingerprint recorded is that of the bytes received, not of a later read of the file, so
 that an edit saved just after is sent.
 
-An `upload` waits for a `download` queued for the same file (`runtime::next_op`): sent
-first, the edit would replace on Drive a version not seen here yet. A download given up
+An `upload` waits for a `download` queued for the same file (`runtime::next_op`): Drive has a
+version not seen here yet, which the edit may not replace. A download given up
 after `MAX_ATTEMPTS` holds nothing, nor does one that failed 10 times with a transient error
-while Drive was reachable.
+while Drive was reachable: the `upload` then finds that version on Drive, and queues its
+download again.
 
 `delete_remote` (and the directory variant) is addressed **by Drive id**, not by
 path: the engine PATCHes `trashed=true` or issues a `files.delete`, depending on
@@ -347,7 +369,9 @@ unchecked, these "echoes" would ping-pong forever.
 
 The reconciler consults `sync_item` (the per-path record of last-synced size /
 md5 / inode) to recognise a change it caused itself and drop it. The `in_flight`
-tracker (`daemon/in_flight.rs`) covers the window where an op is mid-execution.
+tracker (`daemon/in_flight.rs`) covers the window where an op is mid-execution. When an
+update sent nothing, Drive reports nothing more: what was skipped meanwhile was a change made
+there, and the dispatcher applies it (`runtime::apply_skipped`).
 
 One subtlety: a freshly **locally-created** file/folder is uploaded, and its
 `changes.list` echo can arrive *before* the upload op has written the new Drive
@@ -459,7 +483,8 @@ surfaced via `air-drive status`.
 
 One is looked for when a change is read from Drive (`apply_remote`), and again when the
 bytes of its [download](#from-events-to-operations) are there: the file may have been
-edited while it waited, was tried again, or while the daemon was stopped.
+edited while it waited, was tried again, or while the daemon was stopped. An edit made before
+the change is read is not sent over it, and queues that download itself.
 
 A file renamed on Drive to the name of a local one with another content opens one too. The
 renamed file keeps the name, and unlike the local version of an edit, the local file is one
@@ -562,8 +587,8 @@ made while it was stopped is recovered at the next start, from both sides:
   **not** touch the change cursor. It runs on every **restart** (when a change
   cursor already exists); it is skipped on the first sync, where the initial
   reconciliation has just converged everything. A local modify/delete is only
-  replayed when the remote is still at the last-synced fingerprint (one
-  `files.get`); if both sides drifted while down it is deferred to the change
+  replayed when the remote is still at the last-synced fingerprint, or at that of an
+  `upload` still queued whose answer was lost (one `files.get`); if both sides drifted while down it is deferred to the change
   poller's conflict handler, or to the download still queued when the change was read
   before the stop, so the scan never overwrites a concurrent edit.
 

@@ -46,6 +46,15 @@ pub struct RemoteFile {
     pub md5: Option<String>,
 }
 
+/// What became of the content given to [`SyncEngine::update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Updated {
+    /// It replaced the one Drive had.
+    Sent(RemoteFile),
+    /// Nothing was sent: Drive has this version, which it was not meant to replace.
+    OtherVersion(RemoteFile),
+}
+
 /// One file to fetch in a bootstrap [`SyncEngine::bulk_download`]. Carries both
 /// the Drive id (so an id-addressed engine like [`http::HttpEngine`] can fetch
 /// directly) and the path relative to the remote root (so a path-addressed
@@ -85,7 +94,13 @@ pub trait SyncEngine: Send + Sync + 'static {
     /// `remote_id` (Drive comments, sharing settings, etc. survive). Used by the
     /// continuous reconciler when a local `Modified` event fires for a file the
     /// daemon already knows.
-    async fn update(&self, remote_id: &str, local: &Path) -> Result<RemoteFile>;
+    ///
+    /// `replaces` holds the md5 of the versions the content may replace. The implementation
+    /// MUST compare them with the version Drive has just before it sends anything, and send
+    /// nothing when Drive has another one, or has the file in its trash, which is an error.
+    /// The content is sent when Drive does not tell the md5, or refuses to for a reason about
+    /// the file.
+    async fn update(&self, remote_id: &str, local: &Path, replaces: &[String]) -> Result<Updated>;
 
     /// Fetch the current content of a Drive file. The implementation MUST write the bytes
     /// to [`staging::stage_path`], under `<local_root>/.air-drive-partial/`, where the
@@ -138,4 +153,99 @@ pub trait SyncEngine: Send + Sync + 'static {
         local_root: &Path,
         remote_root_id: &str,
     ) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::config::RemoteDeleteMode;
+    use crate::drive::auth::StaticToken;
+    use crate::drive::http::DriveHttp;
+
+    fn engines(drive: &MockServer, root: &Path) -> [Box<dyn SyncEngine>; 2] {
+        let token = Arc::new(StaticToken::new("t"));
+        let http = DriveHttp::with_bases(token.clone(), drive.uri(), drive.uri()).unwrap();
+        let binary = rclone::RcloneBinary {
+            path: "/nonexistent/rclone".into(),
+            version: "1.65.0".into(),
+            source: rclone::RcloneSource::Path,
+        };
+        let mode = RemoteDeleteMode::Trash;
+        let root = root.to_owned();
+        [
+            Box::new(http::HttpEngine::new(http.clone(), mode)),
+            Box::new(rclone::RcloneEngine::new(
+                binary, token, None, None, root, http, mode,
+            )),
+        ]
+    }
+
+    /// The outcome of an update that may replace `v1` and `v2`, `answer` being what Drive
+    /// tells of the file, and whether something was sent.
+    async fn update(engine: usize, answer: ResponseTemplate) -> (Result<Updated>, bool) {
+        let drive = MockServer::start().await;
+        let session = format!("{}/session", drive.uri());
+        let stored = serde_json::json!({ "id": "f", "md5Checksum": "mine", "size": "4" });
+        let taken = ResponseTemplate::new(200)
+            .insert_header("location", session)
+            .set_body_json(stored);
+        for (verb, answer) in [("GET", answer), ("PATCH", taken.clone()), ("PUT", taken)] {
+            let mock = Mock::given(method(verb)).respond_with(answer);
+            mock.mount(&drive).await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("a.txt");
+        std::fs::write(&local, b"mine").unwrap();
+        let replaces = ["v1".to_owned(), "v2".to_owned()];
+        let updated = engines(&drive, dir.path())[engine]
+            .update("f", &local, &replaces)
+            .await;
+        let requests = drive.received_requests().await.unwrap();
+        let sent = requests.iter().any(|r| r.method.as_str() != "GET");
+        (updated, sent)
+    }
+
+    #[tokio::test]
+    async fn an_update_replaces_the_versions_it_is_told_only() {
+        let version = |fields: serde_json::Value| ResponseTemplate::new(200).set_body_json(fields);
+        for engine in 0..2 {
+            for expected in [
+                version(serde_json::json!({ "id": "f", "md5Checksum": "v1", "trashed": false })),
+                version(serde_json::json!({ "id": "f", "md5Checksum": "v2" })),
+                version(serde_json::json!({ "id": "f" })),
+                ResponseTemplate::new(403),
+            ] {
+                let (updated, sent) = update(engine, expected).await;
+                let Updated::Sent(file) = updated.unwrap() else {
+                    panic!("the content should be sent");
+                };
+                assert_eq!(file.md5.as_deref(), Some("mine"));
+                assert!(sent);
+            }
+
+            let other = serde_json::json!({ "id": "f", "md5Checksum": "v3", "size": "7" });
+            let (updated, sent) = update(engine, version(other)).await;
+            let Updated::OtherVersion(file) = updated.unwrap() else {
+                panic!("nothing should be sent");
+            };
+            assert_eq!((file.md5.as_deref(), file.size), (Some("v3"), 7));
+            assert!(!sent);
+
+            for md5 in ["v1", "v3"] {
+                let trashed = serde_json::json!({ "id": "f", "md5Checksum": md5, "trashed": true });
+                let (updated, sent) = update(engine, version(trashed)).await;
+                assert!(!updated.unwrap_err().is_access_failure());
+                assert!(!sent);
+            }
+
+            let (updated, sent) = update(engine, ResponseTemplate::new(401)).await;
+            assert!(updated.unwrap_err().is_access_failure());
+            assert!(!sent);
+        }
+    }
 }

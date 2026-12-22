@@ -19,6 +19,10 @@
 //! the poller's `apply_remote` short-circuits whenever the file id is in
 //! the registry.
 //!
+//! An operation can end without changing anything on Drive, which then reports nothing
+//! more: a change that was skipped meanwhile was not its echo. The last one is kept for the
+//! dispatcher to apply it ([`InFlightGuard::into_skipped`]).
+//!
 //! ## Design note
 //!
 //! Use [`std::sync::Mutex`], not `tokio::sync::Mutex`. The guard is acquired
@@ -26,7 +30,7 @@
 //! async here would only buy us blocking semantics on lock contention, which
 //! we don't need for a map behind a few-microseconds critical section.
 //!
-//! The map is **ref-counted** (`HashMap<id, usize>`), not a set: the same Drive
+//! The map is **ref-counted** (`Marked::count`), not a set: the same Drive
 //! id can be marked by two overlapping ops (e.g. an Upload-update and a
 //! RenameRemote). With a plain set the first guard to drop would clear the id
 //! while the second op was still in flight, re-opening the echo window. The
@@ -36,10 +40,20 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use crate::drive::changes::RemoteChange;
+
+#[derive(Debug, Default)]
+struct Marked {
+    /// How many operations hold the id.
+    count: usize,
+    /// The last change of it that was skipped.
+    skipped: Option<RemoteChange>,
+}
+
 /// Shared "in-flight" registry. Cloneable handle backed by an `Arc<Mutex<_>>`.
 #[derive(Clone, Debug, Default)]
 pub struct InFlightOps {
-    inner: Arc<Mutex<HashMap<String, usize>>>,
+    inner: Arc<Mutex<HashMap<String, Marked>>>,
 }
 
 impl InFlightOps {
@@ -57,7 +71,7 @@ impl InFlightOps {
         // dedupe than kill the daemon over a recoverable poisoning. Same
         // reasoning in [`InFlightGuard::drop`].
         if let Ok(mut map) = self.inner.lock() {
-            *map.entry(remote_id.to_owned()).or_insert(0) += 1;
+            map.entry(remote_id.to_owned()).or_default().count += 1;
         }
         InFlightGuard {
             inner: self.inner.clone(),
@@ -65,8 +79,22 @@ impl InFlightOps {
         }
     }
 
+    /// Whether to skip a change, as its file is currently being modified by the daemon. Used
+    /// by `apply_remote` to skip self-induced change events.
+    pub fn skips(&self, change: &RemoteChange) -> bool {
+        let Ok(mut map) = self.inner.lock() else {
+            return false;
+        };
+        let Some(marked) = map.get_mut(&change.file_id) else {
+            return false;
+        };
+        marked.skipped = Some(change.clone());
+        true
+    }
+
     /// `true` when the given Drive file ID is currently being modified by the
-    /// daemon. Used by `apply_remote` to skip self-induced change events.
+    /// daemon.
+    #[cfg(test)]
     pub fn contains(&self, remote_id: &str) -> bool {
         self.inner
             .lock()
@@ -79,8 +107,16 @@ impl InFlightOps {
 /// when this value goes out of scope (i.e. when the op completes, successfully
 /// or not), removing the id once no op holds it.
 pub struct InFlightGuard {
-    inner: Arc<Mutex<HashMap<String, usize>>>,
+    inner: Arc<Mutex<HashMap<String, Marked>>>,
     remote_id: String,
+}
+
+impl InFlightGuard {
+    /// Clear the mark, and return the last change skipped because of it.
+    pub fn into_skipped(self) -> Option<RemoteChange> {
+        let mut map = self.inner.lock().ok()?;
+        map.get_mut(&self.remote_id)?.skipped.take()
+    }
 }
 
 impl Drop for InFlightGuard {
@@ -89,10 +125,10 @@ impl Drop for InFlightGuard {
             && let std::collections::hash_map::Entry::Occupied(mut e) =
                 map.entry(self.remote_id.clone())
         {
-            if *e.get() <= 1 {
+            if e.get().count <= 1 {
                 e.remove();
             } else {
-                *e.get_mut() -= 1;
+                e.get_mut().count -= 1;
             }
         }
     }
@@ -136,6 +172,26 @@ mod tests {
         assert!(reg.contains("R1"));
         drop(g2);
         assert!(!reg.contains("R1"));
+    }
+
+    #[test]
+    fn the_last_change_skipped_is_returned_once() {
+        let change = |id: &str, removed| RemoteChange {
+            file_id: id.to_owned(),
+            removed,
+            file: None,
+            relative_path: None,
+            folders: Vec::new(),
+        };
+        let reg = InFlightOps::new();
+        assert!(!reg.skips(&change("R1", false)));
+        let guard = reg.mark("R1");
+        assert!(reg.skips(&change("R1", false)));
+        assert!(reg.skips(&change("R1", true)));
+        assert!(!reg.skips(&change("R2", true)));
+        assert!(guard.into_skipped().unwrap().removed);
+        assert!(!reg.contains("R1"));
+        assert!(reg.mark("R1").into_skipped().is_none());
     }
 
     #[test]
