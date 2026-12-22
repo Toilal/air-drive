@@ -177,8 +177,8 @@ retry, or while the bytes arrived, and the disk can be ahead of the row:
 
   A file found where a new Drive file goes is another one: it counts as edited. One that
   cannot be read is not replaced, and the operation is retried.
-- **Still**: the rows (`batch_gate`) and the file (`staging::FileState`: device, inode, size
-  and modification time) have to be as they were before the comparison, or everything is
+- **Still**: the rows (`batch_gate`) and the file (`staging::FileState`: device, inode, size,
+  modification and change times) have to be as they were before the comparison, or everything is
   looked at again. `Staged::promote` checks the file a last time just before `rename(2)`.
 
 The fingerprint recorded is that of the bytes received, not of a later read of the file, so

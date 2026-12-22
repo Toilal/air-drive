@@ -42,6 +42,8 @@ pub struct FileState {
     inode: u64,
     size: u64,
     modified: (i64, i64),
+    /// The time of the last change of any kind, which a program cannot set.
+    changed: (i64, i64),
 }
 
 impl FileState {
@@ -54,6 +56,7 @@ impl FileState {
             inode: m.ino(),
             size: m.len(),
             modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
         })
     }
 }

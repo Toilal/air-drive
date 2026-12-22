@@ -1539,6 +1539,22 @@ mod tests {
         tokio::join!(r.place(), change);
     }
 
+    /// As a program does that hides its writes to an encrypted container.
+    #[tokio::test]
+    async fn an_edit_that_keeps_the_size_and_the_date_of_the_file_is_seen() {
+        let r = Received::new(Some("v0"), Some("v0")).await;
+        place_while(&r, async || {
+            let path = r.root.path().join("a.txt");
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let mut file = std::fs::File::options().write(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut file, b"v9").unwrap();
+            file.set_modified(modified).unwrap();
+        })
+        .await;
+        let files = [("a.conflict", "v9"), ("a.txt", "theirs")];
+        assert_eq!(r.files(), named(&files));
+    }
+
     #[tokio::test]
     async fn another_file_that_took_the_name_meanwhile_is_left_alone() {
         let r = Received::new(Some("mine"), Some("v0")).await;
