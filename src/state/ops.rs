@@ -402,25 +402,10 @@ pub async fn local_rename_below(
     folder: &str,
     max_attempts: i64,
 ) -> Result<Option<PendingOperation>> {
-    let below = format!("{folder}/");
+    let folder = folder.to_owned();
     conn.call(move |c| {
-        Ok(c.query_row(
-            "SELECT o.id, o.sync_item_id, o.op, o.payload, o.attempts, o.next_attempt_at,
-                    o.last_error, o.enqueued_at
-             FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
-             WHERE i.mapping_id = ?1 AND substr(i.relative_path, 1, length(?2)) = ?2
-               AND o.op = ?3 AND o.attempts < ?4
-             ORDER BY o.next_attempt_at ASC, o.id ASC
-             LIMIT 1",
-            params![
-                mapping_id.0,
-                below,
-                Operation::RenameLocal.as_sql(),
-                max_attempts
-            ],
-            row_to_pending,
-        )
-        .optional()?)
+        let renames = local_renames_below(c, mapping_id, &folder, max_attempts)?;
+        Ok(renames.into_iter().next())
     })
     .await
     .map_err(Into::into)
@@ -569,6 +554,52 @@ fn local_delete_of(
         row_to_pending,
     )
     .optional()
+}
+
+/// The first `op` queued for an item that was tried fewer than `max_attempts` times.
+pub(super) fn queued(
+    conn: &rusqlite::Connection,
+    id: ItemId,
+    op: Operation,
+    max_attempts: i64,
+) -> rusqlite::Result<Option<PendingOperation>> {
+    conn.query_row(
+        "SELECT id, sync_item_id, op, payload, attempts, next_attempt_at, last_error,
+                enqueued_at
+         FROM pending_operation
+         WHERE sync_item_id = ?1 AND op = ?2 AND attempts < ?3
+         ORDER BY id LIMIT 1",
+        params![id.0, op.as_sql(), max_attempts],
+        row_to_pending,
+    )
+    .optional()
+}
+
+/// Every pending `RenameLocal` of something below `folder` (see [`local_rename_below`]).
+pub(super) fn local_renames_below(
+    conn: &rusqlite::Connection,
+    mapping_id: MappingId,
+    folder: &str,
+    max_attempts: i64,
+) -> rusqlite::Result<Vec<PendingOperation>> {
+    conn.prepare(
+        "SELECT o.id, o.sync_item_id, o.op, o.payload, o.attempts, o.next_attempt_at,
+                o.last_error, o.enqueued_at
+         FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+         WHERE i.mapping_id = ?1 AND substr(i.relative_path, 1, length(?2)) = ?2
+           AND o.op = ?3 AND o.attempts < ?4
+         ORDER BY o.next_attempt_at ASC, o.id ASC",
+    )?
+    .query_map(
+        params![
+            mapping_id.0,
+            format!("{folder}/"),
+            Operation::RenameLocal.as_sql(),
+            max_attempts
+        ],
+        row_to_pending,
+    )?
+    .collect()
 }
 
 /// Drop the pending `DeleteLocal` of an item, if any.

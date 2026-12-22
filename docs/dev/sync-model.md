@@ -250,7 +250,7 @@ comes while it is being created, the `rename_remote` is queued once its Drive id
 A `rename_local` can be queued before a local rename and run after it:
 
 - **It goes to the folder of its item on Drive**, found by its Drive id
-  (`runtime::path_on_disk`), whatever its path was when the operation was queued. A folder
+  (`clashes::path_on_disk`), whatever its path was when the operation was queued. A folder
   renamed since, on either side, takes the renamed file along, and a new one under its
   former name does not get it. The queued path is for a folder that has no row yet.
 - **It is dropped by a local rename of its own item**, which wins (`renames::follow_local`).
@@ -277,13 +277,14 @@ A `rename_local` can be queued before a local rename and run after it:
 - **A folder joins a local one of the same name**, file by file, as above. The local folder
   is that of the renamed one from then on. If the former was on Drive too, Drive keeps the
   two folders of that name, each with its files.
-- **It waits for a name that is being given up** (`clashes::settle_clashes`):
-  - by a file that is gone from the disk, whose deletion or rename is about to be reported.
-    If its deletion is already queued, the row is set apart like that of a replaced item;
-  - by an item deleted or renamed on Drive too, whose `delete_local` or `rename_local` has
-    not run yet. Two files that swap their names wait for each other: after
-    `SETTLING_ATTEMPTS`, one of them becomes a conflict copy;
-  - by a folder on Drive under another name, whose `rename_remote` has not run yet.
+- **It waits for a name that is being given up**, without counting an attempt
+  (`clashes::to_run_before`): by an item deleted or renamed on Drive too, whose
+  `delete_local` or `rename_local` has not run yet, or by a folder Drive has under another
+  name, whose `rename_remote` has not run yet. Two files that swap their names do not wait
+  for each other, and one becomes a conflict copy.
+- **It is retried when its name was held by a file that is gone from the disk**
+  (`clashes::settle_clashes`), for the deletion or the rename of that file to be reported.
+  If its deletion is already queued, the row is set apart like that of a replaced item.
 
 The version from Drive of an [edit conflict](#conflicts) keeps the row: the local version,
 which the daemon renames itself, does not take it along and is a new file.

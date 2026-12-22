@@ -17,7 +17,8 @@ use crate::state::items::{ItemId, ItemKind, ItemState, SyncItem, row_to_item};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, OpId, Operation};
 
-const ITEM: &str = "SELECT id, mapping_id, relative_path, kind, remote_id, size, md5, local_inode,
+pub(super) const ITEM: &str =
+    "SELECT id, mapping_id, relative_path, kind, remote_id, size, md5, local_inode,
                            last_synced_at, state, trashed_at FROM sync_item";
 
 /// A path no synced item can have, for the row of an item that has none any more.

@@ -324,11 +324,37 @@ fn uploaded_fingerprint(remote: RemoteFile, size: i64, md5: String) -> (i64, Str
 /// An upload waits for the download of the same file: it would replace on Drive a version
 /// not seen here yet, which the download compares with the local one (see [`place`]).
 ///
+/// An item renamed on Drive waits for its new name to be free (see
+/// [`clashes::to_run_before`]), without counting an attempt.
+///
 /// What was given up is not waited for, nor what is in `stalled`.
 async fn next_op(db: &Db, now: i64, stalled: &[OpId]) -> Result<Option<PendingOperation>> {
     let conn = db.connection();
-    // The cap lets an operation go soon after the one it waits for is cancelled.
-    let wait_for = |other: &PendingOperation| other.next_attempt_at.min(now + MAX_BACKOFF_SECS);
+    while let Some(op) = next_candidate(db, now, stalled).await? {
+        if op.op != Operation::RenameLocal {
+            return Ok(Some(op));
+        }
+        let Some(other) = clashes::to_run_before(conn, &op, MAX_ATTEMPTS, stalled).await? else {
+            return Ok(Some(op));
+        };
+        // The local event of what frees the name is looked up by that name: it has to be
+        // handled before another item takes it.
+        let seen_within = 1 + RENAME_SEEN_WITHIN.as_secs() as i64;
+        let later = wait_for(&other, now).max(now) + seen_within;
+        ops::postpone(conn, op.id, later).await?;
+    }
+    Ok(None)
+}
+
+/// When to look again at what waits for `other`. The cap lets it go soon after `other` is
+/// cancelled.
+fn wait_for(other: &PendingOperation, now: i64) -> i64 {
+    other.next_attempt_at.min(now + MAX_BACKOFF_SECS)
+}
+
+/// [`next_op`], a rename made on Drive not having been checked for its new name.
+async fn next_candidate(db: &Db, now: i64, stalled: &[OpId]) -> Result<Option<PendingOperation>> {
+    let conn = db.connection();
     while let Some(op) = ops::next_due(conn, now).await? {
         let rename = match ops::remote_rename_before(conn, op.id, MAX_ATTEMPTS, stalled).await? {
             None => ops::local_rename_into(conn, op.id, MAX_ATTEMPTS).await?,
@@ -338,7 +364,7 @@ async fn next_op(db: &Db, now: i64, stalled: &[OpId]) -> Result<Option<PendingOp
             None => {}
             Some(rename) if rename.next_attempt_at <= now => return Ok(Some(rename)),
             Some(rename) => {
-                ops::postpone(conn, op.id, wait_for(&rename)).await?;
+                ops::postpone(conn, op.id, wait_for(&rename, now)).await?;
                 continue;
             }
         }
@@ -349,7 +375,7 @@ async fn next_op(db: &Db, now: i64, stalled: &[OpId]) -> Result<Option<PendingOp
             if download.next_attempt_at <= now {
                 return Ok(Some(download));
             }
-            ops::postpone(conn, op.id, wait_for(&download)).await?;
+            ops::postpone(conn, op.id, wait_for(&download, now)).await?;
             continue;
         }
         if op.op != Operation::DeleteLocal {
@@ -365,14 +391,14 @@ async fn next_op(db: &Db, now: i64, stalled: &[OpId]) -> Result<Option<PendingOp
             None => (op, item.relative_path),
             Some((folder, path)) if folder.next_attempt_at <= now => (folder, path),
             Some((folder, _)) => {
-                ops::postpone(conn, op.id, wait_for(&folder)).await?;
+                ops::postpone(conn, op.id, wait_for(&folder, now)).await?;
                 continue;
             }
         };
         match ops::local_rename_below(conn, item.mapping_id, &path, MAX_ATTEMPTS).await? {
             None => return Ok(Some(op)),
             Some(rename) if rename.next_attempt_at <= now => return Ok(Some(rename)),
-            Some(rename) => ops::postpone(conn, op.id, wait_for(&rename)).await?,
+            Some(rename) => ops::postpone(conn, op.id, wait_for(&rename, now)).await?,
         }
     }
     Ok(None)
@@ -754,7 +780,7 @@ async fn execute(
         Operation::RenameLocal => {
             let payload: ops::RenamePayload = ops::decode_payload(&op.payload)?;
             ops::drop_older(db.connection(), op).await?;
-            let new_rel = path_on_disk(db, payload).await?;
+            let new_rel = clashes::path_on_disk(db.connection(), payload).await?;
             if renames::stays_out(db.connection(), &item, &new_rel, unix_now()).await? {
                 return Ok(());
             }
@@ -915,22 +941,6 @@ async fn is_folder_missing(
         }
     }
     Ok(false)
-}
-
-/// Where an item renamed on Drive goes: into the folder that is there on Drive, wherever a
-/// rename made since on either side has put it.
-async fn path_on_disk(db: &Db, renamed: ops::RenamePayload) -> Result<String> {
-    let path = renamed.new_relative_path;
-    let Some(folder_id) = renamed.folder_id else {
-        return Ok(path);
-    };
-    let folder = items::get_by_remote_id(db.connection(), &folder_id).await?;
-    Ok(
-        match folder.filter(|folder| !renames::is_replaced(folder)) {
-            Some(folder) => format!("{}/{}", folder.relative_path, split_parent(&path).1),
-            None => path,
-        },
-    )
 }
 
 /// Rename `item`, with everything in it, to `new_rel` on disk.
@@ -1645,6 +1655,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiting_for_a_name_to_be_free_is_no_attempt() {
+        let q = Queue::new().await;
+        let deletion = q.push("b", Operation::DeleteLocal, 9).await;
+        q.push("a", Operation::Upload, 99).await;
+        let conn = q.db.connection();
+        let item = items::get_by_relative_path(conn, q.mapping_id, "a");
+        let id = item.await.unwrap().unwrap().id;
+        let payload = r#"{"new_relative_path": "b"}"#;
+        let rename = ops::enqueue(conn, id, Operation::RenameLocal, Some(payload), 1);
+        let rename = rename.await.unwrap();
+
+        assert_eq!(q.next(1).await, None);
+        assert_eq!(q.next(9).await, Some(deletion));
+        ops::delete(conn, deletion).await.unwrap();
+        // The local event of the deletion has the time to be handled.
+        assert_eq!(q.next(10).await, None);
+        let due = next_op(&q.db, 11, &[]).await.unwrap().unwrap();
+        assert_eq!((due.id, due.attempts), (rename, 0));
+    }
+
+    #[tokio::test]
     async fn a_folder_is_deleted_before_what_it_contains() {
         let q = Queue::new().await;
         q.push("d/sub/a.txt", Operation::DeleteLocal, 1).await;
@@ -2132,7 +2163,12 @@ mod tests {
                 new_relative_path: "d/a.txt".to_owned(),
                 folder_id: folder_id.map(str::to_owned),
             };
-            assert_eq!(path_on_disk(&q.db, payload).await.unwrap(), expected);
+            assert_eq!(
+                clashes::path_on_disk(q.db.connection(), payload)
+                    .await
+                    .unwrap(),
+                expected
+            );
         }
     }
 
