@@ -558,11 +558,9 @@ enum ResumableStep {
 async fn json_or_err(resp: reqwest::Response) -> Result<Value> {
     let status = resp.status();
     if status.is_success() {
-        let v = resp
-            .json::<Value>()
-            .await
-            .map_err(|e| Error::Drive(format!("response is not valid JSON: {e}")))?;
-        return Ok(v);
+        let body = resp.bytes().await.map_err(map_reqwest)?;
+        return serde_json::from_slice(&body)
+            .map_err(|e| Error::Drive(format!("response is not valid JSON: {e}")));
     }
     let body = resp.text().await.unwrap_or_default();
     Err(http_error(status, body))
@@ -571,10 +569,7 @@ async fn json_or_err(resp: reqwest::Response) -> Result<Value> {
 async fn bytes_or_err(resp: reqwest::Response) -> Result<Vec<u8>> {
     let status = resp.status();
     if status.is_success() {
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| Error::Drive(format!("body bytes: {e}")))?;
+        let bytes = resp.bytes().await.map_err(map_reqwest)?;
         return Ok(bytes.to_vec());
     }
     let body = resp.text().await.unwrap_or_default();
@@ -702,6 +697,33 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "but not stall: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_cut_in_the_middle_of_an_answer_is_tried_again() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            // Each of the two requests is cut once.
+            for body in ["{\"id\"", "{\"id\":1}", "{\"id\"", "{\"id\":1}"] {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = conn.read(&mut request).await.unwrap();
+                let head = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 8\r\n\r\n";
+                conn.write_all(format!("{head}{body}").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let http =
+            DriveHttp::with_bases(Arc::new(StaticToken::new("t")), base.clone(), base).unwrap();
+        assert_eq!(http.get_json("files/f1", &[]).await.unwrap()["id"], 1);
+        assert_eq!(
+            http.get_bytes("files/f1", &[]).await.unwrap(),
+            b"{\"id\":1}"
         );
     }
 
