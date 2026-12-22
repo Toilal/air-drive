@@ -62,7 +62,12 @@ pub async fn open_conflict(
     local_root: &Path,
     unix_now: i64,
 ) -> Result<PathBuf> {
-    let conflict_local = conflict_path_for(canonical_local, unix_now);
+    let mut named_at = unix_now;
+    let mut conflict_local = conflict_path_for(canonical_local, named_at);
+    while is_there(&conflict_local) {
+        named_at += 1;
+        conflict_local = conflict_path_for(canonical_local, named_at);
+    }
     if canonical_local.exists() {
         std::fs::rename(canonical_local, &conflict_local).map_err(|e| {
             Error::Mapping(format!(
@@ -218,6 +223,22 @@ mod tests {
         let canonical = Path::new("/x/.env");
         let got = conflict_path_for(canonical, TS_FIXED);
         assert_eq!(got.to_string_lossy(), format!("/x/.env.conflict-{TS_STR}"));
+    }
+
+    #[tokio::test]
+    async fn a_second_conflict_in_the_same_second_keeps_the_first_copy() {
+        let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let canonical = root.join("doc.txt");
+        for content in ["first", "second"] {
+            std::fs::write(&canonical, content).unwrap();
+            let copy = open_conflict(&db, item, &canonical, "doc.txt", &root, TS_FIXED)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(copy).unwrap(), content);
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
     }
 
     #[test]
