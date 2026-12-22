@@ -22,6 +22,11 @@ pub const PARKED_FOREVER: i64 = 32_503_680_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OpId(pub i64);
 
+/// Operations as a JSON array, for `json_each`.
+fn ids_sql(ops: &[OpId]) -> String {
+    serde_json::json!(ops.iter().map(|op| op.0).collect::<Vec<_>>()).to_string()
+}
+
 /// One of the atomic operations the dispatcher can request from the `SyncEngine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Operation {
@@ -430,7 +435,7 @@ pub async fn remote_rename_before(
     max_attempts: i64,
     stalled: &[OpId],
 ) -> Result<Option<PendingOperation>> {
-    let stalled = serde_json::json!(stalled.iter().map(|op| op.0).collect::<Vec<_>>()).to_string();
+    let stalled = ids_sql(stalled);
     conn.call(move |c| {
         Ok(c.query_row(
             "SELECT o.id, o.sync_item_id, o.op, o.payload, o.attempts, o.next_attempt_at,
@@ -499,21 +504,24 @@ pub async fn local_rename_into(
 }
 
 /// The first pending `Download` of an item, among those tried fewer than `max_attempts`
-/// times.
+/// times, `stalled` left out.
 pub async fn download_of(
     conn: &Connection,
     item: ItemId,
     max_attempts: i64,
+    stalled: &[OpId],
 ) -> Result<Option<PendingOperation>> {
+    let stalled = ids_sql(stalled);
     conn.call(move |c| {
         Ok(c.query_row(
             "SELECT id, sync_item_id, op, payload, attempts, next_attempt_at,
                     last_error, enqueued_at
              FROM pending_operation
              WHERE sync_item_id = ?1 AND op = ?2 AND attempts < ?3
+               AND id NOT IN (SELECT value FROM json_each(?4))
              ORDER BY next_attempt_at ASC, id ASC
              LIMIT 1",
-            params![item.0, Operation::Download.as_sql(), max_attempts],
+            params![item.0, Operation::Download.as_sql(), max_attempts, stalled],
             row_to_pending,
         )
         .optional()?)

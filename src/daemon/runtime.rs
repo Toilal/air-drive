@@ -322,7 +322,7 @@ fn uploaded_fingerprint(remote: RemoteFile, size: i64, md5: String) -> (i64, Str
 /// An upload waits for the download of the same file: it would replace on Drive a version
 /// not seen here yet, which the download compares with the local one (see [`place`]).
 ///
-/// What was given up is not waited for, nor are the renames of `stalled`.
+/// What was given up is not waited for, nor what is in `stalled`.
 async fn next_op(db: &Db, now: i64, stalled: &[OpId]) -> Result<Option<PendingOperation>> {
     let conn = db.connection();
     // The cap lets an operation go soon after the one it waits for is cancelled.
@@ -341,7 +341,8 @@ async fn next_op(db: &Db, now: i64, stalled: &[OpId]) -> Result<Option<PendingOp
             }
         }
         if op.op == Operation::Upload
-            && let Some(download) = ops::download_of(conn, op.sync_item_id, MAX_ATTEMPTS).await?
+            && let Some(download) =
+                ops::download_of(conn, op.sync_item_id, MAX_ATTEMPTS, stalled).await?
         {
             if download.next_attempt_at <= now {
                 return Ok(Some(download));
@@ -1538,6 +1539,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_edit_is_sent_although_drive_keeps_failing_on_the_download_of_the_file() {
+        let d = Dispatch::new(200, |target: &str| match target {
+            "content" => Err(Error::DriveHttp {
+                status: 500,
+                body: "backend error".into(),
+            }),
+            _ => Ok(()),
+        })
+        .await;
+        let download = d.push("a.txt", Operation::Download).await;
+        let payload = ops::encode_payload(&ops::DownloadPayload {
+            remote_id: "content".to_owned(),
+            size: 0,
+            md5: String::new(),
+        });
+        d.set("payload", payload).await;
+        let item = d.queued().await[0].sync_item_id;
+        let conn = d.q.db.connection();
+        let upload = ops::enqueue(conn, item, Operation::Upload, None, 1)
+            .await
+            .unwrap();
+        d.run_until(async || {
+            let sent = d.queued().await.iter().all(|op| op.id != upload);
+            if !sent {
+                d.set("next_attempt_at", 1).await;
+            }
+            sent
+        })
+        .await;
+        assert!(d.engine.calls() > MAX_ATTEMPTS as usize);
+        let left = &d.queued().await[0];
+        assert_eq!((left.id, left.attempts), (download, 0));
+    }
+
+    #[tokio::test]
     async fn an_operation_with_nothing_to_send_does_not_tell_that_drive_is_back() {
         let d = Dispatch::new(503, unreachable).await;
         let conn = d.q.db.connection();
@@ -1842,6 +1878,12 @@ mod tests {
         assert_eq!(q.next(2).await, Some(other));
         ops::delete(conn, other).await.unwrap();
         assert_eq!(q.next(5).await, Some(download));
+
+        ops::postpone(conn, download, 9).await.unwrap();
+        ops::postpone(conn, upload, 5).await.unwrap();
+        assert_eq!(q.next_without(&[other], 5).await, None);
+        ops::postpone(conn, upload, 5).await.unwrap();
+        assert_eq!(q.next_without(&[download], 5).await, Some(upload));
 
         for _ in 0..MAX_ATTEMPTS {
             ops::mark_attempt(conn, download, None, PARKED_FOREVER)

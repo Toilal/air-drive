@@ -187,7 +187,8 @@ that an edit saved just after is sent.
 
 An `upload` waits for a `download` queued for the same file (`runtime::next_op`): sent
 first, the edit would replace on Drive a version not seen here yet. A download given up
-after `MAX_ATTEMPTS` holds nothing.
+after `MAX_ATTEMPTS` holds nothing, nor does one that failed 10 times with a transient error
+while Drive was reachable.
 
 `delete_remote` (and the directory variant) is addressed **by Drive id**, not by
 path: the engine PATCHes `trashed=true` or issues a `files.delete`, depending on
