@@ -35,7 +35,7 @@ use crate::state::Db;
 use crate::state::cursor;
 use crate::state::items::{self, ItemKind, ItemState, NewSyncItem};
 use crate::state::mapping::MappingId;
-use crate::state::ops;
+use crate::state::ops::{self, Operation};
 use crate::state::renames;
 use crate::state::unix_now;
 use crate::watch::{LocalKind, WatchEvent, classify_local};
@@ -513,6 +513,11 @@ pub async fn startup_local_scan(
             || local_file_paths.contains(item.relative_path.as_str())
             || is_ignored(&ignore, &item.relative_path)
         {
+            continue;
+        }
+        if ops::is_queued(db.connection(), item.id, Operation::Download).await? {
+            // It is about to be written. The daemon may have set the local version aside
+            // itself, for a conflict that is still open.
             continue;
         }
         continuous::apply_local(

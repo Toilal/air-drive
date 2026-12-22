@@ -5385,6 +5385,53 @@ async fn us2_22_file_deleted_while_stopped_with_its_download_queued_comes_back()
     s.takes_the_version_from_drive().await;
 }
 
+/// Only the file that waits: the rest of its folder is deleted.
+#[tokio::test]
+async fn us2_22_folder_deleted_while_stopped_with_a_download_queued_keeps_that_file() {
+    let mut s = Synced::start_held(&["d/", "d/a.txt", "d/b.txt"], Held::Paused).await;
+    s.edit_on_drive("d/a.txt", b"theirs");
+    s.wait_downloads(1, 0).await;
+    s.stop().await;
+    std::fs::remove_dir_all(s.local("d")).unwrap();
+    s.run().await;
+    s.converges(&[("d", "d", FOLDER), ("d/a.txt", "d/a.txt", Some(b"theirs"))])
+        .await;
+}
+
+/// The local version is in the copy, and the one from Drive is not there yet.
+#[tokio::test]
+async fn us2_22_conflict_opened_before_a_stop_is_still_open() {
+    let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    let copy = s.open_conflict("a.txt").await;
+    s.stop().await;
+    s.run().await;
+    s.nothing_waits().await;
+    assert_eq!(s.conflicts(), [("a.txt".to_owned(), copy)]);
+    s.keeps_both_edits("a.txt").await;
+}
+
+#[tokio::test]
+async fn us2_22_conflict_is_closed_when_one_of_its_files_is_deleted_while_stopped() {
+    for original in [false, true] {
+        let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
+        let copy = s.open_conflict("a.txt").await;
+        s.release(Held::Paused);
+        s.nothing_waits().await;
+        s.uploads = s.mock.upload_count().await;
+        s.stop().await;
+        let deleted = if original { "a.txt" } else { &copy };
+        std::fs::remove_file(s.local(deleted)).unwrap();
+        s.run().await;
+        s.wait_conflicts(&[]).await;
+        s.converges(&[if original {
+            (&copy, "new", Some(b"mine"))
+        } else {
+            ("a.txt", "a.txt", Some(b"theirs"))
+        }])
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn us2_22_files_deleted_for_good_on_drive_and_changed_here_while_stopped_are_gone() {
     let mut s = Synced::stopped(&["changed.txt", "gone.txt", "kept.txt"]).await;

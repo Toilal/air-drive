@@ -653,7 +653,9 @@ made while it was stopped is recovered at the next start, from both sides:
   change is queued, and waits as long as [Drive is unreachable](#failure-handling-and-back-off).
   What changed on Drive too is found by the operations, which look at the version it has
   just before they [replace](#from-events-to-operations) or
-  [delete](#a-new-version-on-drive-of-what-is-deleted-locally) it.
+  [delete](#a-new-version-on-drive-of-what-is-deleted-locally) it. A missing file whose
+  `download` is queued is not taken for deleted: it is about to be written, and the local
+  version may have been set aside for a [conflict](#conflicts).
 
 ## Safety net
 
