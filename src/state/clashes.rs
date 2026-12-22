@@ -251,6 +251,10 @@ pub async fn settle_clashes(
     conn.call(move |c| {
         let tx = c.transaction()?;
         for row in subtree(&tx, item.mapping_id, &item.relative_path)? {
+            // It leaves with a folder of `item` that was settled just before.
+            if item_at(&tx, row.mapping_id, &row.relative_path)?.is_none() {
+                continue;
+            }
             let Some(there) = clash_of(&tx, &item, &to, &row)? else {
                 continue;
             };
@@ -396,6 +400,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn what_a_deleted_folder_contained_goes_with_it() {
+        let s = State::new(&["d/", "d/k/", "d/k/x", "e/", "e/k/", "e/k/x"]).await;
+        s.queue("d/k", Operation::DeleteRemote).await;
+        assert!(s.settle("d", "e", &["d/k", "d/k/x"], true).await);
+        assert_eq!(
+            s.rows().await,
+            [
+                "(replaced) = d/k/: delete_remote",
+                "d = d/: ",
+                "e = e/: ",
+                "e/k = e/k/: ",
+                "e/k/x = e/k/x: ",
+            ]
+        );
     }
 
     #[tokio::test]
