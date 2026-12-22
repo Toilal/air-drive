@@ -4651,7 +4651,6 @@ async fn us2_20_my_drive_is_synced_after_an_offline_start() {
     s.syncs_after_an_offline_start().await;
 }
 
-/// Earlier versions stored the alias.
 #[tokio::test]
 async fn us2_20_my_drive_mapped_by_its_alias_is_synced_after_an_offline_start() {
     let s = synced_my_drive_stopped().await;
