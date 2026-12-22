@@ -28,6 +28,7 @@ pub mod staging;
 
 use std::path::Path;
 
+use crate::engine::staging::FileState;
 use crate::error::Result;
 
 /// Metadata returned by the remote side after a write.
@@ -94,10 +95,21 @@ pub trait SyncEngine: Send + Sync + 'static {
     /// `.air-drive-partial/` rather than scattered through the tree where the
     /// orphan-sweep can't find them on the next start-up.
     ///
-    /// The caller creates the parent directory. When it is gone once the bytes are
-    /// there, or when `local` was there at the start and is gone, the implementation
-    /// MUST write nothing and fail: they were renamed or deleted meanwhile.
-    async fn download(&self, remote_id: &str, local: &Path, local_root: &Path) -> Result<()>;
+    /// The caller creates the parent directory, and gives in `replaces` the state of the
+    /// file it accepts to lose at `local`, `None` when nothing is there. When the
+    /// directory is gone once the bytes are there, or when `local` is not in that state
+    /// any more, the implementation MUST write nothing and fail: they were edited,
+    /// renamed or deleted meanwhile.
+    ///
+    /// Returns the size and hex md5 of the bytes written. A read of `local` would take an
+    /// edit made since for the version from Drive.
+    async fn download(
+        &self,
+        remote_id: &str,
+        local: &Path,
+        local_root: &Path,
+        replaces: Option<FileState>,
+    ) -> Result<(i64, String)>;
 
     /// Move and/or rename a remote file (no re-upload on rename).
     async fn move_remote(&self, remote_id: &str, new_parent_id: &str, new_name: &str)

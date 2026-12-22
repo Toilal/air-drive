@@ -44,7 +44,7 @@ use tokio::process::Command;
 use crate::config::RemoteDeleteMode;
 use crate::drive::auth::{RcloneToken, TokenProvider};
 use crate::drive::http::DriveHttp;
-use crate::engine::staging;
+use crate::engine::staging::{self, FileState};
 use crate::engine::{BulkDownload, BulkUpload, RemoteFile, SyncEngine};
 use crate::error::{Error, Result};
 
@@ -367,7 +367,13 @@ impl SyncEngine for RcloneEngine {
         crate::engine::http::parse_remote_file(&file)
     }
 
-    async fn download(&self, remote_id: &str, local: &Path, local_root: &Path) -> Result<()> {
+    async fn download(
+        &self,
+        remote_id: &str,
+        local: &Path,
+        local_root: &Path,
+        replaces: Option<FileState>,
+    ) -> Result<(i64, String)> {
         let op_id = format!(
             "{remote_id}-{}",
             local.file_name().and_then(|s| s.to_str()).unwrap_or("dest")
@@ -380,7 +386,6 @@ impl SyncEngine for RcloneEngine {
             local_root
         };
         let staging_path = staging::stage_path(staging_root, &op_id)?;
-        let replaces = staging::is_there(local);
 
         // Look up name + parent so we can address the file the way rclone wants
         // it (`<remote>:<path>` with `--drive-root-folder-id <folder>`). One
@@ -421,7 +426,7 @@ impl SyncEngine for RcloneEngine {
             staging::discard(&staging_path)?;
             return Err(e);
         }
-        staging::promote(&staging_path, local, replaces)
+        staging::promote(&staging_path, local, replaces).await
     }
 
     async fn move_remote(
