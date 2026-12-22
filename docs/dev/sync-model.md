@@ -649,13 +649,14 @@ made while it was stopped is recovered at the next start, from both sides:
   It reuses the continuous pipeline's three-way conflict + echo handling and does
   **not** touch the change cursor. It runs on every **restart** (when a change
   cursor already exists); it is skipped on the first sync, where the initial
-  reconciliation has just converged everything. The scan asks Drive nothing: every
-  change is queued, and waits as long as [Drive is unreachable](#failure-handling-and-back-off).
+  reconciliation has just converged everything. The scan asks Drive nothing: what
+  it finds is queued, and waits as long as [Drive is unreachable](#failure-handling-and-back-off).
   What changed on Drive too is found by the operations, which look at the version it has
   just before they [replace](#from-events-to-operations) or
   [delete](#a-new-version-on-drive-of-what-is-deleted-locally) it. A missing file whose
   `download` is queued is not taken for deleted: it is about to be written, and the local
-  version may have been set aside for a [conflict](#conflicts).
+  version may have been set aside for a [conflict](#conflicts). The scan looks for missing
+  files only: a folder deleted while the daemon was stopped stays on Drive, empty.
 
 ## Safety net
 
