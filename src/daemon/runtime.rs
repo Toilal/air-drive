@@ -113,8 +113,8 @@ pub async fn run(
             }
         }
         // Pause only on a TERMINAL block (`auth` → re-link, `remote` → folder
-        // gone, `mapping` → local path gone): those need user action, and the
-        // dispatcher can't make progress past them. A recoverable `transient`
+        // gone, `mapping` → synced folder empty, lifted by `start` before the
+        // dispatcher runs): it can't make progress past them. A recoverable `transient`
         // block (Drive couldn't be reached) must NOT pause the dispatcher:
         // some ops don't need Drive, and one of the others finds out whether it
         // is back. Sleeping with a timeout keeps the cancel token responsive.

@@ -171,9 +171,8 @@ pub async fn clear_blocked(conn: &Connection) -> Result<()> {
 }
 
 /// Clear the block flag ONLY if it is the recoverable [`BlockedKind::Transient`]
-/// kind — the signal that Drive was briefly unreachable. Terminal kinds
-/// (`auth`, `remote`, `mapping`) need explicit user action and are left in
-/// place. Called by the poller and dispatcher when Drive answers: the operations that
+/// kind — the signal that Drive was briefly unreachable. The other kinds do not
+/// depend on Drive answering and are left in place. Called by the poller and dispatcher when Drive answers: the operations that
 /// waited for it are due at `now`, in the same transaction. Returns `true` if a transient
 /// block was actually cleared, so the caller can log the recovery exactly once.
 pub async fn clear_if_transient(conn: &Connection, now: i64) -> Result<bool> {
