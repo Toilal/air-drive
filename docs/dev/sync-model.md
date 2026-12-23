@@ -801,7 +801,8 @@ both sides:
   [delete](#a-new-version-on-drive-of-what-is-deleted-locally) it. A missing file whose
   `download` is queued is not taken for deleted: it is about to be written, and the local
   version may have been set aside for a [conflict](#conflicts). The scan looks for missing
-  files only: a folder deleted while the daemon was stopped stays on Drive, empty.
+  files only: a folder deleted while the daemon was stopped, or during the initial
+  reconciliation, stays on Drive, empty.
 
 ## Safety net
 
