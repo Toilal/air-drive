@@ -254,28 +254,35 @@ impl RcloneEngine {
         Ok(())
     }
 
-    /// Write a newline-delimited `--files-from` list under the local staging dir
+    /// Write a `--files-from-raw` list, one path per line, under the local staging dir
     /// and return its path. The caller is responsible for discarding it.
-    fn write_files_from(local_root: &Path, rel_paths: &[&str]) -> Result<PathBuf> {
+    ///
+    /// A path that holds a line break cannot be in it and is left out. `None` when no path
+    /// is left.
+    fn write_files_from(local_root: &Path, rel_paths: &[&str]) -> Result<Option<PathBuf>> {
+        let mut listed = rel_paths.to_vec();
+        listed.retain(|path| !path.contains(['\n', '\r']));
+        if listed.is_empty() {
+            return Ok(None);
+        }
         let path = staging::stage_path(local_root, "bulk-files-from.txt")?;
-        let body = rel_paths.join("\n");
-        std::fs::write(&path, body)?;
-        Ok(path)
+        std::fs::write(&path, listed.join("\n"))?;
+        Ok(Some(path))
     }
 
     /// Append the bootstrap-bulk flags shared by both directions: the
-    /// `--files-from` set, bounded parallelism, and streamed one-line progress
+    /// `--files-from-raw` set, bounded parallelism, and streamed one-line progress
     /// stats. The `copy` subcommand and the src/dst operands are added by the
     /// caller *before* this — rclone parses the first positional as the
     /// subcommand, so `copy` MUST come first. Empty directories are propagated by
     /// the reconciler's directory pass, not here, so `--create-empty-src-dirs`
     /// is intentionally omitted (it would risk duplicate Drive folders).
     fn add_bulk_flags(cmd: &mut Command, files_from: &Path) {
-        cmd.arg("--files-from")
+        cmd.arg("--files-from-raw")
             .arg(files_from)
             // Follow symlinks so a `[watch].symlinks = follow` tree uploads link
             // targets' bytes during the initial bulk copy. Harmless when the
-            // `--files-from` set contains no links (the `skip` default).
+            // `--files-from-raw` set contains no links (the `skip` default).
             .arg("--copy-links")
             .arg("--transfers")
             .arg("8")
@@ -513,7 +520,9 @@ impl SyncEngine for RcloneEngine {
         // rclone addresses Drive by path, so it needs only the relative paths;
         // the Drive ids carried by `items` are for the id-addressed HTTP engine.
         let rel_paths: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
-        let files_from = Self::write_files_from(local_root, &rel_paths)?;
+        let Some(files_from) = Self::write_files_from(local_root, &rel_paths)? else {
+            return Ok(());
+        };
         let mut cmd = self.base_command().await?;
         // `copy` MUST be the first positional (rclone reads it as the
         // subcommand), then source → destination.
@@ -545,7 +554,9 @@ impl SyncEngine for RcloneEngine {
         // paths, so the per-file `remote_parent_id` is unused here (it serves
         // the id-addressed HTTP engine).
         let rel_paths: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
-        let files_from = Self::write_files_from(local_root, &rel_paths)?;
+        let Some(files_from) = Self::write_files_from(local_root, &rel_paths)? else {
+            return Ok(());
+        };
         let mut cmd = self.base_command().await?;
         // `copy` MUST be the first positional (rclone reads it as the
         // subcommand), then source → destination.
@@ -895,6 +906,104 @@ mod tests {
         assert_eq!(rf.id, "file-abc");
         assert_eq!(rf.size, 11);
         assert_eq!(rf.md5.as_deref(), Some("cafe"));
+    }
+
+    /// An engine whose rclone keeps its list of files in `<dir>/list`, then runs the real one,
+    /// if there is one, with `<dir>/drive` in the place of Drive.
+    fn engine_on_disk(dir: &Path) -> RcloneEngine {
+        let script = r#"#!/bin/sh
+            dir=${0%/*}
+            for arg; do
+                [ "$prev" = --files-from-raw ] && cp "$arg" "$dir/list"
+                prev=$arg
+            done
+            command -v rclone >/dev/null || exit 0
+            export RCLONE_CONFIG_AIRDRIVE_TYPE=alias
+            export RCLONE_CONFIG_AIRDRIVE_REMOTE="$dir/drive"
+            exec rclone "$@"
+        "#;
+        let path = dir.join("rclone.sh");
+        // Written by another process: a file this one has open for writing, or a child it is
+        // forking meanwhile, cannot be run.
+        let written = std::process::Command::new("sh")
+            .args(["-c", r#"printf %s "$1" > "$2" && chmod +x "$2""#, "sh"])
+            .arg(script)
+            .arg(&path)
+            .status();
+        assert!(written.unwrap().success());
+        let binary = RcloneBinary {
+            path,
+            ..dummy_binary()
+        };
+        let (token, mode) = (Arc::new(StaticToken::new("t")), RemoteDeleteMode::Trash);
+        let root = dir.join("local");
+        RcloneEngine::new(binary, token, None, None, root, test_http(), mode)
+    }
+
+    #[tokio::test]
+    async fn a_bulk_transfer_takes_each_name_as_it_is() {
+        let listed = [
+            "#todo.txt",
+            ";a.txt",
+            " before",
+            "after ",
+            "[a]*{b}?.txt",
+            "docs/#b.txt",
+            "docs/ c ",
+        ];
+        let left_out = ["line\nbreak.txt", "docs/return\r"];
+        let has_rclone = std::process::Command::new("rclone")
+            .arg("version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !has_rclone {
+            eprintln!("rclone is not installed: only the list it gets is checked");
+        }
+        for is_upload in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (local, drive) = (tmp.path().join("local"), tmp.path().join("drive"));
+            let (from, to) = match is_upload {
+                true => (&local, &drive),
+                false => (&drive, &local),
+            };
+            for side in [from, to] {
+                std::fs::create_dir_all(side.join("docs")).unwrap();
+            }
+            let engine = engine_on_disk(tmp.path());
+            let transfer = async |paths: &[&str]| {
+                if is_upload {
+                    let items = paths.iter().map(|path| BulkUpload {
+                        rel_path: (*path).to_owned(),
+                        remote_parent_id: String::new(),
+                        name: String::new(),
+                    });
+                    let items: Vec<_> = items.collect();
+                    engine.bulk_upload(&items, &local, "root").await.unwrap();
+                } else {
+                    let items = paths.iter().map(|path| BulkDownload {
+                        remote_id: String::new(),
+                        rel_path: (*path).to_owned(),
+                    });
+                    let items: Vec<_> = items.collect();
+                    engine.bulk_download(&items, "root", &local).await.unwrap();
+                }
+            };
+            for path in listed.iter().chain(&left_out) {
+                std::fs::write(from.join(path), path).unwrap();
+            }
+
+            transfer(&left_out).await;
+            assert!(!tmp.path().join("list").exists());
+            transfer(&[&listed[..], &left_out].concat()).await;
+            let list = std::fs::read_to_string(tmp.path().join("list")).unwrap();
+            assert_eq!(list.split('\n').collect::<Vec<_>>(), listed);
+            if has_rclone {
+                for path in listed {
+                    assert_eq!(std::fs::read_to_string(to.join(path)).unwrap(), path);
+                }
+                assert!(left_out.iter().all(|path| !to.join(path).exists()));
+            }
+        }
     }
 
     #[tokio::test]

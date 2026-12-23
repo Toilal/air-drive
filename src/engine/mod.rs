@@ -14,7 +14,7 @@
 //! dominant cost. They are not a "bisync the tree" call — the reconciler still owns all
 //! policy (what to sync, ignore patterns, conflicts, native-Doc shortcuts, state
 //! population); the engine only moves the bytes for the exact relative paths it is
-//! handed. `RcloneEngine` implements them as a single `rclone copy --files-from`;
+//! handed. `RcloneEngine` implements them as a single `rclone copy --files-from-raw`;
 //! `HttpEngine` as a per-file loop over the same list.
 //!
 //! Implementations: [`rclone::RcloneEngine`] (production) and [`http::HttpEngine`] (the
@@ -67,7 +67,7 @@ pub enum Deleted {
 /// One file to fetch in a bootstrap [`SyncEngine::bulk_download`]. Carries both
 /// the Drive id (so an id-addressed engine like [`http::HttpEngine`] can fetch
 /// directly) and the path relative to the remote root (so a path-addressed
-/// engine like [`rclone::RcloneEngine`] can list it in a `--files-from`); each
+/// engine like [`rclone::RcloneEngine`] can list it in a `--files-from-raw`); each
 /// engine uses whichever field fits. Resolved by the reconciler from its remote
 /// walk, so no engine has to re-walk the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +157,9 @@ pub trait SyncEngine: Send + Sync + 'static {
     /// for path-addressed engines. Native Google Docs are excluded by the caller
     /// and MUST NOT be fetched here. An empty `items` is a no-op.
     ///
+    /// `Ok` does not tell that every file was moved: the implementation may leave some out,
+    /// and the caller MUST look at the disk before it takes one for synced.
+    ///
     /// This is a batched accelerator for [`crate::reconcile::initial`], never
     /// used by the continuous loop. Implementations SHOULD move the whole set in
     /// as few round-trips as possible and report progress to the `rclone`/engine
@@ -172,7 +175,8 @@ pub trait SyncEngine: Send + Sync + 'static {
     /// `remote_root_id`, creating intermediate remote folders as needed. An empty
     /// `items` is a no-op.
     ///
-    /// Counterpart of [`Self::bulk_download`]; same constraints and intent.
+    /// Counterpart of [`Self::bulk_download`]; same constraints and intent, Drive being what
+    /// the caller MUST look at.
     async fn bulk_upload(
         &self,
         items: &[BulkUpload],

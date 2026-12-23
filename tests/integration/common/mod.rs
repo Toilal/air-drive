@@ -100,6 +100,8 @@ pub struct DriveState {
     pub my_drive: Option<String>,
     pub updates: Updates,
     pub creations: Creations,
+    /// What each resumable upload that was opened is to create.
+    pub sessions: Vec<Value>,
     /// The status answered to a request for the metadata of these items.
     pub metadata_errors: HashMap<String, u16>,
     /// How long the metadata of these items takes to arrive.
@@ -158,6 +160,7 @@ impl DriveState {
             downloads: Downloads::default(),
             updates: Updates::default(),
             creations: Creations::default(),
+            sessions: Vec::new(),
             my_drive: None,
             metadata_errors: HashMap::new(),
             metadata_delays: HashMap::new(),
@@ -420,6 +423,20 @@ impl DriveMock {
         Mock::given(method("GET"))
             .and(path_regex(r"^/drive/v3/files/[^/]+$"))
             .respond_with(FileMetadataResponder(state.clone()))
+            .mount(&server)
+            .await;
+
+        // POST /upload/drive/v3/files?uploadType=resumable — opens the session that the
+        // content is sent to.
+        Mock::given(method("POST"))
+            .and(wm_path("/upload/drive/v3/files"))
+            .and(query_param("uploadType", "resumable"))
+            .respond_with(OpenSessionResponder(state.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path_regex(r"^/session/\d+$"))
+            .respond_with(SessionResponder(state.clone()))
             .mount(&server)
             .await;
 
@@ -743,8 +760,37 @@ impl Respond for MultipartUploadResponder {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let parsed = parse_multipart_related(content_type, &req.body);
-        let mut st = self.0.lock().unwrap();
         let (metadata, content) = parsed.unwrap_or_else(|| (json!({}), Vec::new()));
+        self.0.lock().unwrap().create(&metadata, content)
+    }
+}
+
+/// Takes the content of a new file whole, in a single request.
+struct OpenSessionResponder(Arc<Mutex<DriveState>>);
+impl Respond for OpenSessionResponder {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let mut st = self.0.lock().unwrap();
+        st.sessions.push(serde_json::from_slice(&req.body).unwrap());
+        let host = req.headers["host"].to_str().unwrap();
+        let session = format!("http://{host}/session/{}", st.sessions.len() - 1);
+        ResponseTemplate::new(200).insert_header("location", session)
+    }
+}
+
+struct SessionResponder(Arc<Mutex<DriveState>>);
+impl Respond for SessionResponder {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let session: usize = last_path_segment(req.url.path()).parse().unwrap();
+        let mut st = self.0.lock().unwrap();
+        let metadata = st.sessions[session].clone();
+        st.create(&metadata, req.body.clone())
+    }
+}
+
+impl DriveState {
+    /// The answer to the creation of a file.
+    fn create(&mut self, metadata: &Value, content: Vec<u8>) -> ResponseTemplate {
+        let st = self;
         let name = metadata
             .get("name")
             .and_then(Value::as_str)
@@ -1261,7 +1307,18 @@ impl DaemonProcess {
     /// the start-up scan is over, so a local change made from then on is an event.
     /// Also returns when the daemon exits, or never gets that far.
     pub async fn spawn(fx: &FsFixture, mock: &DriveMock, extra_args: &[&str]) -> Self {
-        let mut daemon = Self::launch(fx, mock, extra_args);
+        Self::launch(fx, mock, extra_args).ready(fx).await
+    }
+
+    /// [`spawn`](Self::spawn) with the rclone of the config instead of the in-process engine.
+    pub async fn spawn_with_rclone(fx: &FsFixture, mock: &DriveMock, extra_args: &[&str]) -> Self {
+        let mut cmd = air_drive_cmd(fx, mock);
+        cmd.env_remove("AIR_DRIVE_TEST_ENGINE");
+        Self::launch_cmd(cmd, fx, extra_args).ready(fx).await
+    }
+
+    async fn ready(self, fx: &FsFixture) -> Self {
+        let mut daemon = self;
         let socket = fx.config_dir.join("runtime/control.sock");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while !socket.exists()
@@ -1275,7 +1332,11 @@ impl DaemonProcess {
 
     /// [`spawn`](Self::spawn) without waiting for the daemon to be ready.
     pub fn launch(fx: &FsFixture, mock: &DriveMock, extra_args: &[&str]) -> Self {
-        let mut cmd: tokio::process::Command = air_drive_cmd(fx, mock).into();
+        Self::launch_cmd(air_drive_cmd(fx, mock), fx, extra_args)
+    }
+
+    fn launch_cmd(cmd: StdCommand, fx: &FsFixture, extra_args: &[&str]) -> Self {
+        let mut cmd: tokio::process::Command = cmd.into();
         // The daemon must enter the continuous loop for continuous-sync tests, so we
         // override the "exit after initial-sync" default that `air_drive_cmd`
         // sets for the simpler initial_sync suite.

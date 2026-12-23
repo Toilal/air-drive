@@ -543,7 +543,11 @@ their files for deleted. The pass:
 6. Moves the `local-only` and `remote-only` sets in **two batched transfers** via
    [`SyncEngine::bulk_upload`] / `bulk_download` (see
    [architecture](architecture.md#sync-engine)), then re-walks the remote once to
-   record the uploaded files' Drive ids in `sync_item`.
+   record the uploaded files' Drive ids in `sync_item`. A transfer that succeeds can have
+   left files out: rclone cannot be given a name that holds a line break. A download is
+   recorded as synced only when its file is on the disk, looked at before the uploads start;
+   otherwise it gets the row and the queued `download` of a new file of Drive. A local file that Drive still does not list
+   after a few tries is queued for `upload`.
 7. Captures a Drive `changes.getStartPageToken` baseline **last**, so the
    continuous loop only sees events that happened *after* the initial pass.
 

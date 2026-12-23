@@ -34,6 +34,7 @@ self-skip when the required env vars are missing.
 | `e13_local_delete_trashes_on_drive` | A local delete propagates to Drive as a **trash** (default policy): the file leaves the listing but stays recoverable with `trashed=true`, not permanently deleted. |
 | `e14_local_move_out_of_tree_trashes_on_drive` | Moving a file *out of the watched tree* (a lone inotify rename `From`, e.g. sending it to the desktop trash) propagates as a delete on Drive instead of being lost until the safety-net reconcile. |
 | `e16_generated_id_is_taken_once_by_a_resumable_upload` | A resumable upload takes an id from `files.generateIds`, and Drive answers `409` when it is sent again. Creates a single file, right in the parent folder. |
+| `e17_unusual_names_reach_the_other_side` | Names that start with `#`, `;` or a space, end with a space or hold a line break are synced both ways from the first sync on. |
 
 ## Required env vars
 

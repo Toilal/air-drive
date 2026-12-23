@@ -862,6 +862,113 @@ async fn us1_10_file_changed_on_one_side_since_an_interrupted_pass_is_no_conflic
 }
 
 // ---------------------------------------------------------------------------
+// files that the bulk transfer leaves out
+// ---------------------------------------------------------------------------
+
+/// Have `cmd` run with an rclone whose bulk transfers succeed and move nothing. A single file
+/// is read from the folder this returns, by its name.
+#[cfg(unix)]
+fn use_rclone_without_bulk(fx: &common::FsFixture) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let content = fx.config_dir.with_file_name("content");
+    std::fs::create_dir_all(&content).unwrap();
+    let rclone = fx.config_dir.with_file_name("rclone");
+    let script = format!(
+        "#!/bin/sh\n\
+         case \"$1\" in version) echo 'rclone v1.72.1'; exit;; esac\n\
+         case \"$3\" in copyto) cp \"{}/${{4#airdrive:}}\" \"$5\";; esac\n",
+        content.display()
+    );
+    std::fs::write(&rclone, script).unwrap();
+    std::fs::set_permissions(&rclone, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = format!("[rclone]\npath = \"{}\"\n", rclone.display());
+    std::fs::write(fx.config_dir.join("config.toml"), config).unwrap();
+    content
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn us1_11_files_left_out_of_the_bulk_transfer_reach_the_other_side() {
+    let names = ["a.txt", "line\nbreak.txt"];
+    // Whether the daemon stops right after the first sync.
+    for is_stopped in [false, true] {
+        let mock = DriveMock::start().await;
+        let root_id = mock.insert_folder(None, "Sync");
+        let theirs = mock.insert_folder(Some(&root_id), "theirs");
+        let ids = names.map(|name| mock.insert_file(Some(&theirs), name, b"theirs"));
+        let fx = fs_fixture();
+        seed(&fx, &root_id);
+        let content = use_rclone_without_bulk(&fx);
+        for name in names {
+            std::fs::write(content.join(name), b"theirs").unwrap();
+            fx.populate_local(&[(&format!("mine/{name}"), b"mine" as &[u8])]);
+        }
+
+        if is_stopped {
+            let mut cmd = air_drive_cmd(&fx, &mock);
+            cmd.env_remove("AIR_DRIVE_TEST_ENGINE").arg("start");
+            let (code, _o, stderr) = run(cmd);
+            assert_eq!(code, 0, "{stderr}");
+            assert_eq!(fx.walk_local().len(), 2);
+            assert_eq!(on_drive(&mock, &root_id).len(), 2);
+        }
+        let mut expected: Vec<(String, Vec<u8>)> = Vec::new();
+        for (dir, content) in [("mine", b"mine" as &[u8]), ("theirs", b"theirs")] {
+            expected.extend(names.map(|name| (format!("{dir}/{name}"), content.to_vec())));
+        }
+        let args = ["--remote-poll-interval", "10"];
+        for _ in 0..2 {
+            let daemon = common::DaemonProcess::spawn_with_rclone(&fx, &mock, &args).await;
+            let settled = common::wait_until(T_SETTLED, || async {
+                let queued = with_state_db(&fx, |c| {
+                    let count = "SELECT COUNT(*) FROM pending_operation";
+                    c.query_row(count, [], |r| r.get::<_, i64>(0)).unwrap()
+                });
+                queued == 0 && fx.walk_local() == expected && on_drive(&mock, &root_id) == expected
+            });
+            let settled = settled.await;
+            daemon.shutdown().await;
+            let (here, there) = (fx.walk_local(), on_drive(&mock, &root_id));
+            assert!(settled, "{is_stopped} {here:?} {there:?}");
+        }
+        assert_eq!(conflicts(&fx), []);
+        let st = mock.state.lock().unwrap();
+        assert!(ids.iter().all(|id| !st.files[id].trashed));
+    }
+}
+
+#[tokio::test]
+async fn us1_11_file_deleted_here_during_the_uploads_was_downloaded() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let id = mock.insert_file(Some(&root_id), "theirs.txt", b"theirs");
+    mock.state.lock().unwrap().creations.delay = std::time::Duration::from_secs(3);
+    let fx = fs_fixture();
+    fx.populate_local(&[("mine.txt", b"mine" as &[u8])]);
+    seed(&fx, &root_id);
+
+    let first = common::DaemonProcess::launch(&fx, &mock, &[]);
+    let is_uploading =
+        common::wait_until(T_SETTLED, || async { mock.upload_count().await > 0 }).await;
+    std::fs::remove_file(fx.local_dir.join("theirs.txt")).unwrap();
+    let is_over = common::wait_until(T_SETTLED, || async {
+        fx.config_dir.join("runtime/control.sock").exists()
+    });
+    let is_over = is_over.await;
+    first.shutdown().await;
+    assert!(is_uploading && is_over);
+
+    let second = daemon(&fx, &mock).await;
+    let is_deleted = common::wait_until(T_SETTLED, || async {
+        mock.state.lock().unwrap().files[&id].trashed
+    });
+    let is_deleted = is_deleted.await;
+    second.shutdown().await;
+    assert!(is_deleted);
+    assert_eq!(fx.walk_local(), [("mine.txt".to_owned(), b"mine".to_vec())]);
+}
+
+// ---------------------------------------------------------------------------
 // Pre-seeding helpers (sync rusqlite — simpler than spinning up the async wrapper).
 // ---------------------------------------------------------------------------
 
