@@ -545,14 +545,16 @@ their files for deleted. The pass:
    files appear as the sync goes. The engine writes to `.air-drive-partial/first-sync/`, never
    to the synced folder, which can change at any time. After a batch, each file:
    - is moved to its path when nothing is there, and recorded with the size and md5 of what was
-     received;
+     received. A folder of another filesystem is reached by a copy, made in a
+     `.air-drive-partial/` next to the file and then renamed;
    - otherwise gets the row and the queued `download` of a new file of Drive. A file created
      there meanwhile is compared with it once it is downloaded: linked when the content is the
      same, otherwise a [conflict](#conflicts), the one from Drive keeping the name. If it is gone
      by then, the one from Drive takes its place;
    - gets the same queued `download` when it was not received. A batch that fails without Drive
-     or the account being the cause does not stop the next ones. rclone writes a few characters otherwise in a name (a line break or
-     another control character, `／`, `‛`), and is not given such a name.
+     or the account being the cause does not stop the next ones. rclone writes a few characters
+     otherwise in a name (a line break or another control character, `／`, `‛`), and is not given
+     such a name.
 
    Files of the same name in the same place on Drive are queued for `download` from the start,
    as rclone would take either one.

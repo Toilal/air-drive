@@ -97,7 +97,7 @@ impl Downloads<'_> {
             return Ok(());
         }
         let local = self.local_root.join(path);
-        if let Err(error) = place(&received, &local) {
+        if let Err(error) = place(&received, &local).await {
             tracing::warn!(relative_path = %path, %error, "not put in place, queued");
             return self.queue(file).await;
         }
@@ -140,11 +140,11 @@ fn is_about_files(error: &Error) -> bool {
 }
 
 /// Its folder can have been deleted meanwhile.
-fn place(received: &Staged, local: &Path) -> Result<()> {
+async fn place(received: &Staged, local: &Path) -> Result<()> {
     if let Some(folder) = local.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    received.promote(local, None)
+    received.promote(local, None).await
 }
 
 fn batches<'a, 'f>(files: &'a [&'f RemoteEntry]) -> Vec<&'a [&'f RemoteEntry]> {

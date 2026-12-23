@@ -276,7 +276,8 @@ impl SyncEngine for HttpEngine {
             let replaces = FileState::read(&dest);
             self.download(&item.remote_id, local_root)
                 .await?
-                .promote(&dest, replaces)?;
+                .promote(&dest, replaces)
+                .await?;
         }
         Ok(())
     }
