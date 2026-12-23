@@ -2011,6 +2011,33 @@ async fn us1_17_folder_replaced_during_the_first_pass_deletes_nothing_on_drive()
     }
 }
 
+/// The row that the interrupted pass left is about the former version.
+#[tokio::test]
+async fn us1_17_file_edited_alike_on_both_sides_since_an_interrupted_pass_is_in_sync() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let id = mock.insert_file(Some(&root_id), "a", b"v0");
+    let fx = fs_fixture();
+    seed(&fx, &root_id);
+    start(&fx, &mock);
+    with_state_db(&fx, |c| {
+        c.execute("DELETE FROM drive_change_cursor", []).unwrap();
+    });
+    mock.state
+        .lock()
+        .unwrap()
+        .change(&id, |file| file.content = b"v1".to_vec());
+    fx.populate_local(&[("a", b"v1" as &[u8])]);
+
+    start(&fx, &mock);
+    assert_eq!(queued(&fx), 0);
+    let md5: String = with_state_db(&fx, |c| {
+        c.query_row("SELECT md5 FROM sync_item", [], |r| r.get(0))
+            .unwrap()
+    });
+    assert_eq!(md5, hex_md5(b"v1"));
+}
+
 #[tokio::test]
 async fn us1_17_interrupted_first_pass_starts_over_with_a_new_cursor() {
     let mock = DriveMock::start().await;

@@ -858,11 +858,14 @@ async fn record_synced_item(
     size: i64,
     md5: String,
 ) -> Result<()> {
-    // Idempotent on re-run of an interrupted initial pass — see `record_synced_dir`.
-    if items::get_by_relative_path(db.connection(), mapping_id, relative_path)
-        .await?
-        .is_some()
-    {
+    // An interrupted initial pass may have recorded the row with a former version.
+    let conn = db.connection();
+    if let Some(row) = items::get_by_relative_path(conn, mapping_id, relative_path).await? {
+        if row.remote_id == remote_id {
+            let (size, md5) = (Some(size), Some(md5.as_str()));
+            items::update_fingerprint(conn, row.id, size, md5, unix_now()).await?;
+            items::mark_synced_if_pending(conn, row.id).await?;
+        }
         return Ok(());
     }
     items::insert(
