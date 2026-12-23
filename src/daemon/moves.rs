@@ -99,7 +99,8 @@ async fn make_way(
         let conn = db.connection();
         return clashes::merge_into(conn, mapping_id, keeper, &path, unix_now()).await;
     }
-    conflict::move_aside(db, mapping_id, local_root, to, keeper).await
+    conflict::move_aside(db, mapping_id, local_root, to, keeper).await?;
+    Ok(())
 }
 
 async fn is_folder(path: &Path) -> Result<bool> {

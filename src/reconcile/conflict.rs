@@ -133,7 +133,7 @@ pub async fn open_conflict(
 /// Keep the local file at `path` as the local version of a conflict, for `keeper` to take its
 /// name: a Drive item renamed there, or not on disk yet. Unlike in [`open_conflict`], the file
 /// is not that Drive item: its own row, and its Drive file if it has one, are renamed with it
-/// (see [`clashes::set_aside`]).
+/// (see [`clashes::set_aside`]). Returns its new path.
 ///
 /// Nothing is changed when it fails.
 pub async fn move_aside(
@@ -142,7 +142,7 @@ pub async fn move_aside(
     local_root: &Path,
     path: &Path,
     keeper: Option<ItemId>,
-) -> Result<()> {
+) -> Result<String> {
     let now = unix_now();
     let aside = free_conflict_path(path, now);
     let from = strip_root(path, local_root)?;
@@ -155,9 +155,9 @@ pub async fn move_aside(
     tracing::warn!(
         canonical = %from,
         conflict = %to,
-        "a file from Drive takes the name of a local one, which is kept as a conflict"
+        "an item of Drive takes the name of a local file, which is kept as a conflict"
     );
-    Ok(())
+    Ok(to)
 }
 
 /// Keep the new local file at `path`, that of `item`, as the local version of a conflict with
