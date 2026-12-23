@@ -83,8 +83,9 @@ const REMOTE_NAME: &str = "airdrive";
 
 /// rclone-backed sync engine.
 ///
-/// Every transfer goes through the rclone binary so we get its chunked /
-/// parallel / resumable machinery for both directions. For downloads we have
+/// Downloads and bulk transfers go through the rclone binary so we get its chunked /
+/// parallel / resumable machinery. A file is created or updated through the Drive API, by its
+/// id. For downloads we have
 /// to do a one-shot `files.get` against DriveHttp first because rclone's
 /// Drive backend addresses by path, not by id, and we want to fetch by id;
 /// the lookup gives us the file's name + parent id, which we then plug into
