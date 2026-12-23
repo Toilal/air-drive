@@ -550,7 +550,8 @@ their files for deleted. The pass:
      there meanwhile is compared with it once it is downloaded: linked when the content is the
      same, otherwise a [conflict](#conflicts), the one from Drive keeping the name. If it is gone
      by then, the one from Drive takes its place;
-   - gets the same queued `download` when it was not received. rclone writes a few characters otherwise in a name (a line break or
+   - gets the same queued `download` when it was not received. A batch that fails without Drive
+     or the account being the cause does not stop the next ones. rclone writes a few characters otherwise in a name (a line break or
      another control character, `／`, `‛`), and is not given such a name.
 
    Files of the same name in the same place on Drive are queued for `download` from the start,

@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::engine::staging::{self, Staged};
 use crate::engine::{BulkDownload, SyncEngine};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::state::items;
 use crate::state::mapping::MappingId;
 
@@ -42,9 +42,13 @@ impl Downloads<'_> {
                     rel_path: file.relative_path.clone(),
                 })
                 .collect();
-            engine
-                .bulk_download(&items, remote_root_id, self.local_root)
-                .await?;
+            let transfer = engine.bulk_download(&items, remote_root_id, self.local_root);
+            match transfer.await {
+                Err(error) if is_about_files(&error) => {
+                    tracing::warn!(%error, "a part of a batch was not downloaded");
+                }
+                done => done?,
+            }
             for file in batch {
                 self.settle(file, self.received(file).await?).await?;
             }
@@ -127,6 +131,12 @@ impl Downloads<'_> {
         }
         Ok(is_same)
     }
+}
+
+/// Whether a transfer failed for some of its files only: the others are not to wait for them.
+fn is_about_files(error: &Error) -> bool {
+    use Error::{Drive, DriveHttp, Rclone};
+    matches!(error, Drive(_) | DriveHttp { .. } | Rclone { .. }) && !error.is_access_failure()
 }
 
 /// Its folder can have been deleted meanwhile.
@@ -359,6 +369,72 @@ mod tests {
         assert_eq!(namesake.remote_id.as_deref(), Some("other"));
         assert_eq!(namesake.state, ItemState::Synced);
         assert!(!fx.root.join("namesake.txt").exists());
+    }
+
+    #[test]
+    fn an_outage_is_not_about_the_files() {
+        let http = |status| DriveHttp {
+            status,
+            body: String::new(),
+        };
+        use Error::{Drive, DriveHttp, Io, Network, Oauth, Rclone};
+        let stderr = String::new();
+        for error in [
+            http(403),
+            http(404),
+            Drive(String::new()),
+            Rclone { stderr },
+        ] {
+            assert!(is_about_files(&error), "{error}");
+        }
+        let full = Io(std::io::ErrorKind::StorageFull.into());
+        for error in [
+            http(429),
+            http(503),
+            Network(String::new()),
+            Oauth(String::new()),
+            full,
+        ] {
+            assert!(!is_about_files(&error), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_downloaded_holds_nothing_back_unlike_an_outage() {
+        use crate::drive::auth::StaticToken;
+        use crate::drive::http::DriveHttp;
+        use crate::engine::http::HttpEngine;
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for (status, goes_on) in [(403, true), (404, true), (401, false)] {
+            let fx = Fixture::new().await;
+            let drive = MockServer::start().await;
+            for (id, status) in [("bad", status), ("a", 200), ("b", 200)] {
+                Mock::given(path(format!("/files/{id}")))
+                    .respond_with(ResponseTemplate::new(status).set_body_string(id))
+                    .mount(&drive)
+                    .await;
+            }
+            let token = std::sync::Arc::new(StaticToken::new("t"));
+            let http = DriveHttp::with_bases(token, drive.uri(), drive.uri()).unwrap();
+            let engine = HttpEngine::new(http, crate::config::RemoteDeleteMode::Trash);
+            let mut files = ["a", "bad", "b"].map(|id| on_drive(id, id, id));
+            files[1].size = BATCH_BYTES - 1;
+            files[2].size = BATCH_BYTES;
+
+            let downloads = fx.downloads();
+            let done = downloads.run(&engine, "rid", files.iter().collect()).await;
+
+            assert_eq!(done.is_ok(), goes_on, "{status}: {done:?}");
+            if goes_on {
+                assert_eq!((fx.read("a"), fx.read("b")), ("a".into(), "b".into()));
+                assert_eq!(fx.queued().await, [("bad".into(), Operation::Download)]);
+            } else {
+                assert_eq!(fx.queued().await, []);
+                assert_eq!(fx.read("b"), "");
+            }
+        }
     }
 
     #[tokio::test]

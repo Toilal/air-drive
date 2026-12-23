@@ -157,6 +157,8 @@ pub trait SyncEngine: Send + Sync + 'static {
     /// empty `items` is a no-op.
     ///
     /// `Ok` does not tell that every file was received: the implementation may leave some out.
+    /// An error does not tell that none was. It MUST be one for which
+    /// [`crate::error::Error::is_access_failure`] is true when Drive could not be used at all.
     ///
     /// This is a batched accelerator for [`crate::reconcile::initial`], never
     /// used by the continuous loop. Implementations SHOULD move the whole set in
