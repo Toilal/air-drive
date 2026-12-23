@@ -648,6 +648,118 @@ async fn us1_8_initial_sync_rerun_is_idempotent_after_lost_cursor() {
 }
 
 // ---------------------------------------------------------------------------
+// a file that differs on both sides is a conflict from the first pass on
+// ---------------------------------------------------------------------------
+
+fn start(fx: &common::FsFixture, mock: &DriveMock) {
+    let mut cmd = air_drive_cmd(fx, mock);
+    cmd.arg("start");
+    let (code, _o, stderr) = run(cmd);
+    assert_eq!(code, 0, "`start` failed; stderr=\n{stderr}");
+}
+
+fn on_drive(mock: &DriveMock, root_id: &str) -> Vec<(String, Vec<u8>)> {
+    let files = mock.state.lock().unwrap().descendants(root_id);
+    files.into_iter().map(|(p, f)| (p, f.content)).collect()
+}
+
+fn conflicts(fx: &common::FsFixture) -> Vec<(String, String)> {
+    with_state_db(fx, |c| {
+        let columns = "original_relative_path, conflict_relative_path";
+        c.prepare(&format!("SELECT {columns} FROM conflict_record"))
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    })
+}
+
+#[tokio::test]
+async fn us1_10_file_that_differs_on_both_sides_is_kept_as_a_conflict_copy() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let docs = mock.insert_folder(Some(&root_id), "docs");
+    let theirs = mock.insert_file(Some(&docs), "a.txt", b"theirs");
+    let fx = fs_fixture();
+    fx.populate_local(&[("docs/a.txt", b"mine" as &[u8])]);
+    fx.write_default_config();
+    fx.write_token_file();
+    seed_account(&fx, "alice@example.com");
+    seed_mapping(&fx, &fx.local_dir.to_string_lossy(), &root_id);
+
+    start(&fx, &mock);
+    let opened = conflicts(&fx);
+    let [(original, copy)] = opened.as_slice() else {
+        panic!("one conflict should be open: {opened:?}");
+    };
+    assert_eq!(original, "docs/a.txt");
+    let expected = [
+        (copy.clone(), b"mine".to_vec()),
+        ("docs/a.txt".to_owned(), b"theirs".to_vec()),
+    ];
+    let is_as_expected = || {
+        assert_eq!(fx.walk_local(), expected);
+        assert_eq!(on_drive(&mock, &root_id), expected);
+        assert_eq!(mock.state.lock().unwrap().files[&theirs].name, "a.txt");
+        assert_eq!(conflicts(&fx), opened);
+    };
+    is_as_expected();
+
+    let changes = mock.state.lock().unwrap().change_log.len();
+    let args = ["--remote-poll-interval", "10"];
+    let daemon = common::DaemonProcess::spawn(&fx, &mock, &args).await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    daemon.shutdown().await;
+    is_as_expected();
+    assert_eq!(mock.state.lock().unwrap().change_log.len(), changes);
+}
+
+/// The first pass was interrupted once `a.txt` was synced: only what changed since on both
+/// sides is a conflict.
+#[tokio::test]
+async fn us1_10_file_changed_on_one_side_since_an_interrupted_pass_is_no_conflict() {
+    for is_edited_here in [false, true] {
+        let mock = DriveMock::start().await;
+        let root_id = mock.insert_folder(None, "Sync");
+        let id = mock.insert_file(Some(&root_id), "a.txt", b"v0");
+        let fx = fs_fixture();
+        fx.write_default_config();
+        fx.write_token_file();
+        seed_account(&fx, "alice@example.com");
+        seed_mapping(&fx, &fx.local_dir.to_string_lossy(), &root_id);
+        start(&fx, &mock);
+        with_state_db(&fx, |c| {
+            c.execute("DELETE FROM drive_change_cursor", []).unwrap();
+        });
+
+        if is_edited_here {
+            fx.populate_local(&[("a.txt", b"v1" as &[u8])]);
+        } else {
+            let mut st = mock.state.lock().unwrap();
+            let file = st.files.get_mut(&id).unwrap();
+            file.content = b"v1".to_vec();
+            file.md5 = hex_md5(b"v1");
+        }
+        let args = ["--remote-poll-interval", "10"];
+        let daemon = common::DaemonProcess::spawn(&fx, &mock, &args).await;
+        let expected = [("a.txt".to_owned(), b"v1".to_vec())];
+        let synced = common::wait_until(std::time::Duration::from_secs(15), || async {
+            let recorded = with_state_db(&fx, |c| {
+                let row = "SELECT md5 || remote_id FROM sync_item WHERE relative_path = 'a.txt'";
+                c.query_row(row, [], |r| r.get::<_, String>(0)).unwrap()
+            });
+            recorded == format!("{}{id}", hex_md5(b"v1"))
+        });
+        assert!(synced.await);
+        daemon.shutdown().await;
+        assert_eq!(fx.walk_local(), expected);
+        assert_eq!(on_drive(&mock, &root_id), expected);
+        assert_eq!(conflicts(&fx), []);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Pre-seeding helpers (sync rusqlite — simpler than spinning up the async wrapper).
 // ---------------------------------------------------------------------------
 

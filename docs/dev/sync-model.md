@@ -528,21 +528,25 @@ their files for deleted. The pass:
    whose **name** matches a `[watch].ignore_patterns` glob — the same filter the
    continuous watcher applies, so a pattern means the same thing during bootstrap
    and steady state.
-5. Moves the `local-only` and `remote-only` sets in **two batched transfers** via
+5. Records the `both` files that have the same md5. With another one, the file from Drive
+   keeps the name: the local one becomes a [conflict](#conflicts) copy, which joins the
+   `local-only` set, and the one from Drive joins the `remote-only` set.
+6. Moves the `local-only` and `remote-only` sets in **two batched transfers** via
    [`SyncEngine::bulk_upload`] / `bulk_download` (see
    [architecture](architecture.md#sync-engine)), then re-walks the remote once to
    record the uploaded files' Drive ids in `sync_item`.
-6. Captures a Drive `changes.getStartPageToken` baseline **last**, so the
+7. Captures a Drive `changes.getStartPageToken` baseline **last**, so the
    continuous loop only sees events that happened *after* the initial pass.
 
-For `both` files, an md5 match is recorded directly in `sync_item`; a mismatch
-is deferred to the continuous-sync conflict path. The reconciler owns every
-policy decision here — the engine only moves the exact paths it is handed, so the
-bulk transfer can never sync an ignored, conflicting, or native-Doc file.
+The reconciler owns every policy decision here — the engine only moves the exact paths it is
+handed, so the bulk transfer can never sync an ignored or native-Doc file, nor replace either
+version of a conflicting one. A local file with the name of a Drive file that has no md5 is
+left where it is, for the scan of the next start.
 
 Persisting the cursor last means an interrupted initial pass leaves files copied
 but no cursor; the next `start` simply re-runs the (idempotent) pass — md5-equal
-files are recorded without re-transfer.
+files are recorded without re-transfer. A `both` file that such a pass had synced, and that
+changed on one side only since, is no conflict: the new version is uploaded or downloaded.
 
 ## Conflicts
 
@@ -556,7 +560,8 @@ One is looked for when a change is read from Drive (`apply_remote`), and again w
 bytes of its [download](#from-events-to-operations) are there: the file may have been
 edited while it waited, was tried again, or while the daemon was stopped. An edit made before
 the change is read is not sent over it, and queues that download itself. So does a new local
-file whose name was just [taken on Drive](#from-events-to-operations).
+file whose name was just [taken on Drive](#from-events-to-operations), and the
+[initial reconciliation](#initial-reconciliation) opens one for each file that differs.
 
 A file renamed on Drive to the name of a local one with another content opens one too. The
 renamed file keeps the name, and unlike the local version of an edit, the local file is one

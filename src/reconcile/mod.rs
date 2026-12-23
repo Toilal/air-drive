@@ -9,10 +9,8 @@
 //! `changes.getStartPageToken` baseline so the continuous-sync loop only sees
 //! events that happened *after* the initial pass.
 //!
-//! Conflict handling on `both` files is intentionally minimal at this stage: if the
-//! md5 matches we just record the pair in `sync_item`; if it doesn't, we log and
-//! defer the divergence to the continuous-sync conflict path. The integration suite
-//! covers the md5-match shortcut.
+//! A file that is on both sides with the same md5 is only recorded in `sync_item`. With
+//! another content it is a conflict ([`conflict`]): the one from Drive keeps the name.
 
 pub mod conflict;
 pub mod continuous;
@@ -33,7 +31,7 @@ use crate::engine::{BulkDownload, BulkUpload, SyncEngine};
 use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::cursor;
-use crate::state::items::{self, ItemKind, ItemState, NewSyncItem};
+use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
 use crate::state::renames;
@@ -177,8 +175,8 @@ pub async fn initial(
     //    native Docs, conflicts) is resolved *here*, by inclusion/exclusion.
     let mut downloads: Vec<BulkDownload> = Vec::new();
     let mut uploads: Vec<BulkUpload> = Vec::new();
-    // remote-only files we'll record as synced once the download succeeds.
-    let mut remote_only: Vec<(&str, &str, i64, String)> = Vec::new();
+    // Files we'll record as synced once the download succeeds.
+    let mut downloaded: Vec<(&str, &str, i64, String)> = Vec::new();
 
     // Remote-only → download (skip ignored, skip md5-less which §1 handled).
     for remote in &remote_files {
@@ -195,7 +193,7 @@ pub async fn initial(
             remote_id: remote.id.clone(),
             rel_path: remote.relative_path.clone(),
         });
-        remote_only.push((&remote.relative_path, &remote.id, remote.size, md5));
+        downloaded.push((&remote.relative_path, &remote.id, remote.size, md5));
     }
 
     // Local-only → upload (skip ignored, skip shortcut pointers we wrote).
@@ -228,35 +226,73 @@ pub async fn initial(
         });
     }
 
-    // Both-sides files: md5-equal → record synced (no transfer); md5-differ →
-    // defer to the continuous-sync conflict handler (unchanged semantics).
+    // Both-sides files: the same content is recorded as synced, without any transfer.
+    // Otherwise, as in every conflict, the file from Drive keeps the name, and the local one
+    // is uploaded as a conflict copy.
     for local in &local_files {
-        let Some(remote) = remote_by_path.get(local.relative_path.as_str()) else {
+        let path = local.relative_path.as_str();
+        let Some(remote) = remote_by_path.get(path) else {
             continue;
         };
-        if is_ignored(&ignore, &local.relative_path) {
+        if is_ignored(&ignore, path) {
             continue;
         }
-        let local_path = local_root.join(&local.relative_path);
+        let local_path = local_root.join(path);
         let (size, md5) = fingerprint::compute_local(&local_path).await?;
-        if remote.md5.as_deref() == Some(&md5) && remote.size == size {
-            record_synced_item(
+        let id = remote.id.as_str();
+        let Some(remote_md5) = remote.md5.clone() else {
+            tracing::info!(
+                relative_path = path,
+                "a Drive file with no md5 has this name — leaving the local one for the next start"
+            );
+            continue;
+        };
+        if remote_md5 == md5 && remote.size == size {
+            record_synced_item(db, mapping_id, path, Some(id.to_owned()), size, md5).await?;
+            continue;
+        }
+
+        // An interrupted pass may have synced the file already.
+        let row = items::get_by_relative_path(db.connection(), mapping_id, path).await?;
+        if row.as_ref().is_some_and(|r| r.state == ItemState::Skipped) {
+            continue;
+        }
+        let row = row.filter(|r| r.remote_id.as_deref() == Some(id) && r.trashed_at.is_none());
+        let synced = row.as_ref().and_then(|r| r.synced_md5());
+        if let Some(row) = &row
+            && synced == Some(remote_md5.as_str())
+        {
+            ops::enqueue(db.connection(), row.id, Operation::Upload, None, unix_now()).await?;
+            continue;
+        }
+        if synced != Some(md5.as_str()) {
+            let item = record_synced_item(
                 db,
                 mapping_id,
-                &local.relative_path,
-                Some(remote.id.clone()),
-                size,
-                md5,
+                path,
+                Some(id.to_owned()),
+                remote.size,
+                remote_md5.clone(),
             )
             .await?;
-        } else {
-            tracing::warn!(
-                relative_path = %local.relative_path,
-                local_md5 = %md5,
-                remote_md5 = ?remote.md5,
-                "fingerprint mismatch on both-sides file — deferring to continuous-sync conflict handler"
-            );
+            let copy = conflict::open_conflict(db, item, &local_path, path, local_root, unix_now())
+                .await?;
+            let copy = conflict::strip_root(&copy, local_root)?;
+            let (parent_rel, name) = split_parent(&copy);
+            uploads.push(BulkUpload {
+                remote_parent_id: remote_folder_ids
+                    .get(parent_rel)
+                    .cloned()
+                    .unwrap_or_else(|| remote_root_id.to_owned()),
+                name: name.to_owned(),
+                rel_path: copy,
+            });
         }
+        downloads.push(BulkDownload {
+            remote_id: id.to_owned(),
+            rel_path: path.to_owned(),
+        });
+        downloaded.push((path, id, remote.size, remote_md5));
     }
 
     // 3. Bulk transfer. One batched call per direction (see `SyncEngine`):
@@ -276,10 +312,10 @@ pub async fn initial(
         .bulk_upload(&uploads, local_root, remote_root_id)
         .await?;
 
-    // 4. Record state for the transferred files. Remote-only files take the
+    // 4. Record state for the transferred files. Downloaded files take the
     //    md5/size/id from the pre-transfer remote walk (the download reproduced
     //    that content locally).
-    for (rel, id, size, md5) in remote_only {
+    for (rel, id, size, md5) in downloaded {
         record_synced_item(db, mapping_id, rel, Some(id.to_owned()), size, md5).await?;
     }
 
@@ -745,6 +781,8 @@ async fn record_skipped_shortcut(
     Ok(())
 }
 
+/// Record a file that is the same on both sides. Its row can be there already, from a pass that
+/// was interrupted: it takes what this one found. Returns its id.
 async fn record_synced_item(
     db: &Db,
     mapping_id: MappingId,
@@ -752,16 +790,20 @@ async fn record_synced_item(
     remote_id: Option<String>,
     size: i64,
     md5: String,
-) -> Result<()> {
-    // Idempotent on re-run of an interrupted initial pass — see `record_synced_dir`.
-    if items::get_by_relative_path(db.connection(), mapping_id, relative_path)
-        .await?
-        .is_some()
-    {
-        return Ok(());
+) -> Result<ItemId> {
+    let conn = db.connection();
+    if let Some(row) = items::get_by_relative_path(conn, mapping_id, relative_path).await? {
+        if row.state != ItemState::Skipped && row.trashed_at.is_none() {
+            if let Some(remote_id) = &remote_id {
+                items::set_remote_id(conn, row.id, remote_id).await?;
+            }
+            items::update_fingerprint(conn, row.id, Some(size), Some(&md5), unix_now()).await?;
+            items::mark_synced_if_pending(conn, row.id).await?;
+        }
+        return Ok(row.id);
     }
     items::insert(
-        db.connection(),
+        conn,
         &NewSyncItem {
             mapping_id,
             relative_path: relative_path.to_owned(),
@@ -774,8 +816,7 @@ async fn record_synced_item(
             state: ItemState::Synced,
         },
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 #[cfg(test)]
