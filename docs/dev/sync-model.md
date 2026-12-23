@@ -529,7 +529,8 @@ the account or either folder, with everything that describes the former ones
 (`mapping::reset_sync_state`): rows of another folder would have the start-up scan take
 their files for deleted. The pass:
 
-1. Walks the local tree and the remote tree once.
+1. Asks Drive for the change cursor (`changes.getStartPageToken`), then walks the local tree
+   and the remote tree once.
 2. Reconciles directories on both sides (so empty folders propagate and every
    remote parent folder exists, with its id cached, before any file moves).
 3. Writes a local shortcut + `skipped` row for each native Google Doc.
@@ -538,8 +539,10 @@ their files for deleted. The pass:
    continuous watcher applies, so a pattern means the same thing during bootstrap
    and steady state.
 5. Records the `both` files that have the same md5. With another one, the file from Drive
-   is to keep the name, but nothing is changed here: the local one is queued for `upload` as a
-   new file, which [finds the other one](#from-events-to-operations) on Drive.
+   is to keep the name, but nothing is changed here: once the transfers are over, the local one
+   is queued for `upload` as a new file, which
+   [finds the other one](#from-events-to-operations) on Drive. If it was deleted meanwhile, the
+   one from Drive is queued for `download`.
 6. Fetches the `remote-only` set (`reconcile/downloads.rs`) by batches of 1,000 files or 1 GiB
    at most, one [`SyncEngine::bulk_download`](architecture.md#sync-engine) each, so that the
    files appear as the sync goes. The engine writes to `.air-drive-partial/first-sync/`, never
@@ -565,8 +568,13 @@ their files for deleted. The pass:
    when Drive still has the same content. The rest of that folder is dropped before the first
    batch, and the folder is gone once the downloads are over.
 7. Creates the `local-only` files on Drive, as described [below](#uploads-of-the-first-sync).
-8. Captures a Drive `changes.getStartPageToken` baseline **last**, so the
-   continuous loop only sees events that happened *after* the initial pass.
+8. Persists the change cursor **last**.
+
+What changes during the pass, which can last for hours, is synced after it:
+
+- **On Drive**: the cursor is older than the walk, so the first poll reports it, along with
+  what the pass did itself. The rows tell the latter apart, like any other echo.
+- **On the computer**: the [start-up scan](#startup-catch-up) runs once the watcher is on.
 
 The reconciler owns every policy decision here — the engine only moves the exact paths it is
 handed, so the transfers can never sync an ignored or native-Doc file, nor replace either
@@ -767,20 +775,20 @@ had not reached Drive. A `rename_remote` with a path in its payload was queued b
 whose rows had not followed: they do now, unless the disk tells that the rename was undone.
 
 The event paths only see changes that happen *while the daemon runs*. A change
-made while it was stopped is recovered at the next start, from both sides:
+made while it was stopped, or during the initial reconciliation, is recovered at start, from
+both sides:
 
 - **Remote**: the change poller resumes from the persisted `pageToken`, so every
   Drive delta since the last run is replayed through `apply_remote` (conflicts
   included).
-- **Local**: inotify wasn't running while the daemon was down, so a dedicated
+- **Local**: inotify wasn't running meanwhile, so a dedicated
   **startup local scan** (`reconcile::startup_local_scan`) diffs the local tree
   against `sync_item` (the last-synced fingerprints) and feeds the differences —
   new/modified/deleted files — through `apply_local` as synthesized watch events.
   What was never sent and is gone is simply forgotten.
   It reuses the continuous pipeline's three-way conflict + echo handling and does
-  **not** touch the change cursor. It runs on every **restart** (when a change
-  cursor already exists); it is skipped on the first sync, where the initial
-  reconciliation has just converged everything. The scan asks Drive nothing: what
+  **not** touch the change cursor. It runs at every start, after the initial
+  reconciliation if there is one. The scan asks Drive nothing: what
   it finds is queued, and waits as long as [Drive is unreachable](#failure-handling-and-back-off).
   What changed on Drive too is found by the operations, which look at the version it has
   just before they [replace](#from-events-to-operations) or

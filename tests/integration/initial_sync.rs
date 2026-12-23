@@ -876,7 +876,10 @@ fn use_rclone_without_bulk(fx: &common::FsFixture) -> std::path::PathBuf {
     let script = format!(
         "#!/bin/sh\n\
          case \"$1\" in version) echo 'rclone v1.72.1'; exit;; esac\n\
-         case \"$4\" in copyid) cp \"{}/$6\" \"$7\";; esac\n",
+         cd \"{}\" || exit\n\
+         case \"$4\" in copyid) cp \"$6\" \"$7\"; exit;; esac\n\
+         touch bulk\n\
+         while [ -e hold ]; do sleep 0.1; done\n",
         content.display()
     );
     std::fs::write(&rclone, script).unwrap();
@@ -1550,6 +1553,475 @@ async fn us1_16_one_item_of_each_name_is_downloaded_with_its_own_content() {
     let here = [("a.txt".to_owned(), recorded.content.clone())];
     assert_eq!(fx.walk_local(), here);
     assert!(st.files.values().all(|file| !file.trashed));
+}
+
+// ---------------------------------------------------------------------------
+// what changes during the first pass is synced after it
+// ---------------------------------------------------------------------------
+
+const SLOW: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Start the first pass, and wait until it asks for its `nth` download.
+async fn first_pass_at_download(
+    fx: &common::FsFixture,
+    mock: &DriveMock,
+    nth: usize,
+) -> common::DaemonProcess {
+    mock.state.lock().unwrap().downloads.delay = SLOW;
+    let args = ["--remote-poll-interval", "10"];
+    let daemon = common::DaemonProcess::launch(fx, mock, &args);
+    let reached = common::wait_until(T_SETTLED, || async {
+        mock.state.lock().unwrap().downloads.started >= nth
+    });
+    assert!(reached.await);
+    daemon
+}
+
+fn polls(mock: &DriveMock) -> usize {
+    mock.state.lock().unwrap().polls
+}
+
+/// Wait for both sides to have `expected` only, once two polls are over: whatever is still to
+/// come would change them.
+async fn settles_on(
+    fx: &common::FsFixture,
+    mock: &DriveMock,
+    root_id: &str,
+    expected: &[(&str, &str)],
+) {
+    let polled = common::wait_until(T_SETTLED, || async { polls(mock) >= 2 });
+    assert!(polled.await);
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|(path, content)| (path.to_string(), content.as_bytes().to_vec()))
+        .collect();
+    let settled = common::wait_until(T_SETTLED, || async {
+        let there = {
+            let st = mock.state.lock().unwrap();
+            let files = st.descendants(root_id).into_iter();
+            let live = files.filter(|(_, f)| !f.trashed);
+            live.map(|(p, f)| (p, f.content)).collect::<Vec<_>>()
+        };
+        queued(fx) == 0 && fx.walk_local() == expected && there == expected
+    });
+    let (here, there) = (fx.walk_local(), on_drive(mock, root_id));
+    assert!(settled.await, "{here:?} {there:?} {}", queued(fx));
+    assert_eq!(conflicts(fx), []);
+}
+
+#[tokio::test]
+async fn us1_17_changes_made_on_drive_during_the_first_pass_reach_the_computer() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let docs = mock.insert_folder(Some(&root_id), "docs");
+    let names = ["edited", "renamed", "trashed", "removed", "waiting"];
+    let ids = names.map(|name| mock.insert_file(Some(&root_id), name, b"v0"));
+    let [edited, renamed, trashed, removed, waiting] = &ids;
+    mock.insert_file(Some(&docs), "kept", b"kept");
+    let fx = fs_fixture();
+    seed(&fx, &root_id);
+
+    // `waiting` is the last one: the others are in place, and it changes before it is asked for.
+    let daemon = first_pass_at_download(&fx, &mock, 2).await;
+    let edit = |file: &mut common::DriveFile| file.content = b"v1".to_vec();
+    mock.state.lock().unwrap().change(waiting, edit);
+    let reached = common::wait_until(T_SETTLED, || async {
+        mock.state.lock().unwrap().downloads.started == 6
+    });
+    assert!(reached.await);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.downloads.delay = std::time::Duration::ZERO;
+        st.change(edited, edit);
+        st.change(renamed, |file| file.name = "named again".into());
+        st.change(trashed, |file| file.trashed = true);
+        st.change(&docs, |folder| folder.name = "papers".into());
+        st.files.remove(removed);
+        st.change_log.push(common::ChangeEntry {
+            file_id: removed.clone(),
+            removed: true,
+        });
+        let new = st.insert_folder(Some(&root_id), "new");
+        st.insert_file(Some(&new), "created", b"new".to_vec());
+    }
+    let changes = mock.state.lock().unwrap().change_log.len();
+
+    let expected = [
+        ("edited", "v1"),
+        ("named again", "v0"),
+        ("new/created", "new"),
+        ("papers/kept", "kept"),
+        ("waiting", "v1"),
+    ];
+    settles_on(&fx, &mock, &root_id, &expected).await;
+    daemon.shutdown().await;
+    let st = mock.state.lock().unwrap();
+    assert_eq!(st.change_log.len(), changes);
+    assert_eq!(st.downloads.started, 6 + 2);
+}
+
+/// The answer to the upload of `sent` comes once Drive has another version of it.
+#[tokio::test]
+async fn us1_17_file_edited_on_drive_once_the_first_pass_sent_it_is_not_overwritten() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let fx = fs_fixture();
+    fx.populate_local(&[("sent", b"v0" as &[u8])]);
+    seed(&fx, &root_id);
+    mock.state.lock().unwrap().creations.delay = SLOW;
+
+    let args = ["--remote-poll-interval", "10"];
+    let daemon = common::DaemonProcess::launch(&fx, &mock, &args);
+    let sent = common::wait_until(T_SETTLED, || async {
+        !on_drive(&mock, &root_id).is_empty()
+    });
+    assert!(sent.await);
+    {
+        let mut st = mock.state.lock().unwrap();
+        let id = st.descendants(&root_id)[0].1.id.clone();
+        st.change(&id, |file| file.content = b"v1".to_vec());
+    }
+    settles_on(&fx, &mock, &root_id, &[("sent", "v1")]).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn us1_17_file_renamed_or_trashed_on_drive_once_the_first_pass_sent_it_follows() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let fx = fs_fixture();
+    fx.populate_local(&[
+        ("a renamed", b"v0" as &[u8]),
+        ("b trashed", b"v1"),
+        ("c last", b"v2"),
+    ]);
+    seed(&fx, &root_id);
+    mock.state.lock().unwrap().creations.delay = SLOW;
+
+    let args = ["--remote-poll-interval", "10"];
+    let daemon = common::DaemonProcess::launch(&fx, &mock, &args);
+    let sent = common::wait_until(T_SETTLED, || async { on_drive(&mock, &root_id).len() == 3 });
+    assert!(sent.await);
+    {
+        let mut st = mock.state.lock().unwrap();
+        let files = st.descendants(&root_id);
+        st.change(&files[0].1.id, |file| file.name = "named again".into());
+        st.change(&files[1].1.id, |file| file.trashed = true);
+    }
+    let expected = [("c last", "v2"), ("named again", "v0")];
+    settles_on(&fx, &mock, &root_id, &expected).await;
+    daemon.shutdown().await;
+}
+
+/// Drive then has two files of that name, which the listing gives in any order, or only the
+/// other one at first.
+#[tokio::test]
+async fn us1_17_file_sent_by_the_first_pass_is_not_replaced_by_a_namesake() {
+    for (is_listed, is_edited) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("listed: {is_listed}, edited: {is_edited}");
+        let mock = DriveMock::start().await;
+        let root_id = mock.insert_folder(None, "Sync");
+        let fx = fs_fixture();
+        fx.populate_local(&[("sent", b"mine" as &[u8])]);
+        seed(&fx, &root_id);
+        mock.state.lock().unwrap().creations.delay = SLOW;
+
+        let args = ["--remote-poll-interval", "10"];
+        let daemon = common::DaemonProcess::launch(&fx, &mock, &args);
+        let sent = common::wait_until(T_SETTLED, || async {
+            !on_drive(&mock, &root_id).is_empty()
+        });
+        assert!(sent.await);
+        let mine = {
+            let mut st = mock.state.lock().unwrap();
+            let mine = st.descendants(&root_id)[0].1.id.clone();
+            if !is_listed {
+                st.unlisted.push(mine.clone());
+            }
+            if is_edited {
+                st.change(&mine, |file| file.content = b"edited".to_vec());
+            }
+            mine
+        };
+        mock.insert_file(Some(&root_id), "sent", b"theirs");
+        let expected = if is_edited { "edited" } else { "mine" };
+        let expected = [("sent".to_owned(), expected.as_bytes().to_vec())];
+        let settled = common::wait_until(T_SETTLED, || async {
+            polls(&mock) >= 2 && queued(&fx) == 0 && fx.walk_local() == expected
+        });
+        let settled = settled.await;
+        daemon.shutdown().await;
+
+        assert!(settled, "{case}: {:?}", fx.walk_local());
+        assert_eq!(on_drive(&mock, &root_id).len(), 2, "{case}");
+        let recorded: String = with_state_db(&fx, |c| {
+            c.query_row("SELECT remote_id FROM sync_item", [], |r| r.get(0))
+                .unwrap()
+        });
+        assert_eq!(recorded, mine, "{case}");
+    }
+}
+
+/// Both have the same content, so nothing but its id tells which one was renamed or deleted.
+#[tokio::test]
+async fn us1_17_file_moved_on_drive_is_not_taken_for_another_one_sent_by_the_first_pass() {
+    for is_deleted in [false, true] {
+        let mock = DriveMock::start().await;
+        let root_id = mock.insert_folder(None, "Sync");
+        let fx = fs_fixture();
+        fx.populate_local(&[("a/init", b"" as &[u8]), ("b/init", b"")]);
+        seed(&fx, &root_id);
+        mock.state.lock().unwrap().creations.delay = SLOW;
+
+        let args = ["--remote-poll-interval", "10"];
+        let daemon = common::DaemonProcess::launch(&fx, &mock, &args);
+        let sent = common::wait_until(T_SETTLED, || async {
+            !on_drive(&mock, &root_id).is_empty()
+        });
+        assert!(sent.await);
+        let path = {
+            let mut st = mock.state.lock().unwrap();
+            let files = st.descendants(&root_id);
+            let (path, first) = files.iter().find(|(_, f)| !f.is_folder()).unwrap();
+            if is_deleted {
+                st.files.remove(&first.id);
+                st.change_log.push(common::ChangeEntry {
+                    file_id: first.id.clone(),
+                    removed: true,
+                });
+            } else {
+                st.change(&first.id, |file| file.name = "other".into());
+            }
+            path.clone()
+        };
+        let (renamed, other) = match path.as_str() {
+            "a/init" => ("a/other", "b/init"),
+            _ => ("b/other", "a/init"),
+        };
+        let mut expected = vec![(other, "")];
+        if !is_deleted {
+            expected.push((renamed, ""));
+        }
+        expected.sort_unstable();
+        settles_on(&fx, &mock, &root_id, &expected).await;
+        daemon.shutdown().await;
+    }
+}
+
+/// It is edited while other files are sent, then again once it was.
+#[tokio::test]
+async fn us1_17_file_edited_here_before_and_after_the_first_pass_sent_it_is_no_conflict() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let fx = fs_fixture();
+    // More than are sent at a time.
+    let names: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
+    for name in &names {
+        fx.populate_local(&[(name, b"v0" as &[u8])]);
+    }
+    seed(&fx, &root_id);
+    mock.state.lock().unwrap().creations.delay = SLOW;
+
+    let args = ["--remote-poll-interval", "10"];
+    let daemon = common::DaemonProcess::launch(&fx, &mock, &args);
+    let is_sent = |name: &str| {
+        on_drive(&mock, &root_id)
+            .iter()
+            .any(|(path, _)| path == name)
+    };
+    let started = common::wait_until(T_SETTLED, || async { names.iter().any(|n| is_sent(n)) });
+    assert!(started.await);
+    let late = names.iter().rfind(|name| !is_sent(name)).unwrap();
+    fx.populate_local(&[(late, b"v1" as &[u8])]);
+    let sent = common::wait_until(T_SETTLED, || async { is_sent(late) });
+    assert!(sent.await);
+    fx.populate_local(&[(late, b"v2" as &[u8])]);
+
+    let content = |name: &String| if name == late { "v2" } else { "v0" };
+    let expected: Vec<_> = names.iter().map(|n| (n.as_str(), content(n))).collect();
+    settles_on(&fx, &mock, &root_id, &expected).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn us1_17_changes_made_here_during_the_first_pass_reach_drive() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    for name in ["deleted", "edited", "last"] {
+        mock.insert_file(Some(&root_id), name, b"v0");
+    }
+    let fx = fs_fixture();
+    fx.populate_local(&[
+        ("deleted", b"v0" as &[u8]),
+        ("edited", b"v0"),
+        ("sent then deleted", b"v0"),
+        ("sent then edited", b"v0"),
+    ]);
+    seed(&fx, &root_id);
+
+    let daemon = first_pass_at_download(&fx, &mock, 1).await;
+    mock.state.lock().unwrap().creations.delay = SLOW;
+    std::fs::remove_file(fx.local_dir.join("deleted")).unwrap();
+    fx.populate_local(&[
+        ("sent then edited", b"edited before" as &[u8]),
+        ("edited", b"v1"),
+        ("created", b"new"),
+        ("new/created", b"new"),
+    ]);
+    let sent = common::wait_until(T_SETTLED, || async {
+        on_drive(&mock, &root_id)
+            .iter()
+            .any(|(path, _)| path == "sent then edited")
+    });
+    assert!(sent.await);
+    std::fs::remove_file(fx.local_dir.join("sent then deleted")).unwrap();
+    fx.populate_local(&[("sent then edited", b"v1" as &[u8])]);
+    mock.state.lock().unwrap().creations.delay = std::time::Duration::ZERO;
+
+    let expected = [
+        ("created", "new"),
+        ("edited", "v1"),
+        ("last", "v0"),
+        ("new/created", "new"),
+        ("sent then edited", "v1"),
+    ];
+    settles_on(&fx, &mock, &root_id, &expected).await;
+    daemon.shutdown().await;
+}
+
+/// It was never synced: the version from Drive is no longer hidden by the local one.
+#[tokio::test]
+async fn us1_17_file_that_differs_deleted_here_during_the_first_pass_comes_from_drive() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    mock.insert_file(Some(&root_id), "a.txt", b"theirs");
+    mock.insert_file(Some(&root_id), "last", b"v0");
+    let fx = fs_fixture();
+    fx.populate_local(&[("a.txt", b"mine" as &[u8])]);
+    seed(&fx, &root_id);
+
+    let daemon = first_pass_at_download(&fx, &mock, 1).await;
+    std::fs::remove_file(fx.local_dir.join("a.txt")).unwrap();
+
+    let expected = [("a.txt", "theirs"), ("last", "v0")];
+    settles_on(&fx, &mock, &root_id, &expected).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn us1_17_nothing_is_done_after_a_first_pass_during_which_nothing_changed() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let docs = mock.insert_folder(Some(&root_id), "docs");
+    mock.insert_file(Some(&docs), "on both", b"same");
+    mock.insert_file(Some(&docs), "on drive", b"theirs");
+    mock.insert_file(Some(&root_id), ".DS_Store", b"os junk");
+    mock.insert_folder(Some(&root_id), "empty on drive");
+    let doc = mock.insert_file(Some(&root_id), "Notes", b"");
+    mock.state.lock().unwrap().change(&doc, |file| {
+        file.mime_type = "application/vnd.google-apps.document".into();
+    });
+    let fx = fs_fixture();
+    fx.populate_local(&[
+        ("docs/on both", b"same" as &[u8]),
+        ("docs/here", b"mine"),
+        ("new/here", b"mine"),
+        (".a.swp", b"scratch"),
+    ]);
+    std::fs::create_dir(fx.local_dir.join("empty here")).unwrap();
+    seed(&fx, &root_id);
+    let changes = mock.state.lock().unwrap().change_log.len();
+
+    let daemon = daemon(&fx, &mock).await;
+    let here = fx.walk_local();
+    let polled = common::wait_until(T_SETTLED, || async { polls(&mock) >= 2 });
+    assert!(polled.await);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    daemon.shutdown().await;
+
+    // The pass itself: two folders and two files created on Drive, one file downloaded.
+    let st = mock.state.lock().unwrap();
+    assert_eq!(st.change_log.len(), changes + 4);
+    assert_eq!(st.downloads.started, 1);
+    drop(st);
+    assert_eq!(fx.walk_local(), here);
+    assert!(here.iter().any(|(path, _)| path == "Notes.gdoc"));
+    assert!(fx.local_dir.join("empty on drive").is_dir());
+    assert_eq!((queued(&fx), conflicts(&fx)), (0, Vec::new()));
+    let uploaded: i64 = with_state_db(&fx, |c| {
+        let sum = "SELECT COALESCE(SUM(items_uploaded + items_downloaded), 0) FROM state_meta";
+        c.query_row(sum, [], |r| r.get(0)).unwrap()
+    });
+    assert_eq!(uploaded, 0);
+}
+
+#[tokio::test]
+async fn us1_17_interrupted_first_pass_starts_over_with_a_new_cursor() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    for name in ["a", "b"] {
+        mock.insert_file(Some(&root_id), name, b"v0");
+    }
+    let fx = fs_fixture();
+    seed(&fx, &root_id);
+    let cursors = || {
+        with_state_db(&fx, |c| {
+            c.prepare("SELECT page_token FROM drive_change_cursor")
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        })
+    };
+
+    first_pass_at_download(&fx, &mock, 2).await.kill().await;
+    assert_eq!(cursors(), Vec::<String>::new());
+
+    mock.state.lock().unwrap().downloads.delay = std::time::Duration::ZERO;
+    mock.insert_file(Some(&root_id), "c", b"v0");
+    let changes = mock.state.lock().unwrap().change_log.len();
+    start(&fx, &mock);
+    assert_eq!(cursors(), [changes.to_string()]);
+    let expected = ["a", "b", "c"].map(|name| (name.to_owned(), b"v0".to_vec()));
+    assert_eq!(fx.walk_local(), expected);
+    assert_eq!(on_drive(&mock, &root_id), expected);
+}
+
+/// rclone, which goes by the path, does not find them any more.
+#[cfg(unix)]
+#[tokio::test]
+async fn us1_17_files_moved_on_drive_before_their_download_by_the_first_pass_follow() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let folder = mock.insert_folder(Some(&root_id), "folder");
+    let names = ["moved", "renamed", "trashed"];
+    let ids = names.map(|name| mock.insert_file(Some(&root_id), name, name.as_bytes()));
+    let fx = fs_fixture();
+    seed(&fx, &root_id);
+    let content = use_rclone_without_bulk(&fx);
+    for (name, id) in names.iter().zip(&ids) {
+        std::fs::write(content.join(id), name).unwrap();
+    }
+    std::fs::write(content.join("hold"), "").unwrap();
+
+    let args = ["--remote-poll-interval", "10"];
+    let change = async {
+        let started = common::wait_until(T_SETTLED, || async { content.join("bulk").exists() });
+        assert!(started.await);
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.change(&ids[0], |file| file.parent_id = Some(folder.clone()));
+            st.change(&ids[1], |file| file.name = "named again".into());
+            st.change(&ids[2], |file| file.trashed = true);
+        }
+        std::fs::remove_file(content.join("hold")).unwrap();
+    };
+    let spawned = common::DaemonProcess::spawn_with_rclone(&fx, &mock, &args);
+    let (daemon, ()) = tokio::join!(spawned, change);
+    let expected = [("folder/moved", "moved"), ("named again", "renamed")];
+    settles_on(&fx, &mock, &root_id, &expected).await;
+    daemon.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------

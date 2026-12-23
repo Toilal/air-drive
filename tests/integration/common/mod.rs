@@ -305,6 +305,17 @@ impl DriveState {
         id
     }
 
+    /// Change a file as another Drive client does.
+    pub fn change(&mut self, id: &str, change: impl FnOnce(&mut DriveFile)) {
+        let file = self.files.get_mut(id).expect("file on Drive");
+        change(file);
+        file.md5 = hex_md5(&file.content);
+        self.change_log.push(ChangeEntry {
+            file_id: id.to_owned(),
+            removed: false,
+        });
+    }
+
     /// Snapshot of files whose `parent_id` matches.
     pub fn children_of(&self, parent_id: &str) -> Vec<&DriveFile> {
         self.files
@@ -1030,10 +1041,17 @@ impl Respond for ChangesListResponder {
             .unwrap_or(0);
         let mut st = self.0.lock().unwrap();
         st.polls += 1;
-        let entries: Vec<Value> = st
-            .change_log
+        // Drive reports each file once, as it is now.
+        let since = &st.change_log[from.min(st.change_log.len())..];
+        let entries: Vec<Value> = since
             .iter()
-            .skip(from)
+            .enumerate()
+            .filter(|(i, c)| {
+                since[i + 1..]
+                    .iter()
+                    .all(|later| later.file_id != c.file_id)
+            })
+            .map(|(_, c)| c)
             .map(|c| {
                 let file = st.files.get(&c.file_id).map(file_to_value);
                 json!({
