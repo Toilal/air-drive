@@ -570,7 +570,8 @@ async fn deletion_is_to_queue(
 /// The files the synced folder has to hold when it holds none of them: those that were
 /// synced, and whose deletion, or that of a folder above it, is queued on neither side. Empty
 /// as soon as one of them is found. The local version of a file in conflict, set aside, stands
-/// for it.
+/// for it. The rows can still be at their former path when a rename was queued by an earlier
+/// version (see [`resume_local_renames`]): the new one is looked at too.
 ///
 /// The rows of folders and of native Google Docs do not tell, as they stay when those are
 /// deleted while the daemon is stopped.
@@ -589,13 +590,24 @@ pub async fn missing_files(
             .or_default()
             .push(conflict.conflict_relative_path);
     }
+    let rows = items::list_for_mapping(conn, mapping_id).await?;
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    for (_, id, to) in renames::queued_with_a_path(conn, mapping_id).await? {
+        if let Some(row) = rows.iter().find(|row| row.id == id) {
+            renamed.push((row.relative_path.clone(), to));
+        }
+    }
     let mut missing = Vec::new();
-    for item in items::list_for_mapping(conn, mapping_id).await? {
+    for item in rows {
         if item.kind != ItemKind::File || item.remote_id.is_none() {
             continue;
         }
         let mut paths = set_aside.remove(&item.id.0).unwrap_or_default();
         paths.push(item.relative_path.clone());
+        paths.extend(renamed.iter().filter_map(|(from, to)| {
+            let below = item.relative_path.strip_prefix(from.as_str())?;
+            (below.is_empty() || below.starts_with('/')).then(|| format!("{to}{below}"))
+        }));
         let is_expected = deletion_is_to_queue(conn, &item, &ignore).await?
             && !clashes::is_leaving(conn, &item).await?
             && !(item.is_import_pending()
@@ -1083,6 +1095,51 @@ mod tests {
         assert!(!missing().await.is_empty());
         std::fs::write(root.join("d/b.txt"), "b").unwrap();
         assert!(missing().await.is_empty());
+    }
+
+    /// The queue as an earlier version left it, see [`resume_local_renames`].
+    #[tokio::test]
+    async fn a_file_renamed_by_an_earlier_version_is_found_at_its_new_path() {
+        let renames = [("d", "e"), ("d/sub", "e/s"), ("a.txt", "b.txt")];
+        for (on_disk, found) in [
+            ("d/sub/x.txt", true),
+            ("e/sub/x.txt", true),
+            ("e/s/x.txt", true),
+            ("b.txt", true),
+            ("d2/y.txt", true),
+            ("e2/y.txt", false),
+            ("stray.txt", false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("root");
+            let on_disk = root.join(on_disk);
+            std::fs::create_dir_all(on_disk.parent().unwrap()).unwrap();
+            std::fs::write(&on_disk, "v").unwrap();
+            let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+            let conn = db.connection();
+            let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+            let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+                .await
+                .unwrap();
+            for dir in ["d", "d/sub", "d2"] {
+                record_synced_dir(&db, mapping_id, dir, dir).await.unwrap();
+            }
+            for file in ["a.txt", "d/sub/x.txt", "d2/y.txt"] {
+                record_synced_item(&db, mapping_id, file, Some(file.into()), 1, "m".into())
+                    .await
+                    .unwrap();
+            }
+            for (from, to) in renames {
+                let item = items::get_by_relative_path(conn, mapping_id, from).await;
+                let payload = serde_json::json!({ "new_relative_path": to }).to_string();
+                let id = item.unwrap().unwrap().id;
+                ops::enqueue(conn, id, Operation::RenameRemote, Some(&payload), 1)
+                    .await
+                    .unwrap();
+            }
+            let missing = missing_files(&db, mapping_id, &root, &[]).await.unwrap();
+            assert_eq!(missing.is_empty(), found, "{}", on_disk.display());
+        }
     }
 
     #[test]

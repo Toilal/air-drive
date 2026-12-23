@@ -688,7 +688,8 @@ Not looked for: a file whose deletion, or that of a folder above it, is queued o
 one from Drive that was never written here, and one with an ignored name. Folders and native
 Google Docs are not either, as the start-up scan keeps their rows when they are deleted while
 the daemon is stopped. The local version of a file in [conflict](#conflicts), set aside, stands
-for that file.
+for that file, and so does what is at the path of a rename queued by a version whose rows had
+not followed (see [Startup catch-up](#startup-catch-up)).
 
 - In a terminal, the user is asked. On yes, the start goes on and the scan queues the
   deletions.
