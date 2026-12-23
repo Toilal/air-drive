@@ -74,7 +74,7 @@ daemon performs the initial reconciliation pass automatically. On an interactive
 terminal it asks for confirmation first — so a wrong `local_path` or an
 unexpected full download can be vetoed — and proceeds without prompting when
 stdin is not a TTY (systemd, scripts, CI). Declining at the prompt exits without
-starting.
+starting. What changes on either side while the pass runs is synced right after it.
 
 When the local folder holds **none of the files that were synced**, its disk is probably not
 mounted (removable, encrypted or network disk), and air-drive does not take the files for

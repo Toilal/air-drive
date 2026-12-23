@@ -456,6 +456,11 @@ the resolved path: if a row already exists there, the change is the echo of a
 local create whose remote-id link is still pending, and it is suppressed — the
 upload op owns linking the id.
 
+The row there can also be that of another Drive file, trashed or renamed in the same batch, as
+when an application saves by a new file of the same name. The new one then waits: the change
+cursor stays until the other one has left the path, and the next poll reads the new one again
+(`waits_for_its_path`). What was applied is not applied again meanwhile.
+
 A pure **remote rename / move** of a regular file (same `remote_id`, unchanged
 md5, but a different resolved path) would otherwise be indistinguishable from an
 echo and dropped. So `apply_remote` checks the resolved path *before* the md5
@@ -529,7 +534,8 @@ the account or either folder, with everything that describes the former ones
 (`mapping::reset_sync_state`): rows of another folder would have the start-up scan take
 their files for deleted. The pass:
 
-1. Walks the local tree and the remote tree once.
+1. Asks Drive for the change cursor (`changes.getStartPageToken`), then walks the local tree
+   and the remote tree once.
 2. Reconciles directories on both sides (so empty folders propagate and every
    remote parent folder exists, with its id cached, before any file moves).
 3. Writes a local shortcut + `skipped` row for each native Google Doc.
@@ -538,8 +544,10 @@ their files for deleted. The pass:
    continuous watcher applies, so a pattern means the same thing during bootstrap
    and steady state.
 5. Records the `both` files that have the same md5. With another one, the file from Drive
-   is to keep the name, but nothing is changed here: the local one is queued for `upload` as a
-   new file, which [finds the other one](#from-events-to-operations) on Drive.
+   is to keep the name, but nothing is changed here: once the transfers are over, the local one
+   is queued for `upload` as a new file, which
+   [finds the other one](#from-events-to-operations) on Drive. If it was deleted meanwhile, the
+   one from Drive is queued for `download`.
 6. Fetches the `remote-only` set (`reconcile/downloads.rs`) by batches of 1,000 files or 1 GiB
    at most, one [`SyncEngine::bulk_download`](architecture.md#sync-engine) each, so that the
    files appear as the sync goes. The engine writes to `.air-drive-partial/first-sync/`, never
@@ -565,8 +573,19 @@ their files for deleted. The pass:
    when Drive still has the same content. The rest of that folder is dropped before the first
    batch, and the folder is gone once the downloads are over.
 7. Creates the `local-only` files on Drive, as described [below](#uploads-of-the-first-sync).
-8. Captures a Drive `changes.getStartPageToken` baseline **last**, so the
-   continuous loop only sees events that happened *after* the initial pass.
+8. Persists the change cursor **last**.
+
+What changes during the pass, which can last for hours, is synced after it:
+
+- **On Drive**: the cursor is older than the walk, so the first poll reports it, along with
+  what the pass did itself. The rows tell the latter apart, like any other echo.
+- **On the computer**: the [start-up scan](#startup-catch-up) runs once the watcher is on.
+
+The pass fails when the folder at the local path is no longer the one it started with, as when
+its disk was unmounted: the scan would take every file recorded for deleted. This is looked at
+before the downloads are recorded, as they may be in the bare folder, and before the cursor is
+stored. The next start then [looks for the files](#none-of-the-synced-files-is-there) recorded
+before.
 
 The reconciler owns every policy decision here — the engine only moves the exact paths it is
 handed, so the transfers can never sync an ignored or native-Doc file, nor replace either
@@ -767,27 +786,28 @@ had not reached Drive. A `rename_remote` with a path in its payload was queued b
 whose rows had not followed: they do now, unless the disk tells that the rename was undone.
 
 The event paths only see changes that happen *while the daemon runs*. A change
-made while it was stopped is recovered at the next start, from both sides:
+made while it was stopped, or during the initial reconciliation, is recovered at start, from
+both sides:
 
 - **Remote**: the change poller resumes from the persisted `pageToken`, so every
   Drive delta since the last run is replayed through `apply_remote` (conflicts
   included).
-- **Local**: inotify wasn't running while the daemon was down, so a dedicated
+- **Local**: inotify wasn't running meanwhile, so a dedicated
   **startup local scan** (`reconcile::startup_local_scan`) diffs the local tree
   against `sync_item` (the last-synced fingerprints) and feeds the differences —
   new/modified/deleted files — through `apply_local` as synthesized watch events.
   What was never sent and is gone is simply forgotten.
   It reuses the continuous pipeline's three-way conflict + echo handling and does
-  **not** touch the change cursor. It runs on every **restart** (when a change
-  cursor already exists); it is skipped on the first sync, where the initial
-  reconciliation has just converged everything. The scan asks Drive nothing: what
+  **not** touch the change cursor. It runs at every start, after the initial
+  reconciliation if there is one. The scan asks Drive nothing: what
   it finds is queued, and waits as long as [Drive is unreachable](#failure-handling-and-back-off).
   What changed on Drive too is found by the operations, which look at the version it has
   just before they [replace](#from-events-to-operations) or
   [delete](#a-new-version-on-drive-of-what-is-deleted-locally) it. A missing file whose
   `download` is queued is not taken for deleted: it is about to be written, and the local
   version may have been set aside for a [conflict](#conflicts). The scan looks for missing
-  files only: a folder deleted while the daemon was stopped stays on Drive, empty.
+  files only: a folder deleted while the daemon was stopped, or during the initial
+  reconciliation, stays on Drive, empty.
 
 ## Safety net
 

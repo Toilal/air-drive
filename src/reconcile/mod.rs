@@ -5,9 +5,9 @@
 //! folders propagate and every dir is persisted as a `kind='dir'` `sync_item`),
 //! then classifies every leaf as `local-only`, `remote-only`, or `both`, and
 //! dispatches `upload` / `download` to the configured [`SyncEngine`] until the
-//! queue drains. After convergence it captures a Drive
-//! `changes.getStartPageToken` baseline so the continuous-sync loop only sees
-//! events that happened *after* the initial pass.
+//! queue drains. The Drive `changes.getStartPageToken` it stores at the end is
+//! asked for before the walk, so that the continuous-sync loop sees what changed
+//! *during* the initial pass, along with what the pass did itself.
 //!
 //! A file that is on both sides with the same md5 is only recorded in `sync_item`. With
 //! another content it is queued like a new local file, whose upload opens a conflict: the one
@@ -22,6 +22,7 @@ pub mod shortcut;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -90,6 +91,9 @@ pub async fn initial(
 ) -> Result<()> {
     let ignore = crate::watch::build_ignore_matcher(ignore_patterns)?;
 
+    // What changes on Drive from here on is for the first poll to report.
+    let token = start_page_token(http).await?;
+    let folder = identity_of(local_root)?;
     let local_entries = walk_local(local_root, symlinks)?;
     let mut remote_entries = walk_remote(http, remote_root_id).await?;
     forget_what_moved(http, db, mapping_id, remote_root_id, &mut remote_entries).await?;
@@ -185,6 +189,7 @@ pub async fn initial(
         db,
         mapping_id,
         local_root,
+        folder,
     };
     let mut to_download: Vec<&RemoteEntry> = Vec::new();
     let mut uploads: Vec<String> = Vec::new();
@@ -235,7 +240,8 @@ pub async fn initial(
     // Both-sides files: the same content is recorded as synced, without any transfer. One
     // that differs is only queued: the operations look at both sides just before they change
     // anything. A new version from Drive of a file that an interrupted pass had synced is
-    // downloaded, anything else is a local change.
+    // downloaded, anything else is a local change, queued once the transfer is over.
+    let mut unsettled: Vec<&str> = Vec::new();
     for local in &local_files {
         let path = local.relative_path.as_str();
         let Some(on_drive) = remote_by_path.get(path) else {
@@ -244,8 +250,10 @@ pub async fn initial(
         if is_ignored(&ignore, path) {
             continue;
         }
-        let local_path = local_root.join(path);
-        let (size, md5) = fingerprint::compute_local(&local_path).await?;
+        let Some((size, md5)) = fingerprint_if_there(&local_root.join(path)).await? else {
+            unsettled.push(path);
+            continue;
+        };
         let is_same = |r: &&&RemoteEntry| r.md5.as_deref() == Some(md5.as_str()) && r.size == size;
         if let Some(same) = on_drive.iter().find(is_same) {
             let id = Some(same.id.clone());
@@ -268,8 +276,7 @@ pub async fn initial(
             let op = Operation::Download;
             ops::enqueue(db.connection(), row.id, op, Some(&payload), unix_now()).await?;
         } else {
-            let event = WatchEvent::Modified(local_path);
-            continuous::apply_local(event, db, mapping_id, local_root, symlinks).await?;
+            unsettled.push(path);
         }
     }
 
@@ -296,18 +303,69 @@ pub async fn initial(
     };
     first_uploads.run(uploads).await?;
 
-    // 5. Persist the changes-cursor baseline AFTER convergence so the continuous loop
-    //    doesn't replay events the initial pass already covered.
-    let cursor_body = http.get_json("changes/startPageToken", &[]).await?;
-    let token = cursor_body
-        .get("startPageToken")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| Error::Drive("missing startPageToken in response".into()))?
-        .to_owned();
+    for path in unsettled {
+        if local_root.join(path).is_file() {
+            let event = WatchEvent::Modified(local_root.join(path));
+            continuous::apply_local(event, db, mapping_id, local_root, symlinks).await?;
+        } else if items::get_by_relative_path(db.connection(), mapping_id, path)
+            .await?
+            .is_none()
+            && let Some(remote) = remote_by_path[path].iter().find(|r| r.md5.is_some())
+        {
+            // Deleted since the listing: the version from Drive was never here.
+            downloads.queue(remote).await?;
+        }
+    }
+
+    ensure_same_folder(local_root, folder)?;
+
+    // 5. Persist the changes cursor last: without it, the next start makes the pass again.
     cursor::set(db.connection(), mapping_id, &token, unix_now()).await?;
     tracing::info!("initial reconciliation complete");
 
     Ok(())
+}
+
+/// The device and the inode of a folder.
+fn identity_of(folder: &Path) -> Result<(u64, u64)> {
+    let meta = std::fs::metadata(folder)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// Fail when another folder is at `root` than the one that had this identity: its disk was
+/// unmounted, or another one mounted there. The files recorded would be taken for deleted. As
+/// the cursor is not stored, the next start looks for them first.
+fn ensure_same_folder(root: &Path, identity: (u64, u64)) -> Result<()> {
+    if identity_of(root)? == identity {
+        return Ok(());
+    }
+    Err(Error::Mapping(format!(
+        "another folder is at `{}` since the first synchronization started: its disk was \
+         probably unmounted. It starts over at the next start",
+        root.display()
+    )))
+}
+
+async fn start_page_token(http: &DriveHttp) -> Result<String> {
+    let body = http.get_json("changes/startPageToken", &[]).await?;
+    body.get("startPageToken")
+        .and_then(|x| x.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| Error::Drive("missing startPageToken in response".into()))
+}
+
+fn is_gone(kind: ErrorKind) -> bool {
+    use ErrorKind::{IsADirectory, NotADirectory, NotFound};
+    matches!(kind, NotFound | NotADirectory | IsADirectory)
+}
+
+/// [`fingerprint::compute_local`], or `None` when the file is gone.
+async fn fingerprint_if_there(path: &Path) -> Result<Option<(i64, String)>> {
+    match fingerprint::compute_local(path).await {
+        Ok(found) => Ok(Some(found)),
+        Err(Error::Io(e)) if is_gone(e.kind()) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Match the relative path of a **file** against the watcher's ignore globs — by name
@@ -338,9 +396,9 @@ pub async fn resume_local_renames(db: &Db, mapping_id: MappingId, local_root: &P
     Ok(())
 }
 
-/// Replay local changes that occurred while the daemon was stopped: diff the
-/// local tree against the last-synced fingerprints in `sync_item` and feed the
-/// differences through [`continuous::apply_local`] as synthesized watch events.
+/// Replay local changes that occurred while the daemon did not watch, stopped or making the
+/// initial reconciliation: diff the local tree against the last-synced fingerprints in
+/// `sync_item` and feed the differences through [`continuous::apply_local`] as synthesized watch events.
 /// The change cursor is intentionally **not** touched — remote-side offline
 /// changes are recovered by the change poller from the persisted cursor.
 ///
@@ -348,9 +406,7 @@ pub async fn resume_local_renames(db: &Db, mapping_id: MappingId, local_root: &P
 /// What it has is compared just before it is replaced or deleted ([`SyncEngine::update`],
 /// [`SyncEngine::delete_remote`]), so a concurrent remote edit is never overwritten.
 ///
-/// Runs on every daemon start. On the very first start it is a near-no-op: the
-/// initial reconciliation already converged every path. Returns the number of
-/// replayed events (for logging).
+/// Runs on every daemon start. Returns the number of replayed events (for logging).
 pub async fn startup_local_scan(
     db: &Db,
     mapping_id: MappingId,
@@ -802,11 +858,14 @@ async fn record_synced_item(
     size: i64,
     md5: String,
 ) -> Result<()> {
-    // Idempotent on re-run of an interrupted initial pass — see `record_synced_dir`.
-    if items::get_by_relative_path(db.connection(), mapping_id, relative_path)
-        .await?
-        .is_some()
-    {
+    // An interrupted initial pass may have recorded the row with a former version.
+    let conn = db.connection();
+    if let Some(row) = items::get_by_relative_path(conn, mapping_id, relative_path).await? {
+        if row.remote_id == remote_id {
+            let (size, md5) = (Some(size), Some(md5.as_str()));
+            items::update_fingerprint(conn, row.id, size, md5, unix_now()).await?;
+            items::mark_synced_if_pending(conn, row.id).await?;
+        }
         return Ok(());
     }
     items::insert(
