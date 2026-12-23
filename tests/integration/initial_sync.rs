@@ -651,6 +651,8 @@ async fn us1_8_initial_sync_rerun_is_idempotent_after_lost_cursor() {
 // a file that differs on both sides is a conflict from the first pass on
 // ---------------------------------------------------------------------------
 
+const T_SETTLED: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn start(fx: &common::FsFixture, mock: &DriveMock) {
     let mut cmd = air_drive_cmd(fx, mock);
     cmd.arg("start");
@@ -675,6 +677,34 @@ fn conflicts(fx: &common::FsFixture) -> Vec<(String, String)> {
     })
 }
 
+async fn daemon(fx: &common::FsFixture, mock: &DriveMock) -> common::DaemonProcess {
+    common::DaemonProcess::spawn(fx, mock, &["--remote-poll-interval", "10"]).await
+}
+
+fn seed(fx: &common::FsFixture, root_id: &str) {
+    fx.write_default_config();
+    fx.write_token_file();
+    seed_account(fx, "alice@example.com");
+    seed_mapping(fx, &fx.local_dir.to_string_lossy(), root_id);
+}
+
+/// Wait for a conflict of `path`, `mine` here and `theirs` on Drive, to be on both sides.
+async fn keeps_both(fx: &common::FsFixture, mock: &DriveMock, root_id: &str, path: &str) {
+    let settled = common::wait_until(T_SETTLED, || async {
+        let opened = conflicts(fx);
+        let [(original, copy)] = opened.as_slice() else {
+            return false;
+        };
+        let expected = [
+            (copy.clone(), b"mine".to_vec()),
+            (path.to_owned(), b"theirs".to_vec()),
+        ];
+        original == path && fx.walk_local() == expected && on_drive(mock, root_id) == expected
+    });
+    let (here, there) = (fx.walk_local(), on_drive(mock, root_id));
+    assert!(settled.await, "{here:?} {there:?} {:?}", conflicts(fx));
+}
+
 #[tokio::test]
 async fn us1_10_file_that_differs_on_both_sides_is_kept_as_a_conflict_copy() {
     let mock = DriveMock::start().await;
@@ -683,36 +713,108 @@ async fn us1_10_file_that_differs_on_both_sides_is_kept_as_a_conflict_copy() {
     let theirs = mock.insert_file(Some(&docs), "a.txt", b"theirs");
     let fx = fs_fixture();
     fx.populate_local(&[("docs/a.txt", b"mine" as &[u8])]);
-    fx.write_default_config();
-    fx.write_token_file();
-    seed_account(&fx, "alice@example.com");
-    seed_mapping(&fx, &fx.local_dir.to_string_lossy(), &root_id);
+    seed(&fx, &root_id);
 
-    start(&fx, &mock);
+    let first = daemon(&fx, &mock).await;
+    keeps_both(&fx, &mock, &root_id, "docs/a.txt").await;
+    first.shutdown().await;
     let opened = conflicts(&fx);
-    let [(original, copy)] = opened.as_slice() else {
-        panic!("one conflict should be open: {opened:?}");
-    };
-    assert_eq!(original, "docs/a.txt");
-    let expected = [
-        (copy.clone(), b"mine".to_vec()),
-        ("docs/a.txt".to_owned(), b"theirs".to_vec()),
-    ];
-    let is_as_expected = || {
-        assert_eq!(fx.walk_local(), expected);
-        assert_eq!(on_drive(&mock, &root_id), expected);
-        assert_eq!(mock.state.lock().unwrap().files[&theirs].name, "a.txt");
-        assert_eq!(conflicts(&fx), opened);
-    };
-    is_as_expected();
+    assert_eq!(mock.state.lock().unwrap().files[&theirs].name, "a.txt");
 
     let changes = mock.state.lock().unwrap().change_log.len();
-    let args = ["--remote-poll-interval", "10"];
-    let daemon = common::DaemonProcess::spawn(&fx, &mock, &args).await;
+    let second = daemon(&fx, &mock).await;
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    daemon.shutdown().await;
-    is_as_expected();
+    second.shutdown().await;
+    keeps_both(&fx, &mock, &root_id, "docs/a.txt").await;
+    assert_eq!(conflicts(&fx), opened);
     assert_eq!(mock.state.lock().unwrap().change_log.len(), changes);
+}
+
+/// The local file cannot be set aside during the first run.
+#[cfg(unix)]
+#[tokio::test]
+async fn us1_10_file_that_differs_in_a_read_only_folder_is_kept_once_it_is_writable() {
+    use std::os::unix::fs::PermissionsExt;
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let docs = mock.insert_folder(Some(&root_id), "docs");
+    mock.insert_file(Some(&docs), "a.txt", b"theirs");
+    let fx = fs_fixture();
+    fx.populate_local(&[("docs/a.txt", b"mine" as &[u8])]);
+    seed(&fx, &root_id);
+    let set_mode = |mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(fx.local_dir.join("docs"), permissions).unwrap();
+    };
+
+    set_mode(0o555);
+    let first = daemon(&fx, &mock).await;
+    let failed = common::wait_until(T_SETTLED, || async {
+        with_state_db(&fx, |c| {
+            let failed = "SELECT EXISTS (SELECT 1 FROM pending_operation WHERE attempts > 0)";
+            c.query_row(failed, [], |r| r.get::<_, bool>(0)).unwrap()
+        })
+    });
+    let failed = failed.await;
+    set_mode(0o755);
+    assert!(failed);
+    first.shutdown().await;
+    let second = daemon(&fx, &mock).await;
+    keeps_both(&fx, &mock, &root_id, "docs/a.txt").await;
+    second.shutdown().await;
+}
+
+/// A pass that was interrupted had synced the file, which Drive has a new version of.
+#[tokio::test]
+async fn us1_10_file_saved_while_its_new_version_is_downloaded_is_kept() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let id = mock.insert_file(Some(&root_id), "a.txt", b"v0");
+    let fx = fs_fixture();
+    seed(&fx, &root_id);
+    start(&fx, &mock);
+    with_state_db(&fx, |c| {
+        c.execute("DELETE FROM drive_change_cursor", []).unwrap();
+    });
+    {
+        let mut st = mock.state.lock().unwrap();
+        let file = st.files.get_mut(&id).unwrap();
+        file.content = b"theirs".to_vec();
+        file.md5 = hex_md5(b"theirs");
+        st.downloads.started = 0;
+        st.downloads.delay = std::time::Duration::from_secs(3);
+    }
+    let daemon = daemon(&fx, &mock).await;
+    let started = common::wait_until(T_SETTLED, || async {
+        mock.state.lock().unwrap().downloads.started > 0
+    });
+    assert!(started.await);
+    fx.populate_local(&[("a.txt", b"mine" as &[u8])]);
+    keeps_both(&fx, &mock, &root_id, "a.txt").await;
+    daemon.shutdown().await;
+}
+
+/// Drive has two files of that name.
+#[tokio::test]
+async fn us1_10_file_that_is_one_of_those_of_its_name_on_drive_is_no_conflict() {
+    for contents in [["v0", "v1"], ["v1", "v0"]] {
+        let mock = DriveMock::start().await;
+        let root_id = mock.insert_folder(None, "Sync");
+        for content in contents {
+            mock.insert_file(Some(&root_id), "a.txt", content.as_bytes());
+        }
+        let fx = fs_fixture();
+        fx.populate_local(&[("a.txt", b"v0" as &[u8])]);
+        seed(&fx, &root_id);
+        let changes = mock.state.lock().unwrap().change_log.len();
+        let daemon = daemon(&fx, &mock).await;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        daemon.shutdown().await;
+        assert_eq!(fx.walk_local(), [("a.txt".to_owned(), b"v0".to_vec())]);
+        assert_eq!(conflicts(&fx), []);
+        assert_eq!(on_drive(&mock, &root_id).len(), 2);
+        assert_eq!(mock.state.lock().unwrap().change_log.len(), changes);
+    }
 }
 
 /// The first pass was interrupted once `a.txt` was synced: only what changed since on both

@@ -10,7 +10,8 @@
 //! events that happened *after* the initial pass.
 //!
 //! A file that is on both sides with the same md5 is only recorded in `sync_item`. With
-//! another content it is a conflict ([`conflict`]): the one from Drive keeps the name.
+//! another content it is queued like a new local file, whose upload opens a conflict: the one
+//! from Drive keeps the name.
 
 pub mod conflict;
 pub mod continuous;
@@ -31,7 +32,7 @@ use crate::engine::{BulkDownload, BulkUpload, SyncEngine};
 use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::cursor;
-use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem};
+use crate::state::items::{self, ItemKind, ItemState, NewSyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
 use crate::state::renames;
@@ -91,10 +92,12 @@ pub async fn initial(
     let local_files: Vec<&LocalEntry> = local_entries.iter().filter(|e| !e.is_dir).collect();
     let remote_files: Vec<&RemoteEntry> = remote_entries.iter().filter(|e| !e.is_dir).collect();
 
-    let remote_by_path: HashMap<&str, &RemoteEntry> = remote_files
-        .iter()
-        .map(|r| (r.relative_path.as_str(), *r))
-        .collect();
+    // Drive can have several files of the same name in a folder.
+    let mut remote_by_path: HashMap<&str, Vec<&RemoteEntry>> = HashMap::new();
+    for remote in &remote_files {
+        let same_path = remote_by_path.entry(&remote.relative_path).or_default();
+        same_path.push(remote);
+    }
     let local_paths: HashSet<&str> = local_files
         .iter()
         .map(|e| e.relative_path.as_str())
@@ -175,8 +178,8 @@ pub async fn initial(
     //    native Docs, conflicts) is resolved *here*, by inclusion/exclusion.
     let mut downloads: Vec<BulkDownload> = Vec::new();
     let mut uploads: Vec<BulkUpload> = Vec::new();
-    // Files we'll record as synced once the download succeeds.
-    let mut downloaded: Vec<(&str, &str, i64, String)> = Vec::new();
+    // remote-only files we'll record as synced once the download succeeds.
+    let mut remote_only: Vec<(&str, &str, i64, String)> = Vec::new();
 
     // Remote-only → download (skip ignored, skip md5-less which §1 handled).
     for remote in &remote_files {
@@ -193,7 +196,7 @@ pub async fn initial(
             remote_id: remote.id.clone(),
             rel_path: remote.relative_path.clone(),
         });
-        downloaded.push((&remote.relative_path, &remote.id, remote.size, md5));
+        remote_only.push((&remote.relative_path, &remote.id, remote.size, md5));
     }
 
     // Local-only → upload (skip ignored, skip shortcut pointers we wrote).
@@ -226,12 +229,13 @@ pub async fn initial(
         });
     }
 
-    // Both-sides files: the same content is recorded as synced, without any transfer.
-    // Otherwise, as in every conflict, the file from Drive keeps the name, and the local one
-    // is uploaded as a conflict copy.
+    // Both-sides files: the same content is recorded as synced, without any transfer. One
+    // that differs is only queued: the operations look at both sides just before they change
+    // anything. A new version from Drive of a file that an interrupted pass had synced is
+    // downloaded, anything else is a local change.
     for local in &local_files {
         let path = local.relative_path.as_str();
-        let Some(remote) = remote_by_path.get(path) else {
+        let Some(on_drive) = remote_by_path.get(path) else {
             continue;
         };
         if is_ignored(&ignore, path) {
@@ -239,60 +243,31 @@ pub async fn initial(
         }
         let local_path = local_root.join(path);
         let (size, md5) = fingerprint::compute_local(&local_path).await?;
-        let id = remote.id.as_str();
-        let Some(remote_md5) = remote.md5.clone() else {
-            tracing::info!(
-                relative_path = path,
-                "a Drive file with no md5 has this name — leaving the local one for the next start"
-            );
-            continue;
-        };
-        if remote_md5 == md5 && remote.size == size {
-            record_synced_item(db, mapping_id, path, Some(id.to_owned()), size, md5).await?;
+        let is_same = |r: &&&RemoteEntry| r.md5.as_deref() == Some(md5.as_str()) && r.size == size;
+        if let Some(same) = on_drive.iter().find(is_same) {
+            let id = Some(same.id.clone());
+            record_synced_item(db, mapping_id, path, id, size, md5).await?;
             continue;
         }
-
-        // An interrupted pass may have synced the file already.
         let row = items::get_by_relative_path(db.connection(), mapping_id, path).await?;
-        if row.as_ref().is_some_and(|r| r.state == ItemState::Skipped) {
-            continue;
-        }
-        let row = row.filter(|r| r.remote_id.as_deref() == Some(id) && r.trashed_at.is_none());
-        let synced = row.as_ref().and_then(|r| r.synced_md5());
-        if let Some(row) = &row
-            && synced == Some(remote_md5.as_str())
+        if let Some(row) = row.filter(|row| row.trashed_at.is_none())
+            && let Some(linked) = on_drive
+                .iter()
+                .find(|r| Some(&r.id) == row.remote_id.as_ref())
+            && let Some(remote_md5) = linked.md5.as_deref()
+            && row.synced_md5() != Some(remote_md5)
         {
-            ops::enqueue(db.connection(), row.id, Operation::Upload, None, unix_now()).await?;
-            continue;
-        }
-        if synced != Some(md5.as_str()) {
-            let item = record_synced_item(
-                db,
-                mapping_id,
-                path,
-                Some(id.to_owned()),
-                remote.size,
-                remote_md5.clone(),
-            )
-            .await?;
-            let copy = conflict::open_conflict(db, item, &local_path, path, local_root, unix_now())
-                .await?;
-            let copy = conflict::strip_root(&copy, local_root)?;
-            let (parent_rel, name) = split_parent(&copy);
-            uploads.push(BulkUpload {
-                remote_parent_id: remote_folder_ids
-                    .get(parent_rel)
-                    .cloned()
-                    .unwrap_or_else(|| remote_root_id.to_owned()),
-                name: name.to_owned(),
-                rel_path: copy,
+            let payload = ops::encode_payload(&ops::DownloadPayload {
+                remote_id: linked.id.clone(),
+                size: linked.size,
+                md5: remote_md5.to_owned(),
             });
+            let op = Operation::Download;
+            ops::enqueue(db.connection(), row.id, op, Some(&payload), unix_now()).await?;
+        } else {
+            let event = WatchEvent::Modified(local_path);
+            continuous::apply_local(event, db, mapping_id, local_root, symlinks).await?;
         }
-        downloads.push(BulkDownload {
-            remote_id: id.to_owned(),
-            rel_path: path.to_owned(),
-        });
-        downloaded.push((path, id, remote.size, remote_md5));
     }
 
     // 3. Bulk transfer. One batched call per direction (see `SyncEngine`):
@@ -312,10 +287,10 @@ pub async fn initial(
         .bulk_upload(&uploads, local_root, remote_root_id)
         .await?;
 
-    // 4. Record state for the transferred files. Downloaded files take the
+    // 4. Record state for the transferred files. Remote-only files take the
     //    md5/size/id from the pre-transfer remote walk (the download reproduced
     //    that content locally).
-    for (rel, id, size, md5) in downloaded {
+    for (rel, id, size, md5) in remote_only {
         record_synced_item(db, mapping_id, rel, Some(id.to_owned()), size, md5).await?;
     }
 
@@ -784,8 +759,6 @@ async fn record_skipped_shortcut(
     Ok(())
 }
 
-/// Record a file that is the same on both sides. Its row can be there already, from a pass that
-/// was interrupted: it takes what this one found. Returns its id.
 async fn record_synced_item(
     db: &Db,
     mapping_id: MappingId,
@@ -793,20 +766,16 @@ async fn record_synced_item(
     remote_id: Option<String>,
     size: i64,
     md5: String,
-) -> Result<ItemId> {
-    let conn = db.connection();
-    if let Some(row) = items::get_by_relative_path(conn, mapping_id, relative_path).await? {
-        if row.state != ItemState::Skipped && row.trashed_at.is_none() {
-            if let Some(remote_id) = &remote_id {
-                items::set_remote_id(conn, row.id, remote_id).await?;
-            }
-            items::update_fingerprint(conn, row.id, Some(size), Some(&md5), unix_now()).await?;
-            items::mark_synced_if_pending(conn, row.id).await?;
-        }
-        return Ok(row.id);
+) -> Result<()> {
+    // Idempotent on re-run of an interrupted initial pass — see `record_synced_dir`.
+    if items::get_by_relative_path(db.connection(), mapping_id, relative_path)
+        .await?
+        .is_some()
+    {
+        return Ok(());
     }
     items::insert(
-        conn,
+        db.connection(),
         &NewSyncItem {
             mapping_id,
             relative_path: relative_path.to_owned(),
@@ -819,7 +788,8 @@ async fn record_synced_item(
             state: ItemState::Synced,
         },
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

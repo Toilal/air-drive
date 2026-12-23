@@ -538,8 +538,8 @@ their files for deleted. The pass:
    continuous watcher applies, so a pattern means the same thing during bootstrap
    and steady state.
 5. Records the `both` files that have the same md5. With another one, the file from Drive
-   keeps the name: the local one becomes a [conflict](#conflicts) copy, which joins the
-   `local-only` set, and the one from Drive joins the `remote-only` set.
+   is to keep the name, but nothing is changed here: the local one is queued for `upload` as a
+   new file, which [finds the other one](#from-events-to-operations) on Drive.
 6. Moves the `local-only` and `remote-only` sets in **two batched transfers** via
    [`SyncEngine::bulk_upload`] / `bulk_download` (see
    [architecture](architecture.md#sync-engine)), then re-walks the remote once to
@@ -549,13 +549,13 @@ their files for deleted. The pass:
 
 The reconciler owns every policy decision here — the engine only moves the exact paths it is
 handed, so the bulk transfer can never sync an ignored or native-Doc file, nor replace either
-version of a conflicting one. A local file with the name of a Drive file that has no md5 is
-left where it is, for the scan of the next start.
+version of a conflicting one.
 
 Persisting the cursor last means an interrupted initial pass leaves files copied
 but no cursor; the next `start` simply re-runs the (idempotent) pass — md5-equal
 files are recorded without re-transfer. A `both` file that such a pass had synced, and that
-changed on one side only since, is no conflict: the new version is uploaded or downloaded.
+changed on one side only since, is no conflict: its new version is uploaded, or queued for
+`download`.
 
 ## Conflicts
 
