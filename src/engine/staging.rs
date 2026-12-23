@@ -1,16 +1,16 @@
 //! Download staging — atomic rename + orphan cleanup.
 //!
 //! Both [`super::http::HttpEngine`] and [`super::rclone::RcloneEngine`] stage downloads
-//! into `<local_root>/.air-drive-partial/<op-id>` and only `rename(2)` them into the
-//! final location once the bytes are fully written. The rename is atomic on the same
-//! filesystem (POSIX guarantee), which means a crash mid-download never leaves a
-//! truncated file at the destination path.
+//! into `<local_root>/.air-drive-partial/<op-id>`, or below [`first_sync_dir`] for the first
+//! sync, and the bytes reach the final location only once they are all written. That last step
+//! is atomic, which means a crash mid-download never leaves a truncated file at the destination
+//! path.
 //!
 //! The destination can be edited, renamed or deleted at any time: [`Staged::promote`] writes
 //! nothing over a file that is not the one the caller compared.
 //!
-//! On daemon startup, [`cleanup_orphans`] sweeps any leftovers under
-//! `.air-drive-partial/` from a previous crash.
+//! On daemon startup, [`cleanup_orphans`] sweeps the single files that a previous crash left.
+//! What a first sync received stays, for the next one to use.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
