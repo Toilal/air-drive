@@ -546,12 +546,11 @@ their files for deleted. The pass:
    to the synced folder, which can change at any time. After a batch, each file:
    - is moved to its path when nothing is there, and recorded with the size and md5 of what was
      received;
-   - is not placed when a file was created there meanwhile. That one is queued for `upload` as
-     a new file, which [finds the other one](#from-events-to-operations) on Drive: linked when
-     the content is the same, otherwise a [conflict](#conflicts), the one from Drive keeping the
-     name;
-   - gets the row and the queued `download` of a new file of Drive when it was not received, or
-     cannot be put in place. rclone writes a few characters otherwise in a name (a line break or
+   - otherwise gets the row and the queued `download` of a new file of Drive. A file created
+     there meanwhile is compared with it once it is downloaded: linked when the content is the
+     same, otherwise a [conflict](#conflicts), the one from Drive keeping the name. If it is gone
+     by then, the one from Drive takes its place;
+   - gets the same queued `download` when it was not received. rclone writes a few characters otherwise in a name (a line break or
      another control character, `／`, `‛`), and is not given such a name.
 
    Files of the same name in the same place on Drive are queued for `download` from the start,

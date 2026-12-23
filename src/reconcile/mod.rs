@@ -185,7 +185,6 @@ pub async fn initial(
         db,
         mapping_id,
         local_root,
-        symlinks,
     };
     let mut to_download: Vec<&RemoteEntry> = Vec::new();
     let mut uploads: Vec<String> = Vec::new();

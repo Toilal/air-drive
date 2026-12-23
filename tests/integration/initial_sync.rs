@@ -1388,6 +1388,69 @@ async fn us1_14_file_created_here_with_the_content_of_its_namesake_is_linked_to_
     assert_eq!(conflicts(&fx), []);
 }
 
+/// The local file is there when its namesake is received, and is deleted before the first sync
+/// is over or while the daemon is stopped, or stays.
+#[tokio::test]
+async fn us1_14_file_from_drive_is_here_whatever_becomes_of_its_namesake() {
+    for deleted in ["", "during", "after"] {
+        let mock = DriveMock::start().await;
+        let root_id = mock.insert_folder(None, "Sync");
+        let first = mock.insert_file(Some(&root_id), "a.txt", b"theirs");
+        let last = mock.insert_file(Some(&root_id), "b.txt", b"last");
+        let a_while = std::time::Duration::from_secs(3);
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.files.get_mut(&first).unwrap().told_size = Some(1 << 30);
+            st.downloads.delays = [(first.clone(), a_while), (last.clone(), a_while)].into();
+        }
+        let fx = fs_fixture();
+        seed(&fx, &root_id);
+        let is_asked = async |id: &String| {
+            let asked = || async { mock.state.lock().unwrap().downloads.asked.contains(id) };
+            assert!(common::wait_until(T_SETTLED, asked).await);
+        };
+        let mut cmd: tokio::process::Command = air_drive_cmd(&fx, &mock).into();
+        let mut pass = cmd.arg("start").kill_on_drop(true).spawn().unwrap();
+        is_asked(&first).await;
+        fx.populate_local(&[("a.txt", b"mine" as &[u8])]);
+        is_asked(&last).await;
+        if deleted == "during" {
+            std::fs::remove_file(fx.local_dir.join("a.txt")).unwrap();
+        }
+        assert!(pass.wait().await.unwrap().success());
+        if deleted == "after" {
+            std::fs::remove_file(fx.local_dir.join("a.txt")).unwrap();
+        }
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.files.get_mut(&first).unwrap().told_size = None;
+            st.downloads.delays.clear();
+        }
+
+        let daemon = daemon(&fx, &mock).await;
+        let settled = common::wait_until(T_SETTLED, || async {
+            let mut expected = vec![b"last".to_vec(), b"theirs".to_vec()];
+            if deleted.is_empty() {
+                expected.push(b"mine".to_vec());
+            }
+            expected.sort();
+            let contents = |files: Vec<(String, Vec<u8>)>| {
+                let mut contents: Vec<_> = files.into_iter().map(|(_, c)| c).collect();
+                contents.sort();
+                contents
+            };
+            contents(fx.walk_local()) == expected
+                && contents(on_drive(&mock, &root_id)) == expected
+                && std::fs::read(fx.local_dir.join("a.txt")).unwrap_or_default() == b"theirs"
+        });
+        let settled = settled.await;
+        daemon.shutdown().await;
+        let (here, there) = (fx.walk_local(), on_drive(&mock, &root_id));
+        assert!(settled, "{deleted}: {here:?} {there:?}");
+        assert_eq!(conflicts(&fx).len(), usize::from(deleted.is_empty()));
+    }
+}
+
 /// The first file fills a batch. The first sync is interrupted in the next one, while it waits
 /// for the last file.
 #[tokio::test]

@@ -10,9 +10,8 @@ use crate::engine::{BulkDownload, SyncEngine};
 use crate::error::Result;
 use crate::state::items;
 use crate::state::mapping::MappingId;
-use crate::watch::{LocalKind, WatchEvent, classify_local};
 
-use super::{Db, RemoteEntry, SymlinkPolicy, continuous, record_synced_item};
+use super::{Db, RemoteEntry, continuous, record_synced_item};
 
 /// A batch is over at that many files or bytes, whichever comes first.
 const BATCH_FILES: usize = 1000;
@@ -23,7 +22,6 @@ pub(super) struct Downloads<'a> {
     pub db: &'a Db,
     pub mapping_id: MappingId,
     pub local_root: &'a Path,
-    pub symlinks: SymlinkPolicy,
 }
 
 impl Downloads<'_> {
@@ -82,9 +80,9 @@ impl Downloads<'_> {
         }
     }
 
-    /// Put a file in place and record it, with the content received. It is left to the queued
-    /// operations when it was not received, or when something is there already: a local file is
-    /// then queued like any new one, whose upload finds the one from Drive.
+    /// Put a file in place and record it, with the content received. When it was not received, or
+    /// cannot be put there, its download is queued: the daemon compares it with the local file
+    /// that has its name by then, if any.
     async fn settle(&self, file: &RemoteEntry, received: Option<Staged>) -> Result<()> {
         let path = &file.relative_path;
         let Some(received) = received else {
@@ -97,13 +95,7 @@ impl Downloads<'_> {
         let local = self.local_root.join(path);
         if let Err(error) = place(&received, &local) {
             tracing::warn!(relative_path = %path, %error, "not put in place, queued");
-            if classify_local(&local, self.local_root, self.symlinks) != Some(LocalKind::File) {
-                return self.queue(file).await;
-            }
-            let created = WatchEvent::Created(local);
-            let (db, root) = (self.db, self.local_root);
-            return continuous::apply_local(created, db, self.mapping_id, root, self.symlinks)
-                .await;
+            return self.queue(file).await;
         }
         let (id, md5) = (Some(file.id.clone()), received.md5.clone());
         record_synced_item(self.db, self.mapping_id, path, id, received.size, md5).await
@@ -212,7 +204,6 @@ mod tests {
                 db: &self.db,
                 mapping_id: self.mapping_id,
                 local_root: &self.root,
-                symlinks: SymlinkPolicy::Skip,
             }
         }
 
@@ -312,35 +303,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_file_created_here_meanwhile_is_queued_as_a_new_one() {
-        let fx = Fixture::new().await;
-        fx.synced("again.txt", "again").await;
-        for path in ["again.txt", "new.txt"] {
-            fx.receive(path, "theirs");
-            fx.write(path, "mine");
-            let id = path.split('.').next().unwrap();
-            fx.settle(&on_drive(path, id, "theirs")).await;
-            assert_eq!(fx.read(path), "mine");
-            assert_eq!(fx.row(path).await.remote_id, None);
-        }
-        let expected = ["again.txt", "new.txt"].map(|p| (p.to_owned(), Operation::Upload));
-        assert_eq!(fx.queued().await, expected);
-    }
-
-    #[tokio::test]
     async fn a_file_that_cannot_be_put_in_place_is_queued_for_download() {
         let fx = Fixture::new().await;
         std::fs::create_dir(fx.root.join("a_folder.txt")).unwrap();
         fx.write("a_file", "mine");
+        fx.write("mine.txt", "mine");
+        fx.synced("again.txt", "again.txt").await;
+        fx.write("again.txt", "mine");
         std::os::unix::fs::symlink(fx.tmp.path().join("gone"), fx.root.join("a_link.txt")).unwrap();
-        let paths = ["a_folder.txt", "a_file/a.txt", "a_link.txt"];
+        let paths = [
+            "a_folder.txt",
+            "a_file/a.txt",
+            "a_link.txt",
+            "mine.txt",
+            "again.txt",
+        ];
         for path in paths {
             fx.receive(path, "theirs");
             fx.settle(&on_drive(path, path, "theirs")).await;
         }
         assert!(fx.root.join("a_folder.txt").is_dir());
-        assert_eq!(fx.read("a_file"), "mine");
+        for path in ["a_file", "mine.txt", "again.txt"] {
+            assert_eq!(fx.read(path), "mine");
+        }
         assert!(fx.root.join("a_link.txt").is_symlink());
+        for path in paths {
+            assert!(fx.row(path).await.is_import_pending());
+        }
         let expected = paths.map(|p| (p.to_owned(), Operation::Download));
         assert_eq!(fx.queued().await, expected);
     }
