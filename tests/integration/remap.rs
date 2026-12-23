@@ -170,6 +170,32 @@ async fn another_drive_folder_is_merged_and_nothing_is_deleted_on_either_side() 
 }
 
 #[tokio::test]
+async fn the_shortcuts_of_the_former_drive_folder_are_not_uploaded() {
+    let s = Synced::new().await;
+    let former = s.mock.insert_folder(None, "Former");
+    let doc = s.mock.insert_file(Some(&former), "Notes", b"");
+    {
+        let mut st = s.mock.state.lock().unwrap();
+        st.files.get_mut(&doc).unwrap().mime_type = "application/vnd.google-apps.document".into();
+    }
+    assert_eq!(s.map(&s.local(), &former), 0);
+    s.succeeds(&["start"]);
+    let local = ["Notes.gdoc", "a.txt", "docs/b.txt"];
+    assert_eq!(s.local_files(), local);
+
+    let other = s.mock.insert_folder(None, "Other");
+    assert_eq!(s.map(&s.local(), &other), 0);
+    s.succeeds(&["start"]);
+    assert_eq!(s.drive_files(&other), ["a.txt", "docs/b.txt"]);
+
+    // The start-up scan meets it too.
+    s.start().await.shutdown().await;
+    assert_eq!(s.count("pending_operation"), 0);
+    assert_eq!(s.drive_files(&other), ["a.txt", "docs/b.txt"]);
+    assert_eq!(s.local_files(), local);
+}
+
+#[tokio::test]
 async fn the_same_folders_go_on_from_where_the_sync_was() {
     let s = Synced::new().await;
     std::fs::remove_file(s.fx.local_dir.join("a.txt")).unwrap();

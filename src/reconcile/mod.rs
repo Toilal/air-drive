@@ -213,6 +213,9 @@ pub async fn initial(
                 continue; // a `.gdoc` shortcut — never upload it back
             }
         }
+        if shortcut::is_shortcut(&local_root.join(&local.relative_path)).await {
+            continue;
+        }
         let (parent_rel, name) = split_parent(&local.relative_path);
         let parent_id = remote_folder_ids
             .get(parent_rel)

@@ -472,7 +472,9 @@ files). The mime → extension/URL mapping lives in `reconcile/shortcut.rs`.
   remote doc, but **never uploaded back**. Their `sync_item` rows carry
   `state = skipped`, which both surfaces them in `air-drive status` (the `skipped`
   block) and tells `apply_local` to ignore the on-disk pointer instead of treating
-  it as a regular file to upload.
+  it as a regular file to upload. A pointer without a row, left by a folder that is no
+  longer mapped or copied by the user, is told by its content (`shortcut::is_shortcut`),
+  and stays local.
 - **Flow**: `apply_remote` (continuous) and the initial reconciliation pass detect
   a native doc, persist the `skipped` row, and write the pointer — the continuous
   path via a queued `write_shortcut` operation (the dispatcher renders the payload

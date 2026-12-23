@@ -54,7 +54,7 @@ pub async fn apply_local(
                     if is_dir {
                         enqueue_local_dir(db, mapping_id, &child_rel).await?;
                     } else {
-                        enqueue_local_file(db, mapping_id, &child_rel).await?;
+                        enqueue_local_file(db, mapping_id, local_root, &child_rel).await?;
                     }
                 }
                 return Ok(());
@@ -65,7 +65,7 @@ pub async fn apply_local(
                 return Ok(());
             }
             let rel = strip_root(&p, local_root)?;
-            enqueue_local_file(db, mapping_id, &rel).await?;
+            enqueue_local_file(db, mapping_id, local_root, &rel).await?;
         }
 
         WatchEvent::Deleted(p) => {
@@ -216,7 +216,12 @@ async fn enqueue_local_dir(db: &Db, mapping_id: MappingId, rel: &str) -> Result<
 /// never uploaded back; a tracked file re-uploads on its existing row; an
 /// unknown file is recorded `pending_local` first. No fingerprinting here — the
 /// dispatcher hashes once just before uploading and skips a no-op.
-async fn enqueue_local_file(db: &Db, mapping_id: MappingId, rel: &str) -> Result<()> {
+async fn enqueue_local_file(
+    db: &Db,
+    mapping_id: MappingId,
+    local_root: &Path,
+    rel: &str,
+) -> Result<()> {
     match items::get_by_relative_path(db.connection(), mapping_id, rel).await? {
         Some(item) if item.state == ItemState::Skipped => {}
         Some(item) => {
@@ -232,6 +237,7 @@ async fn enqueue_local_file(db: &Db, mapping_id: MappingId, rel: &str) -> Result
             )
             .await?;
         }
+        None if shortcut::is_shortcut(&local_root.join(rel)).await => {}
         None => {
             let new_id = items::insert(
                 db.connection(),
