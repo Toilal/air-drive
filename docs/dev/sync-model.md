@@ -540,7 +540,8 @@ their files for deleted. The pass:
    remote parent folder exists, with its id cached, before any file moves). A local file at
    the path of a Drive folder is first set aside as a [conflict](#conflicts), the folder
    keeping the name: it takes part in the rest of the pass under its new name, and an ignored
-   one stays ignored. A Drive file at the path of a local folder stays on Drive only, with a
+   one stays ignored. One that an interrupted pass had synced is still the same Drive file,
+   which is renamed with it. A Drive file at the path of a local folder stays on Drive only, with a
    warning in the log.
 3. Writes a local shortcut + `skipped` row for each native Google Doc.
 4. Classifies every leaf as `local-only`, `remote-only`, or `both`, dropping any

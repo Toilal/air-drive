@@ -97,7 +97,20 @@ pub async fn initial(
     let mut local_entries = walk_local(local_root, symlinks)?;
     let mut remote_entries = walk_remote(http, remote_root_id).await?;
     forget_what_moved(http, db, mapping_id, remote_root_id, &mut remote_entries).await?;
+    let folders: Vec<_> = remote_entries
+        .iter()
+        .filter(|e| e.is_dir)
+        .cloned()
+        .collect();
+    for folder in folders {
+        let local = local_root.join(&folder.relative_path);
+        if classify_local(&local, local_root, symlinks) == Some(LocalKind::File) {
+            let entries = (&mut local_entries, remote_entries.as_mut_slice());
+            give_name_to_folder(db, mapping_id, local_root, &folder, entries).await?;
+        }
+    }
 
+    let local_files: Vec<&LocalEntry> = local_entries.iter().filter(|e| !e.is_dir).collect();
     let remote_files: Vec<&RemoteEntry> = remote_entries.iter().filter(|e| !e.is_dir).collect();
 
     // Drive can have several files of the same name in a folder.
@@ -106,6 +119,10 @@ pub async fn initial(
         let same_path = remote_by_path.entry(&remote.relative_path).or_default();
         same_path.push(remote);
     }
+    let local_paths: HashSet<&str> = local_files
+        .iter()
+        .map(|e| e.relative_path.as_str())
+        .collect();
 
     // Cache of remote folder IDs, keyed by relative path. Seeded with "" (the root).
     let mut remote_folder_ids: HashMap<String, String> = HashMap::new();
@@ -144,24 +161,10 @@ pub async fn initial(
                 created.id
             }
         };
-        let local = local_root.join(dir);
-        if classify_local(&local, local_root, symlinks) == Some(LocalKind::File) {
-            let aside = give_name_to_folder(db, mapping_id, local_root, dir, &remote_id).await?;
-            local_entries.retain(|e| e.relative_path != *dir);
-            local_entries.push(LocalEntry {
-                relative_path: aside,
-                is_dir: false,
-            });
-        }
         // Remote-only dir: materialise it locally (idempotent if already present).
-        tokio::fs::create_dir_all(local).await?;
+        tokio::fs::create_dir_all(local_root.join(dir)).await?;
         record_synced_dir(db, mapping_id, dir, &remote_id).await?;
     }
-    let local_files: Vec<&LocalEntry> = local_entries.iter().filter(|e| !e.is_dir).collect();
-    let local_paths: HashSet<&str> = local_files
-        .iter()
-        .map(|e| e.relative_path.as_str())
-        .collect();
 
     // 1. Native Google Docs (no md5, `vnd.google-apps.*`) → write a local
     //    shortcut pointer + a `skipped` row, never download bytes that don't
@@ -799,26 +802,57 @@ fn split_parent(rel: &str) -> (&str, &str) {
     }
 }
 
-/// Set aside the local file at `path`, for the Drive folder `remote_id` to take its name, and
-/// return its new path. The file is a new one there: the row that an interrupted pass may have
-/// left at `path` is dropped.
+/// Set aside the local file that has the path of `folder`, a Drive folder, and give its new path
+/// to its entry.
+///
+/// When an interrupted pass had synced it, its Drive file is renamed with it, which is queued:
+/// the entry of that file gets the new path too. Otherwise it is a new file, whatever row is at
+/// its former path.
 async fn give_name_to_folder(
     db: &Db,
     mapping_id: MappingId,
     local_root: &Path,
-    path: &str,
-    remote_id: &str,
-) -> Result<String> {
+    folder: &RemoteEntry,
+    (local_entries, remote_entries): (&mut Vec<LocalEntry>, &mut [RemoteEntry]),
+) -> Result<()> {
     let conn = db.connection();
-    if let Some(row) = items::get_by_relative_path(conn, mapping_id, path).await?
-        && row.kind != ItemKind::Dir
-    {
-        items::delete(conn, row.id).await?;
+    let path = &folder.relative_path;
+    let row = items::get_by_relative_path(conn, mapping_id, path).await?;
+    let synced = row.as_ref().filter(|row| is_synced_file(row));
+    let keeper = match (&row, synced) {
+        (_, Some(_)) => None,
+        (row, None) => {
+            if let Some(row) = row
+                && row.kind != ItemKind::Dir
+            {
+                items::delete(conn, row.id).await?;
+            }
+            record_synced_dir(db, mapping_id, path, &folder.id).await?;
+            let row = items::get_by_relative_path(conn, mapping_id, path).await?;
+            row.map(|row| row.id)
+        }
+    };
+    let local = local_root.join(path);
+    let aside = conflict::move_aside(db, mapping_id, local_root, &local, keeper).await?;
+    if let Some(id) = synced.and_then(|row| row.remote_id.as_ref()) {
+        for entry in remote_entries.iter_mut().filter(|e| e.id == *id) {
+            entry.relative_path.clone_from(&aside);
+        }
     }
-    record_synced_dir(db, mapping_id, path, remote_id).await?;
-    let folder = items::get_by_relative_path(conn, mapping_id, path).await?;
-    let (file, folder) = (local_root.join(path), folder.map(|row| row.id));
-    conflict::move_aside(db, mapping_id, local_root, &file, folder).await
+    local_entries.retain(|e| e.relative_path != *path);
+    local_entries.push(LocalEntry {
+        relative_path: aside,
+        is_dir: false,
+    });
+    Ok(())
+}
+
+fn is_synced_file(row: &SyncItem) -> bool {
+    row.kind == ItemKind::File
+        && row.state != ItemState::Skipped
+        && row.remote_id.is_some()
+        && row.trashed_at.is_none()
+        && !row.is_import_pending()
 }
 
 async fn record_synced_dir(
@@ -921,6 +955,9 @@ async fn record_synced_item(
 /// the same item at the same path. Such a row would tie what is at its path now to an item
 /// that was moved or deleted on Drive since.
 ///
+/// A file that the pass set aside, and that Drive still has at its former path as its rename is
+/// queued, is taken there to be at the new one.
+///
 /// A file that the pass uploaded is linked to its row, if it is not yet. `remote_entries` can be
 /// late to tell of it: it is then asked for by its id, and added to them.
 async fn forget_what_moved(
@@ -947,6 +984,11 @@ async fn forget_what_moved(
         let same_id = on_drive.entry(entry.id.clone()).or_default();
         same_id.push((local, entry.clone()));
     }
+    let set_aside: HashSet<(String, String)> = conflicts::list_unresolved(conn)
+        .await?
+        .into_iter()
+        .map(|c| (c.original_relative_path, c.conflict_relative_path))
+        .collect();
     for row in items::list_for_mapping(conn, mapping_id).await? {
         let creation = match row.remote_id {
             Some(_) => None,
@@ -957,8 +999,15 @@ async fn forget_what_moved(
         if let Some(id) = id {
             found = match on_drive.get(id) {
                 Some(listed) => {
-                    let mut listed = listed.iter();
-                    let there = listed.find(|(path, _)| *path == row.relative_path);
+                    let there = listed.iter().find(|(path, _)| {
+                        let paths = (path.clone(), row.relative_path.clone());
+                        paths.0 == paths.1 || is_synced_file(&row) && set_aside.contains(&paths)
+                    });
+                    for entry in remote_entries.iter_mut().filter(|e| e.id == *id) {
+                        if there.is_some_and(|(path, _)| *path != row.relative_path) {
+                            entry.relative_path.clone_from(&row.relative_path);
+                        }
+                    }
                     there.map(|(_, entry)| entry.clone())
                 }
                 None if row.kind == ItemKind::File && row.state != ItemState::Skipped => {

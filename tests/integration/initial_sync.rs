@@ -2323,31 +2323,111 @@ async fn us1_18_file_set_aside_by_an_interrupted_pass_is_not_set_aside_again() {
     assert_eq!(queued(&fx), 0);
 }
 
-/// Drive has the file that the interrupted pass sent, and a folder of the same name by now.
-#[tokio::test]
-async fn us1_18_file_sent_by_an_interrupted_pass_gives_its_name_to_a_drive_folder() {
+/// Start again a first pass that had synced `notes`, now that Drive has a folder of that name
+/// too, and the file is `here` on the computer and `there` on Drive. Wait for the conflict copy,
+/// still that Drive file, to have the content `last` on both sides. When it `is_interrupted`,
+/// the pass starts over once more after the file is set aside.
+async fn synced_file_gives_its_name(here: &str, there: &str, is_interrupted: bool, last: &str) {
     let mock = DriveMock::start().await;
     let root_id = mock.insert_folder(None, "Sync");
     let fx = fs_fixture();
-    fx.populate_local(&[("notes", b"mine" as &[u8])]);
+    fx.populate_local(&[("notes", b"v0" as &[u8])]);
     seed(&fx, &root_id);
     start(&fx, &mock);
     lose_cursor(&fx);
+    let id = synced_files(&fx)[0].1.clone().unwrap();
     let notes = mock.insert_folder(Some(&root_id), "notes");
     mock.insert_file(Some(&notes), "in.txt", b"theirs");
-    fx.populate_local(&[("notes", b"edited" as &[u8])]);
+    fx.populate_local(&[("notes", here.as_bytes())]);
+    if there != "v0" {
+        let mut st = mock.state.lock().unwrap();
+        let file = st.files.get_mut(&id).unwrap();
+        file.content = there.as_bytes().to_vec();
+        file.md5 = hex_md5(there.as_bytes());
+    }
 
-    start(&fx, &mock);
+    if is_interrupted {
+        let first = first_pass_at_download(&fx, &mock, 1).await;
+        first.kill().await;
+        mock.state.lock().unwrap().downloads.delay = std::time::Duration::ZERO;
+    }
+    let daemon = daemon(&fx, &mock).await;
     let copy = copy_of(&fx, "notes");
-    let theirs = ("notes/in.txt", "theirs");
-    assert_eq!(fx.walk_local(), sorted(&[theirs, (&copy, "edited")]));
+    let settled = common::wait_until(T_SETTLED, || async {
+        let copies = conflicts(&fx).into_iter();
+        let second = copies.map(|(_, copy)| copy).find(|c| *c != copy);
+        let mut expected = vec![("notes/in.txt", "theirs"), (&copy, last)];
+        expected.extend(second.iter().map(|second| (second.as_str(), here)));
+        let expected = sorted(&expected);
+        let is_settled = queued(&fx) == 0 && polls(&mock) >= 1;
+        is_settled && fx.walk_local() == expected && on_drive(&mock, &root_id) == expected
+    });
+    let settled = settled.await;
+    daemon.shutdown().await;
+    let (here, there) = (fx.walk_local(), on_drive(&mock, &root_id));
+    assert!(settled, "{here:?} {there:?} {}", queued(&fx));
+    assert_eq!(mock.state.lock().unwrap().files[&id].name, copy);
+    assert_eq!(copy_of(&fx, "notes"), copy);
     let kind: String = with_state_db(&fx, |c| {
         let row = "SELECT kind FROM sync_item WHERE relative_path = 'notes'";
         c.query_row(row, [], |r| r.get(0)).unwrap()
     });
     assert_eq!(kind, "dir");
-    let there = sorted(&[theirs, (&copy, "edited"), ("notes", "mine")]);
-    assert_eq!(on_drive(&mock, &root_id), there);
+}
+
+#[tokio::test]
+async fn us1_18_synced_file_that_gives_its_name_to_a_drive_folder_is_still_one_file() {
+    for is_interrupted in [false, true] {
+        synced_file_gives_its_name("v0", "v0", is_interrupted, "v0").await;
+    }
+}
+
+#[tokio::test]
+async fn us1_18_synced_file_edited_here_that_gives_its_name_to_a_drive_folder_is_sent() {
+    for is_interrupted in [false, true] {
+        synced_file_gives_its_name("v1", "v0", is_interrupted, "v1").await;
+    }
+}
+
+#[tokio::test]
+async fn us1_18_synced_file_edited_on_drive_that_gives_its_name_to_a_folder_is_downloaded() {
+    for is_interrupted in [false, true] {
+        synced_file_gives_its_name("v0", "v1", is_interrupted, "v1").await;
+    }
+}
+
+/// The version from Drive has the name of the copy, and the local one gets another one.
+#[tokio::test]
+async fn us1_18_synced_file_edited_on_both_sides_that_gives_its_name_to_a_folder_is_kept() {
+    for is_interrupted in [false, true] {
+        synced_file_gives_its_name("v1", "v2", is_interrupted, "v2").await;
+    }
+}
+
+/// The row is that of a Drive file whose download was queued by the interrupted pass.
+#[tokio::test]
+async fn us1_18_local_file_with_the_row_of_another_one_is_set_aside_as_a_new_one() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    mock.insert_file(Some(&root_id), "notes", b"other");
+    let fx = fs_fixture();
+    seed(&fx, &root_id);
+    start(&fx, &mock);
+    lose_cursor(&fx);
+    with_state_db(&fx, |c| {
+        let pending = "UPDATE sync_item SET state = 'pending_local'";
+        c.execute(pending, []).unwrap();
+    });
+    let notes = mock.insert_folder(Some(&root_id), "notes");
+    mock.insert_file(Some(&notes), "in.txt", b"theirs");
+    fx.populate_local(&[("notes", b"mine" as &[u8])]);
+
+    start(&fx, &mock);
+    let copy = copy_of(&fx, "notes");
+    let here = [("notes/in.txt", "theirs"), (&copy, "mine")];
+    assert_eq!(fx.walk_local(), sorted(&here));
+    let there = [here[0], here[1], ("notes", "other")];
+    assert_eq!(on_drive(&mock, &root_id), sorted(&there));
     assert_eq!(queued(&fx), 0);
 }
 
