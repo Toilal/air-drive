@@ -113,6 +113,9 @@ air-drive pause
 air-drive resume
 ```
 
+Both exit `7` when no daemon is running, and when it does not sync yet: while it starts, or
+waits on an [empty folder](#start). Use [`air-drive stop`](#stop) in that case.
+
 ### `stop`
 
 Stop a running daemon by sending it `SIGTERM` — the same graceful shutdown as

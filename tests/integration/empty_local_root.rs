@@ -175,6 +175,11 @@ async fn a_blocked_daemon_stops_at_once_and_its_block_does_not_outlive_it() {
     let status = s.status();
     let message = status["last_error"]["message"].as_str().unwrap();
     assert!(message.contains("download the files again"), "{message}");
+    let mut pause = air_drive_cmd(&s.fx, &s.mock);
+    let paused = pause.arg("pause").output().unwrap();
+    assert_eq!(paused.status.code(), Some(7));
+    let told = String::from_utf8_lossy(&paused.stderr).into_owned();
+    assert!(told.contains("does not sync yet"), "{told}");
     let stopping = std::time::Instant::now();
     daemon.shutdown().await;
     assert!(stopping.elapsed() < Duration::from_secs(2));
