@@ -499,6 +499,26 @@ pub async fn link_remote(
     .map_err(Into::into)
 }
 
+/// Record that the file at `path` is a Drive file which already had that name. `false`, and
+/// nothing is done, when the item is no longer there: that file is not to follow its rename.
+pub async fn link_found(
+    conn: &Connection,
+    id: ItemId,
+    remote_id: &str,
+    path: &str,
+) -> Result<bool> {
+    let (remote_id, path) = (remote_id.to_owned(), path.to_owned());
+    conn.call(move |c| {
+        Ok(c.execute(
+            "UPDATE sync_item SET remote_id = ?1
+             WHERE id = ?2 AND relative_path = ?3 AND remote_id IS NULL",
+            params![remote_id, id.0, path],
+        )? > 0)
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Keep `item` where it is when `path`, where Drive has it now, is in itself: it was moved
 /// on Drive into a folder that was moved into it locally. The local move wins, and the item
 /// is put back on Drive first, as neither side can have each folder in the other one.

@@ -155,6 +155,32 @@ parent chain), the row moves to `synced`; this is
 the state the shell overlay reads for its per-file emblem. Only `pending_*` rows
 are promoted — a `conflict` or `skipped` row keeps its state.
 
+**Creating a file.** A name is not unique in a Drive folder, and the file may have been
+created there since the last poll. Before a first upload (`runtime::NewFile`), the dispatcher
+therefore lists what the Drive folder has under that name, with one `files.list`. Files that
+have a row are left out: they are only waiting to be renamed or deleted there.
+
+| On Drive, under that name          | What is done                                               |
+| ---------------------------------- | ---------------------------------------------------------- |
+| nothing                            | the file is created                                        |
+| a file with the same content       | the row is linked to it, nothing is sent                   |
+| a file with a content this upload tried to send | the row is linked to it, and the content replaced |
+| a file with another content        | the row is linked to it and its version queued for `download`, which opens a [conflict](#conflicts): Drive's file keeps the name |
+
+What Drive has without an md5, a folder or a Google Doc, does not count.
+
+`SyncEngine::upload` creates the file through the Drive API, with an id made beforehand
+(`metadata::generate_id`) and kept in the payload of the `upload` before anything is sent
+(`ops::reserve_id`). An answer can be lost although the file was created, and the next attempt
+looks for that id first, whatever the file is called by then. Drive also refuses to create
+a second file with it (`409`, `Error::is_id_taken`). The file found is linked to the row, and
+renamed on Drive when the local one was renamed meanwhile. If it was trashed since, another id
+is made, and the file is created again. As long as the row is not linked, `apply_remote` skips
+what Drive reports about that id (`ops::is_id_reserved`).
+
+A file created on Drive between the look-up and the upload leaves two files of the same name
+there, both kept.
+
 **Uploading an edit.** `update` replaces the content of the tracked Drive id with
 a resumable upload through the Drive API. Drive swaps the content only once every
 byte has arrived, so an interrupted transfer leaves the remote file as it was. It
@@ -416,6 +442,7 @@ One subtlety: a freshly **locally-created** file/folder is uploaded, and its
 `changes.list` echo can arrive *before* the upload op has written the new Drive
 id back onto the `sync_item` (so the by-`remote_id` lookup misses). To avoid
 re-importing our own creation (a duplicate / churn), `apply_remote` also checks
+the id kept in the queued uploads, then
 the resolved path: if a row already exists there, the change is the echo of a
 local create whose remote-id link is still pending, and it is suppressed — the
 upload op owns linking the id.
@@ -528,7 +555,8 @@ surfaced via `air-drive status`.
 One is looked for when a change is read from Drive (`apply_remote`), and again when the
 bytes of its [download](#from-events-to-operations) are there: the file may have been
 edited while it waited, was tried again, or while the daemon was stopped. An edit made before
-the change is read is not sent over it, and queues that download itself.
+the change is read is not sent over it, and queues that download itself. So does a new local
+file whose name was just [taken on Drive](#from-events-to-operations).
 
 A file renamed on Drive to the name of a local one with another content opens one too. The
 renamed file keeps the name, and unlike the local version of an edit, the local file is one

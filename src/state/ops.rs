@@ -139,7 +139,11 @@ pub struct RenamePayload {
 pub struct UploadPayload {
     /// The md5 of each content it tried to send, for Drive may have got one although no
     /// answer came.
+    #[serde(default)]
     pub sent: Vec<String>,
+    /// The id of the Drive file it creates, when the item has none (see [`reserve_id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 /// Payload for `RenameRemote`. Without one, the Drive item is moved to where its row is when
@@ -416,22 +420,96 @@ pub async fn drop_older(conn: &Connection, op: &PendingOperation) -> Result<()> 
 }
 
 /// Record in an `Upload` the md5 of what it is about to send (see [`UploadPayload`]).
-pub async fn record_sending(conn: &Connection, op: &PendingOperation, md5: &str) -> Result<()> {
-    let mut payload = match op.payload {
-        Some(_) => decode_payload::<UploadPayload>(&op.payload)?,
-        None => UploadPayload::default(),
-    };
-    if payload.sent.iter().any(|sent| sent == md5) {
-        return Ok(());
-    }
-    payload.sent.push(md5.to_owned());
-    let (id, payload) = (op.id, encode_payload(&payload));
+pub async fn record_sending(conn: &Connection, op: OpId, md5: &str) -> Result<()> {
+    let md5 = md5.to_owned();
+    edit_upload(conn, op, move |payload| {
+        if !payload.sent.contains(&md5) {
+            payload.sent.push(md5);
+        }
+    })
+    .await
+}
+
+/// Keep in an `Upload` the id of the Drive file it is about to create: whatever happens to the
+/// answer, a later attempt finds that file by its id ([`reserved_id`]).
+pub async fn reserve_id(conn: &Connection, op: OpId, id: &str) -> Result<()> {
+    let id = id.to_owned();
+    edit_upload(conn, op, move |payload| payload.id = Some(id)).await
+}
+
+async fn edit_upload(
+    conn: &Connection,
+    op: OpId,
+    edit: impl FnOnce(&mut UploadPayload) + Send + 'static,
+) -> Result<()> {
     conn.call(move |c| {
+        let stored: Option<Option<String>> = c
+            .query_row(
+                "SELECT payload FROM pending_operation WHERE id = ?1",
+                [op.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut payload = match stored {
+            None => return Ok(Ok(())),
+            Some(None) => UploadPayload::default(),
+            Some(stored) => match decode_payload(&stored) {
+                Ok(payload) => payload,
+                Err(e) => return Ok(Err(e)),
+            },
+        };
+        edit(&mut payload);
         c.execute(
             "UPDATE pending_operation SET payload = ?1 WHERE id = ?2",
-            params![payload, id.0],
+            params![encode_payload(&payload), op.0],
+        )?;
+        Ok(Ok(()))
+    })
+    .await?
+}
+
+/// The id that the queued `Upload`s of an item keep for its Drive file.
+pub async fn reserved_id(conn: &Connection, item: ItemId) -> Result<Option<String>> {
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT json_extract(payload, '$.id') FROM pending_operation
+             WHERE sync_item_id = ?1 AND op = ?2 AND json_extract(payload, '$.id') IS NOT NULL
+             ORDER BY id LIMIT 1",
+            params![item.0, Operation::Upload.as_sql()],
+            |r| r.get(0),
+        )
+        .optional()?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Forget the id kept for the Drive file of an item, for the next attempt to make another one.
+pub async fn release_id(conn: &Connection, item: ItemId) -> Result<()> {
+    conn.call(move |c| {
+        c.execute(
+            "UPDATE pending_operation SET payload = json_remove(payload, '$.id')
+             WHERE sync_item_id = ?1 AND op = ?2",
+            params![item.0, Operation::Upload.as_sql()],
         )?;
         Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Whether a Drive file is the one an `Upload` creates, its item not being linked to it yet.
+pub async fn is_id_reserved(conn: &Connection, remote_id: &str) -> Result<bool> {
+    let remote_id = remote_id.to_owned();
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+                WHERE o.op = ?1 AND i.remote_id IS NULL
+                  AND json_extract(o.payload, '$.id') = ?2)",
+            params![Operation::Upload.as_sql(), remote_id],
+            |r| r.get(0),
+        )?)
     })
     .await
     .map_err(Into::into)
@@ -1152,9 +1230,7 @@ mod tests {
             (done, "v3"),
             (later, "v4"),
         ] {
-            record_sending(conn, &get(&db, op).await, md5)
-                .await
-                .unwrap();
+            record_sending(conn, op, md5).await.unwrap();
         }
         let mut sent = maybe_sent(conn, item).await.unwrap();
         sent.sort();
@@ -1166,6 +1242,33 @@ mod tests {
         assert!(maybe_sent(conn, item).await.unwrap().is_empty());
         let left: Vec<_> = all(conn).await.unwrap().iter().map(|op| op.id).collect();
         assert_eq!(left, [later]);
+    }
+
+    #[tokio::test]
+    async fn the_id_of_a_file_being_created_is_kept_until_its_item_has_it() {
+        let (_tmp, db, item) = open_temp_with_item().await;
+        let conn = db.connection();
+        items::detach_remote(conn, item).await.unwrap();
+        let first = queue(&db, item, Operation::Upload, 1, 9).await;
+        queue(&db, item, Operation::Upload, 0, 1).await;
+        assert_eq!(reserved_id(conn, item).await.unwrap(), None);
+
+        reserve_id(conn, first, "new").await.unwrap();
+        record_sending(conn, first, "v1").await.unwrap();
+        assert_eq!(
+            reserved_id(conn, item).await.unwrap().as_deref(),
+            Some("new")
+        );
+        assert_eq!(maybe_sent(conn, item).await.unwrap(), ["v1"]);
+        assert!(is_id_reserved(conn, "new").await.unwrap());
+        assert!(!is_id_reserved(conn, "other").await.unwrap());
+
+        items::set_remote_id(conn, item, "new").await.unwrap();
+        assert!(!is_id_reserved(conn, "new").await.unwrap());
+
+        release_id(conn, item).await.unwrap();
+        assert_eq!(reserved_id(conn, item).await.unwrap(), None);
+        assert_eq!(maybe_sent(conn, item).await.unwrap(), ["v1"]);
     }
 
     #[tokio::test]

@@ -165,6 +165,23 @@ pub async fn get_file_raw(http: &DriveHttp, id: &str, fields: &str) -> Result<Va
 /// set. Callers that only need id/name/mime simply ignore the extra `Option` fields.
 pub async fn list_children(http: &DriveHttp, parent_id: &str) -> Result<Vec<DriveFileMeta>> {
     let q = format!("'{parent_id}' in parents and trashed = false");
+    list(http, &q).await
+}
+
+/// The items of `parent_id` with exactly this name, as [`list_children`] gives them.
+pub async fn children_named(
+    http: &DriveHttp,
+    parent_id: &str,
+    name: &str,
+) -> Result<Vec<DriveFileMeta>> {
+    let quoted = name.replace('\\', r"\\").replace('\'', r"\'");
+    let q = format!("'{parent_id}' in parents and trashed = false and name = '{quoted}'");
+    let mut found = list(http, &q).await?;
+    found.retain(|item| item.name == name);
+    Ok(found)
+}
+
+async fn list(http: &DriveHttp, q: &str) -> Result<Vec<DriveFileMeta>> {
     let mut out = Vec::new();
     let mut page_token: Option<String> = None;
     // Drive caps a page at 1000 items; a folder with more children spans several
@@ -173,7 +190,7 @@ pub async fn list_children(http: &DriveHttp, parent_id: &str) -> Result<Vec<Driv
     // create duplicate folders.
     loop {
         let mut query: Vec<(&str, &str)> = vec![
-            ("q", q.as_str()),
+            ("q", q),
             (
                 "fields",
                 "nextPageToken,files(id,name,mimeType,size,md5Checksum)",
@@ -206,6 +223,17 @@ pub async fn list_children(http: &DriveHttp, parent_id: &str) -> Result<Vec<Driv
 /// Drive file root identifier. Drive treats the user's My Drive root as a special
 /// placeholder `"root"` that you can use in queries and URLs.
 pub const ROOT_PLACEHOLDER: &str = "root";
+
+/// Make the id of an item to create. Drive answers `409` to a creation that uses it again
+/// ([`Error::is_id_taken`]), so that one whose answer was lost can be repeated safely.
+pub async fn generate_id(http: &DriveHttp) -> Result<String> {
+    let query = [("count", "1"), ("fields", "ids")];
+    let body = http.get_json("files/generateIds", &query).await?;
+    body.pointer("/ids/0")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| Error::Drive("files.generateIds gave no id".into()))
+}
 
 /// Create a Drive folder named `name` under `parent_id`. Used by the reconciler when
 /// uploading a local file whose parent folder doesn't yet exist on the remote side.
@@ -427,6 +455,33 @@ mod tests {
         let children = list_children(&http, "parent").await.unwrap();
         let names: Vec<&str> = children.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["a.txt", "b.txt"], "both pages must be returned");
+    }
+
+    #[tokio::test]
+    async fn children_named_asks_for_the_quoted_name_and_keeps_only_that_one() {
+        use crate::drive::auth::StaticToken;
+        use std::sync::Arc;
+        use wiremock::matchers::{method, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let q = r"'parent' in parents and trashed = false and name = 'it\'s a\\b.txt'";
+        Mock::given(method("GET"))
+            .and(query_param("q", q))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "files": [
+                    { "id": "f1", "name": r"IT'S A\B.txt", "mimeType": "text/plain" },
+                    { "id": "f2", "name": r"it's a\b.txt", "mimeType": "text/plain" },
+                ],
+            })))
+            .mount(&server)
+            .await;
+        let token = Arc::new(StaticToken::new("t"));
+        let http = DriveHttp::with_bases(token, server.uri(), server.uri()).unwrap();
+
+        let found = children_named(&http, "parent", r"it's a\b.txt").await;
+        let ids: Vec<_> = found.unwrap().into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, ["f2"]);
     }
 
     #[tokio::test]

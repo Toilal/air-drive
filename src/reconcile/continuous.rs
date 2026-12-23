@@ -389,6 +389,11 @@ pub async fn apply_remote(
         tracing::debug!(file_id = %change.file_id, "skipping in-flight echo");
         return Ok(());
     }
+    // The upload that creates it looks at what Drive has when it is tried again.
+    if ops::is_id_reserved(db.connection(), &change.file_id).await? {
+        tracing::debug!(file_id = %change.file_id, "skipping a file being created");
+        return Ok(());
+    }
 
     if change.removed {
         // Permanent delete / loss of access (NOT a trash). The file is gone for
@@ -1500,7 +1505,7 @@ mod tests {
                 .await
                 .unwrap();
             let upload = ops::next_due(conn, 1).await.unwrap().unwrap();
-            ops::record_sending(conn, &upload, "m").await.unwrap();
+            ops::record_sending(conn, upload.id, "m").await.unwrap();
             let change = restored("a.txt", rel, "text/plain");
             apply_remote(change, &db, mapping_id, tmp.path(), &InFlightOps::new())
                 .await

@@ -30,7 +30,7 @@
 #![allow(dead_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -125,33 +125,7 @@ impl E2eFixture {
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::create_dir_all(&local_dir).unwrap();
 
-        // Write `config.toml` with the user's OAuth client_id override.
-        let toml = format!(
-            "[oauth]\nclient_id = \"{}\"\n\n[mapping]\n\n[daemon]\n\n[rclone]\n",
-            cfg.client_id
-        );
-        std::fs::write(config_dir.join("config.toml"), toml).unwrap();
-
-        // Write `tokens.json` at `0600`.
-        let tokens_path = config_dir.join(TOKENS_FILE);
-        std::fs::write(&tokens_path, &cfg.tokens_json).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&tokens_path).unwrap().permissions();
-            perms.set_mode(0o600);
-            std::fs::set_permissions(&tokens_path, perms).unwrap();
-        }
-
-        // Build a real-Drive HTTP client from the tokens.
-        let oauth = OauthConfig {
-            client_id: Some(cfg.client_id.clone()),
-            client_secret: Some(cfg.client_secret.clone()),
-        };
-        let provider = build_provider(&oauth, &config_dir, None, AuthMode::RefreshOnly)
-            .await
-            .expect("build_provider with real tokens");
-        let drive = Arc::new(DriveHttp::new(provider).expect("DriveHttp::new"));
+        let drive = real_drive(&cfg, &config_dir).await;
 
         // Sweep stale folders before claiming our own — keeps the test parent tidy.
         sweep_stale(&drive, &cfg.parent_folder_id).await;
@@ -225,9 +199,41 @@ impl E2eFixture {
     }
 }
 
+/// A client of the real Drive, with the config and the tokens it needs written in
+/// `config_dir`. Nothing is created or deleted on Drive.
+pub async fn real_drive(cfg: &E2eConfig, config_dir: &Path) -> Arc<DriveHttp> {
+    // Write `config.toml` with the user's OAuth client_id override.
+    let toml = format!(
+        "[oauth]\nclient_id = \"{}\"\n\n[mapping]\n\n[daemon]\n\n[rclone]\n",
+        cfg.client_id
+    );
+    std::fs::write(config_dir.join("config.toml"), toml).unwrap();
+
+    // Write `tokens.json` at `0600`.
+    let tokens_path = config_dir.join(TOKENS_FILE);
+    std::fs::write(&tokens_path, &cfg.tokens_json).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&tokens_path).unwrap().permissions();
+        perms.set_mode(0o600);
+        std::fs::set_permissions(&tokens_path, perms).unwrap();
+    }
+
+    // Build a real-Drive HTTP client from the tokens.
+    let oauth = OauthConfig {
+        client_id: Some(cfg.client_id.clone()),
+        client_secret: Some(cfg.client_secret.clone()),
+    };
+    let provider = build_provider(&oauth, config_dir, None, AuthMode::RefreshOnly)
+        .await
+        .expect("build_provider with real tokens");
+    Arc::new(DriveHttp::new(provider).expect("DriveHttp::new"))
+}
+
 /// Generate a short, sort-friendly run id of the form `YYYYMMDDHHMMSS-XXXX`, where
 /// the trailing four chars are pseudo-random.
-fn mint_run_id() -> String {
+pub fn mint_run_id() -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

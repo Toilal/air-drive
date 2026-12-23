@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rand::Rng;
-use reqwest::Client;
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, HeaderValue, LOCATION, RANGE};
+use reqwest::{Client, Method};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -329,20 +329,36 @@ impl DriveHttp {
         fields: &str,
         source: &mut tokio::fs::File,
     ) -> Result<Value> {
-        self.patch_upload_resumable_chunked(file_id, metadata, fields, source, RESUMABLE_CHUNK)
+        let target = (Method::PATCH, format!("files/{file_id}"));
+        self.upload_resumable(target, metadata, fields, source, RESUMABLE_CHUNK)
             .await
     }
 
-    async fn patch_upload_resumable_chunked(
+    /// `POST <upload_base>/files?uploadType=resumable` — [`Self::patch_upload_resumable`] for
+    /// a new file, which exists once every byte has arrived. With an `id` in `metadata`, from
+    /// [`crate::drive::metadata::generate_ids`], Drive answers `409` when it has that file
+    /// already.
+    pub async fn post_upload_resumable(
         &self,
-        file_id: &str,
+        metadata: &Value,
+        fields: &str,
+        source: &mut tokio::fs::File,
+    ) -> Result<Value> {
+        let target = (Method::POST, "files".to_owned());
+        self.upload_resumable(target, metadata, fields, source, RESUMABLE_CHUNK)
+            .await
+    }
+
+    async fn upload_resumable(
+        &self,
+        target: (Method, String),
         metadata: &Value,
         fields: &str,
         source: &mut tokio::fs::File,
         chunk_size: u64,
     ) -> Result<Value> {
         let len = source.metadata().await?.len();
-        let session = self.open_resumable(file_id, metadata, fields, len).await?;
+        let session = self.open_resumable(&target, metadata, fields, len).await?;
 
         let mut offset = 0u64;
         // After a failed chunk Drive may hold any prefix of it, so ask how far it
@@ -376,7 +392,8 @@ impl DriveHttp {
                         failures += 1;
                         if failures >= MAX_ATTEMPTS {
                             return Err(Error::Drive(format!(
-                                "resumable upload of {file_id} stalled at byte {offset}/{len}"
+                                "resumable upload to {} stalled at byte {offset}/{len}",
+                                target.1
                             )));
                         }
                     }
@@ -397,17 +414,17 @@ impl DriveHttp {
     /// Open a resumable session and return its URI.
     async fn open_resumable(
         &self,
-        file_id: &str,
+        (method, path): &(Method, String),
         metadata: &Value,
         fields: &str,
         len: u64,
     ) -> Result<String> {
-        let url = format!("{}/files/{file_id}", self.inner.upload_base_url);
+        let url = format!("{}/{path}", self.inner.upload_base_url);
         self.with_retry(|| async {
             let req = self
                 .inner
                 .client
-                .patch(&url)
+                .request(method.clone(), &url)
                 .query(&[("uploadType", "resumable"), ("fields", fields)])
                 .header("X-Upload-Content-Length", len)
                 .json(metadata);
@@ -834,8 +851,9 @@ mod tests {
         let http =
             DriveHttp::with_bases(Arc::new(StaticToken::new("t")), server.uri(), server.uri())
                 .unwrap();
+        let target = (Method::PATCH, "files/f1".to_owned());
         let out = http
-            .patch_upload_resumable_chunked("f1", &serde_json::json!({}), "id", &mut source, 4)
+            .upload_resumable(target, &serde_json::json!({}), "id", &mut source, 4)
             .await;
         let st = session.0.lock().unwrap();
         (out, st.stored.clone(), st.ranges.clone())

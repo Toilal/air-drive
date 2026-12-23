@@ -96,8 +96,19 @@ pub struct BulkUpload {
 /// The pluggable sync engine. Implementations live under [`mod@self`].
 #[async_trait::async_trait]
 pub trait SyncEngine: Send + Sync + 'static {
-    /// Upload a local file to Drive.
-    async fn upload(&self, local: &Path, remote_parent_id: &str, name: &str) -> Result<RemoteFile>;
+    /// Create a file on Drive from a local one, with an `id` from
+    /// [`crate::drive::metadata::generate_id`].
+    ///
+    /// The implementation MUST NOT replace anything: a file that has the name already is left
+    /// alone, and when Drive has the id already, which tells that an earlier call went
+    /// through, the error is one for which [`crate::error::Error::is_id_taken`] is true.
+    async fn upload(
+        &self,
+        local: &Path,
+        remote_parent_id: &str,
+        name: &str,
+        id: &str,
+    ) -> Result<RemoteFile>;
 
     /// Replace the content of an existing remote file in place. Preserves the Drive
     /// `remote_id` (Drive comments, sharing settings, etc. survive). Used by the
@@ -266,6 +277,56 @@ mod tests {
             let (updated, sent) = update(engine, unreadable).await;
             updated.unwrap_err();
             assert!(!sent);
+        }
+    }
+
+    /// The outcome of the creation of a file, to which Drive answers `status`, with its
+    /// requests.
+    async fn upload(engine: usize, status: u16) -> (Result<RemoteFile>, Vec<wiremock::Request>) {
+        let drive = MockServer::start().await;
+        let stored = serde_json::json!({ "id": "new", "md5Checksum": "mine", "size": "4" });
+        let session = format!("{}/session", drive.uri());
+        let taken = ResponseTemplate::new(200).set_body_json(stored);
+        let answer = match status {
+            200 => taken.clone().insert_header("location", session),
+            _ => ResponseTemplate::new(status),
+        };
+        for (verb, answer) in [("POST", answer), ("PUT", taken)] {
+            let mock = Mock::given(method(verb)).respond_with(answer);
+            mock.mount(&drive).await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("local");
+        std::fs::write(&local, b"mine").unwrap();
+        let uploaded = engines(&drive, dir.path())[engine]
+            .upload(&local, "folder", "a.txt", "new")
+            .await;
+        (uploaded, drive.received_requests().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_upload_creates_the_file_with_the_id_it_is_given() {
+        for (engine, methods) in [(0, vec!["POST"]), (1, vec!["POST", "PUT"])] {
+            let (uploaded, requests) = upload(engine, 200).await;
+            assert_eq!(uploaded.unwrap().md5.as_deref(), Some("mine"));
+            let sent: Vec<_> = requests.iter().map(|r| r.method.as_str()).collect();
+            assert_eq!(sent, methods);
+            assert_eq!(requests[0].url.path(), "/files");
+            let body = String::from_utf8_lossy(&requests[0].body);
+            for field in [
+                r#""id":"new""#,
+                r#""name":"a.txt""#,
+                r#""parents":["folder"]"#,
+                r#""mimeType":"text/plain""#,
+            ] {
+                assert!(body.contains(field), "{body}");
+            }
+            let last = String::from_utf8_lossy(&requests[requests.len() - 1].body);
+            assert!(last.contains("mine"), "{last}");
+
+            let (uploaded, requests) = upload(engine, 409).await;
+            assert!(uploaded.unwrap_err().is_id_taken());
+            assert_eq!(requests.len(), 1);
         }
     }
 
