@@ -76,6 +76,26 @@ unexpected full download can be vetoed — and proceeds without prompting when
 stdin is not a TTY (systemd, scripts, CI). Declining at the prompt exits without
 starting.
 
+When the local folder holds **none of the files that were synced**, its disk is probably not
+mounted (removable, encrypted or network disk), and air-drive does not take the files for
+deleted, whatever else is in the folder:
+
+- in a terminal, it asks whether you deleted or moved them on purpose. Yes deletes them on
+  Drive too; no exits without starting. If the first synchronization was not over, it asks
+  instead whether to download the files again into the folder;
+- otherwise (systemd, scripts, `--detached`), nothing is synced in either direction, and
+  [`air-drive status`](#status) tells why. The files are looked for again every 30 seconds,
+  and the sync starts on its own once one of them is back. If you did delete the files on
+  purpose, or want to download them again after an interrupted first synchronization, stop
+  the daemon, run `air-drive start` in a terminal and answer yes.
+
+As the sync starts with the first of these files found, stop the daemon before you copy files
+back into the folder one by one, from a backup for example: those not copied yet would be
+taken for deleted.
+
+This check is made at start only. A folder that you empty while the daemon runs is emptied
+on Drive too.
+
 - `--remote-poll-interval <SECONDS>` — override
   `[daemon].remote_poll_interval_seconds` (clamped to `10..=60`).
 - `-d`, `--detached` — fork the daemon into the background and return
@@ -93,6 +113,9 @@ air-drive pause
 air-drive resume
 ```
 
+Both exit `7` when no daemon is running, and when it does not sync yet: while it starts, or
+waits for [missing files](#start). Use [`air-drive stop`](#stop) in that case.
+
 ### `stop`
 
 Stop a running daemon by sending it `SIGTERM` — the same graceful shutdown as
@@ -108,7 +131,8 @@ air-drive stop
 Print the current daemon state (account, mapping, pending counters, failed
 changes, blocked state, unresolved conflicts, and any skipped items). When the daemon is
 `blocked`, a `blocked by` line gives the reason: `auth` (run `air-drive link`),
-`remote` (watched Drive folder removed), `mapping` (local folder missing), or
+`remote` (watched Drive folder removed), `mapping` (none of the files synced is in the
+local folder, see [`start`](#start)), or
 `transient` (Drive unreachable; clears on its own, and the changes that waited are
 then sent).
 

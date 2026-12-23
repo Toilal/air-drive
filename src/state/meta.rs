@@ -4,8 +4,9 @@
 //! - **blocked** — set by any worker (dispatcher, poller) when it hits an
 //!   error it can't make progress past. Terminal kinds need user action: an
 //!   OAuth refresh failure (`auth`, cleared on `air-drive link`), the watched
-//!   remote folder disappearing (`remote`), or the local mapping target
-//!   becoming unreadable (`mapping`). The `transient` kind is **recoverable**:
+//!   remote folder disappearing (`remote`), or the local folder holding none
+//!   of the files synced (`mapping`, cleared by the daemon once one is back, and
+//!   at each start). The `transient` kind is **recoverable**:
 //!   it is set when Drive is unreachable (after the HTTP layer's own retries)
 //!   and cleared as soon as Drive answers, so
 //!   `air-drive status` can tell "blocked, act now" from "hiccup, recovered".
@@ -30,7 +31,8 @@ pub enum BlockedKind {
     Auth,
     /// Watched remote folder disappeared.
     Remote,
-    /// Watched local path missing or unreadable.
+    /// Watched local folder holding none of the files synced at start-up: its disk is
+    /// probably not mounted.
     Mapping,
     /// Drive temporarily unreachable (network / 5xx surviving the HTTP retry
     /// budget). Recoverable: cleared automatically on the next successful Drive
@@ -125,12 +127,27 @@ pub async fn set_blocked(
 
 /// Mark Drive as unreachable. A terminal block, which only the user can lift, stays.
 pub async fn set_transient(conn: &Connection, message: &str, at: i64) -> Result<()> {
+    set_unless_terminal(conn, BlockedKind::Transient, message, at).await
+}
+
+/// Mark the synced folder as holding none of its files. Any other terminal block stays, and so does the time
+/// of this one when it is already set.
+pub async fn set_mapping(conn: &Connection, message: &str, at: i64) -> Result<()> {
+    set_unless_terminal(conn, BlockedKind::Mapping, message, at).await
+}
+
+async fn set_unless_terminal(
+    conn: &Connection,
+    kind: BlockedKind,
+    message: &str,
+    at: i64,
+) -> Result<()> {
     let message = message.to_owned();
     conn.call(move |c| {
         c.execute(
             "UPDATE state_meta SET blocked_kind = ?1, blocked_message = ?2, blocked_at = ?3 \
-             WHERE id = 1 AND (blocked_kind IS NULL OR blocked_kind = ?1)",
-            params![BlockedKind::Transient.as_sql(), message, at],
+             WHERE id = 1 AND (blocked_kind IS NULL OR blocked_kind = 'transient')",
+            params![kind.as_sql(), message, at],
         )?;
         Ok(())
     })
@@ -154,19 +171,28 @@ pub async fn clear_blocked(conn: &Connection) -> Result<()> {
 }
 
 /// Clear the block flag ONLY if it is the recoverable [`BlockedKind::Transient`]
-/// kind — the signal that Drive was briefly unreachable. Terminal kinds
-/// (`auth`, `remote`, `mapping`) need explicit user action and are left in
-/// place. Called by the poller and dispatcher when Drive answers: the operations that
+/// kind — the signal that Drive was briefly unreachable. The other kinds do not
+/// depend on Drive answering and are left in place. Called by the poller and dispatcher when Drive answers: the operations that
 /// waited for it are due at `now`, in the same transaction. Returns `true` if a transient
 /// block was actually cleared, so the caller can log the recovery exactly once.
 pub async fn clear_if_transient(conn: &Connection, now: i64) -> Result<bool> {
+    clear_if(conn, BlockedKind::Transient, now).await
+}
+
+/// Clear the block flag only if it is [`BlockedKind::Mapping`]. As it may have taken the
+/// place of a transient one, what waited for Drive is due at `now` too.
+pub async fn clear_if_mapping(conn: &Connection, now: i64) -> Result<bool> {
+    clear_if(conn, BlockedKind::Mapping, now).await
+}
+
+async fn clear_if(conn: &Connection, kind: BlockedKind, now: i64) -> Result<bool> {
     conn.call(move |c| {
         let tx = c.transaction()?;
         let rows = tx.execute(
             "UPDATE state_meta SET blocked_kind = NULL, blocked_message = NULL, \
                                    blocked_at = NULL \
-             WHERE id = 1 AND blocked_kind = 'transient'",
-            [],
+             WHERE id = 1 AND blocked_kind = ?1",
+            params![kind.as_sql()],
         )?;
         if rows > 0 {
             ops::release(&tx, now)?;
@@ -280,6 +306,43 @@ mod tests {
         // No-op when nothing is blocked.
         clear_blocked(db.connection()).await.unwrap();
         assert!(!clear_if_transient(db.connection(), 10).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn missing_files_leave_the_other_terminal_blocks() {
+        let (_tmp, db) = open_temp().await;
+        let conn = db.connection();
+        for (before, during, after) in [
+            (None, BlockedKind::Mapping, None),
+            (Some(BlockedKind::Transient), BlockedKind::Mapping, None),
+            (
+                Some(BlockedKind::Auth),
+                BlockedKind::Auth,
+                Some(BlockedKind::Auth),
+            ),
+            (
+                Some(BlockedKind::Remote),
+                BlockedKind::Remote,
+                Some(BlockedKind::Remote),
+            ),
+        ] {
+            clear_blocked(conn).await.unwrap();
+            if let Some(kind) = before {
+                set_blocked(conn, kind, "before", 1).await.unwrap();
+            }
+            set_mapping(conn, "empty", 2).await.unwrap();
+            set_mapping(conn, "empty", 3).await.unwrap();
+            let blocked = get_blocked(conn).await.unwrap().unwrap();
+            assert_eq!(blocked.kind, during);
+            if during == BlockedKind::Mapping {
+                assert_eq!(blocked.at, 2);
+            }
+            assert_eq!(
+                clear_if_mapping(conn, 4).await.unwrap(),
+                during == BlockedKind::Mapping
+            );
+            assert_eq!(get_blocked(conn).await.unwrap().map(|b| b.kind), after);
+        }
     }
 
     #[tokio::test]

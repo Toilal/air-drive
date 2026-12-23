@@ -1261,6 +1261,20 @@ impl DaemonProcess {
     /// the start-up scan is over, so a local change made from then on is an event.
     /// Also returns when the daemon exits, or never gets that far.
     pub async fn spawn(fx: &FsFixture, mock: &DriveMock, extra_args: &[&str]) -> Self {
+        let mut daemon = Self::launch(fx, mock, extra_args);
+        let socket = fx.config_dir.join("runtime/control.sock");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !socket.exists()
+            && matches!(daemon.child.try_wait(), Ok(None))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        daemon
+    }
+
+    /// [`spawn`](Self::spawn) without waiting for the daemon to be ready.
+    pub fn launch(fx: &FsFixture, mock: &DriveMock, extra_args: &[&str]) -> Self {
         let mut cmd: tokio::process::Command = air_drive_cmd(fx, mock).into();
         // The daemon must enter the continuous loop for continuous-sync tests, so we
         // override the "exit after initial-sync" default that `air_drive_cmd`
@@ -1271,18 +1285,10 @@ impl DaemonProcess {
             cmd.arg(a);
         }
         cmd.kill_on_drop(true);
-        let socket = fx.config_dir.join("runtime/control.sock");
         // Left behind by a daemon that was killed.
-        let _ = std::fs::remove_file(&socket);
-        let mut child = cmd.spawn().expect("spawn air-drive start");
+        let _ = std::fs::remove_file(fx.config_dir.join("runtime/control.sock"));
+        let child = cmd.spawn().expect("spawn air-drive start");
         let pid = child.id().expect("child pid");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        while !socket.exists()
-            && matches!(child.try_wait(), Ok(None))
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         Self { child, pid }
     }
 

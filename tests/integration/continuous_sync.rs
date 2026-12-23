@@ -2970,20 +2970,20 @@ async fn us2_15_renames_queued_by_an_earlier_version_are_carried_out() {
 /// The operation reads its path just before the folder is renamed again, or deleted.
 #[tokio::test]
 async fn us2_15_rename_into_a_folder_gone_since_does_not_create_it() {
-    let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    let mut s = Synced::start_held(&["a.txt", "kept.txt"], Held::Paused).await;
     s.stop().await;
     std::fs::remove_file(s.local("a.txt")).unwrap();
     with_state_db(&s.fx, |c| {
         c.execute_batch(
             "UPDATE sync_item SET relative_path = 'gone/a.txt' WHERE relative_path = 'a.txt';
              INSERT INTO pending_operation (sync_item_id, op, next_attempt_at, enqueued_at)
-             SELECT id, 'rename_remote', 0, 0 FROM sync_item WHERE remote_id IS NOT NULL;",
+             SELECT id, 'rename_remote', 0, 0 FROM sync_item WHERE relative_path = 'gone/a.txt';",
         )
     })
     .unwrap();
     s.run().await;
     let trashed = wait_until(T_LOCAL_TO_REMOTE, || async {
-        s.remote() == [(s.ids["a.txt"].clone(), "a.txt".to_owned(), true)]
+        s.remote() == s.expect(&[("a.txt", "a.txt", true), ("kept.txt", "kept.txt", false)])
     });
     assert!(trashed.await, "{:?}", s.remote());
     s.stop().await;
@@ -3337,7 +3337,7 @@ async fn us2_20_edit_made_after_an_upload_whose_answer_was_lost_is_sent() {
 impl Synced {
     /// `a.txt` in sync, the daemon killed while `v1` was being sent: Drive has it.
     async fn killed_during_an_upload() -> Self {
-        let mut s = Self::start(&["a.txt"]).await;
+        let mut s = Self::start(&["a.txt", "kept.txt"]).await;
         s.wait_first_poll().await;
         s.updates(|u| u.delay = Duration::from_secs(60));
         s.write("a.txt", b"v1");
@@ -3353,9 +3353,10 @@ async fn us2_20_file_deleted_after_the_daemon_was_killed_during_an_upload_is_del
     let mut s = Synced::killed_during_an_upload().await;
     std::fs::remove_file(s.local("a.txt")).unwrap();
     s.run().await;
-    s.wait_remote(&[("a.txt", "a.txt", true)]).await;
+    s.wait_remote(&[("a.txt", "a.txt", true), ("kept.txt", "kept.txt", false)])
+        .await;
     s.nothing_waits().await;
-    s.converges(&[]).await;
+    s.converges(&[("kept.txt", "kept.txt", V0)]).await;
 }
 
 #[tokio::test]
@@ -3364,7 +3365,7 @@ async fn us2_20_file_deleted_while_stopped_comes_back_with_a_change_made_on_driv
     std::fs::remove_file(s.local("a.txt")).unwrap();
     s.edit_on_drive("a.txt", b"theirs");
     s.run().await;
-    s.converges(&[("a.txt", "a.txt", Some(b"theirs"))]).await;
+    s.takes_the_version_from_drive().await;
 }
 
 #[tokio::test]
@@ -3375,7 +3376,11 @@ async fn us2_20_edit_made_after_the_daemon_was_killed_during_an_upload_is_sent()
     s.wait_content("a.txt", b"v2").await;
     s.nothing_waits().await;
     assert_eq!(s.conflicts(), []);
-    s.converges(&[("a.txt", "a.txt", Some(b"v2"))]).await;
+    s.converges(&[
+        ("a.txt", "a.txt", Some(b"v2")),
+        ("kept.txt", "kept.txt", V0),
+    ])
+    .await;
 }
 
 #[tokio::test]
@@ -3421,7 +3426,11 @@ impl Synced {
 
     /// A daemon that got no answer to the creation of `a.txt`, now paused.
     async fn paused_after_a_creation_without_an_answer() -> Self {
-        let s = Self::start(&[]).await;
+        Self::paused_after_a_creation_without_an_answer_beside(&[]).await
+    }
+
+    async fn paused_after_a_creation_without_an_answer_beside(synced: &[&str]) -> Self {
+        let s = Self::start(synced).await;
         s.wait_first_poll().await;
         s.creations(|c| c.answer_lost = true);
         s.write("a.txt", b"v0");
@@ -3586,14 +3595,14 @@ async fn us2_23_file_deleted_after_a_creation_without_an_answer_leaves_drive() {
 
 #[tokio::test]
 async fn us2_23_file_deleted_while_stopped_after_a_creation_without_an_answer_leaves_drive() {
-    let mut s = Synced::paused_after_a_creation_without_an_answer().await;
+    let mut s = Synced::paused_after_a_creation_without_an_answer_beside(&["kept.txt"]).await;
     s.stop().await;
     std::fs::remove_file(s.local("a.txt")).unwrap();
     s.uploads += 1;
     s.run().await;
     s.cli("resume");
     s.nothing_waits().await;
-    s.converges(&[]).await;
+    s.converges(&[("kept.txt", "kept.txt", V0)]).await;
 }
 
 #[tokio::test]
@@ -4345,7 +4354,11 @@ impl Synced {
     async fn takes_the_version_from_drive(self) {
         self.nothing_waits().await;
         assert_eq!(self.conflicts(), []);
-        self.converges(&[("a.txt", "a.txt", Some(b"theirs"))]).await;
+        let mut expected: Vec<Live<'_>> = vec![("a.txt", "a.txt", Some(b"theirs"))];
+        if self.ids.contains_key("kept.txt") {
+            expected.push(("kept.txt", "kept.txt", V0));
+        }
+        self.converges(&expected).await;
     }
 
     fn touch(&self, rel: &str) {
@@ -5663,7 +5676,7 @@ async fn us2_22_file_edited_on_both_sides_while_stopped_keeps_both() {
 #[tokio::test]
 async fn us2_22_file_deleted_while_stopped_comes_back_with_a_change_made_on_drive() {
     for start in STARTS {
-        let mut s = Synced::stopped(&["a.txt"]).await;
+        let mut s = Synced::stopped(&["a.txt", "kept.txt"]).await;
         std::fs::remove_file(s.local("a.txt")).unwrap();
         s.edit_on_drive("a.txt", b"theirs");
         s.run_as(start).await;
@@ -5673,7 +5686,7 @@ async fn us2_22_file_deleted_while_stopped_comes_back_with_a_change_made_on_driv
 
 #[tokio::test]
 async fn us2_22_file_deleted_while_stopped_with_its_download_queued_comes_back() {
-    let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    let mut s = Synced::start_held(&["a.txt", "kept.txt"], Held::Paused).await;
     s.edit_on_drive("a.txt", b"theirs");
     s.wait_downloads(1, 0).await;
     s.stop().await;
@@ -5685,14 +5698,19 @@ async fn us2_22_file_deleted_while_stopped_with_its_download_queued_comes_back()
 /// Only the file that waits: the rest of its folder is deleted.
 #[tokio::test]
 async fn us2_22_folder_deleted_while_stopped_with_a_download_queued_keeps_that_file() {
-    let mut s = Synced::start_held(&["d/", "d/a.txt", "d/b.txt"], Held::Paused).await;
+    let paths = ["d/", "d/a.txt", "d/b.txt", "kept.txt"];
+    let mut s = Synced::start_held(&paths, Held::Paused).await;
     s.edit_on_drive("d/a.txt", b"theirs");
     s.wait_downloads(1, 0).await;
     s.stop().await;
     std::fs::remove_dir_all(s.local("d")).unwrap();
     s.run().await;
-    s.converges(&[("d", "d", FOLDER), ("d/a.txt", "d/a.txt", Some(b"theirs"))])
-        .await;
+    s.converges(&[
+        ("d", "d", FOLDER),
+        ("d/a.txt", "d/a.txt", Some(b"theirs")),
+        ("kept.txt", "kept.txt", V0),
+    ])
+    .await;
 }
 
 /// The local version is in the copy, and the one from Drive is not there yet.

@@ -216,7 +216,11 @@ async fn delete_local_live() {
 
 #[tokio::test]
 async fn delete_local_startup() {
-    let (mock, _root_id, fx, id) = converged_with_file("d.txt", b"bye").await;
+    let (mock, root_id, fx, id) = converged_with_file("d.txt", b"bye").await;
+    let kept_id = mock.insert_file(Some(&root_id), "kept.txt", b"kept");
+    fx.populate_local(&[("kept.txt", b"kept")]);
+    let files: [(&str, &str, &[u8]); 2] = [("d.txt", &id, b"bye"), ("kept.txt", &kept_id, b"kept")];
+    seed_converged(&fx, &root_id, &files);
 
     std::fs::remove_file(fx.local_dir.join("d.txt")).unwrap();
     let mut daemon = DaemonProcess::spawn(&fx, &mock, &["--remote-poll-interval", "10"]).await;

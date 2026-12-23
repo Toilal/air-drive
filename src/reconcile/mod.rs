@@ -19,11 +19,13 @@ pub mod fingerprint;
 pub mod shortcut;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use globset::GlobSet;
+use tokio_rusqlite::Connection;
 
 use crate::config::SymlinkPolicy;
 use crate::drive::http::DriveHttp;
@@ -31,8 +33,10 @@ use crate::drive::metadata;
 use crate::engine::{BulkDownload, BulkUpload, SyncEngine};
 use crate::error::{Error, Result};
 use crate::state::Db;
+use crate::state::clashes;
+use crate::state::conflicts;
 use crate::state::cursor;
-use crate::state::items::{self, ItemKind, ItemState, NewSyncItem};
+use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
 use crate::state::renames;
@@ -525,20 +529,15 @@ pub async fn startup_local_scan(
             items::delete(db.connection(), item.id).await?;
             continue;
         }
-        if item.kind != ItemKind::File
-            || item.state == ItemState::Skipped
-            || item.trashed_at.is_some()
-            || local_file_paths.contains(item.relative_path.as_str())
-            || is_ignored(&ignore, &item.relative_path)
+        let conn = db.connection();
+        if local_file_paths.contains(item.relative_path.as_str())
+            || !deletion_is_to_queue(conn, &item, &ignore).await?
         {
             continue;
         }
-        let conn = db.connection();
         // With a download queued, it is about to be written: the daemon may have set the
         // local version aside itself, for a conflict that is still open.
-        if ops::is_queued(conn, item.id, Operation::Download).await?
-            || ops::is_queued(conn, item.id, Operation::DeleteRemote).await?
-        {
+        if ops::is_queued(conn, item.id, Operation::Download).await? {
             continue;
         }
         continuous::apply_local(
@@ -553,6 +552,125 @@ pub async fn startup_local_scan(
     }
 
     Ok(replayed)
+}
+
+/// Whether the start-up scan has to delete `item` on Drive when it is missing here.
+async fn deletion_is_to_queue(
+    conn: &Connection,
+    item: &SyncItem,
+    ignore: &GlobSet,
+) -> Result<bool> {
+    Ok(item.kind == ItemKind::File
+        && item.state != ItemState::Skipped
+        && item.trashed_at.is_none()
+        && !is_ignored(ignore, &item.relative_path)
+        && !ops::is_queued(conn, item.id, Operation::DeleteRemote).await?)
+}
+
+/// The files the synced folder has to hold when it holds none of them: those that were
+/// synced, or that Drive may have got, and whose deletion, or that of a folder above it, is
+/// queued on neither side. Empty as soon as one of them is found. The local version of a file in conflict, set aside, stands
+/// for it. The rows can still be at their former path when a rename was queued by an earlier
+/// version (see [`resume_local_renames`]): the new one is looked at too.
+///
+/// The rows of folders and of native Google Docs do not tell, as they stay when those are
+/// deleted while the daemon is stopped.
+pub async fn missing_files(
+    db: &Db,
+    mapping_id: MappingId,
+    local_root: &Path,
+    ignore_patterns: &[String],
+) -> Result<Vec<String>> {
+    let conn = db.connection();
+    let ignore = crate::watch::build_ignore_matcher(ignore_patterns)?;
+    let mut set_aside: HashMap<i64, Vec<String>> = HashMap::new();
+    for conflict in conflicts::list_unresolved(conn).await? {
+        set_aside
+            .entry(conflict.sync_item_id.0)
+            .or_default()
+            .push(conflict.conflict_relative_path);
+    }
+    let rows = items::list_for_mapping(conn, mapping_id).await?;
+    let renamed = renames::queued_with_a_path(conn, mapping_id).await?;
+    let mut missing = Vec::new();
+    for (item, on_disk) in rows.iter().zip(possible_paths(&rows, &renamed)) {
+        if item.kind != ItemKind::File
+            || (item.remote_id.is_none() && ops::creation_of(conn, item.id).await?.is_none())
+        {
+            continue;
+        }
+        let mut paths = set_aside.remove(&item.id.0).unwrap_or_default();
+        paths.extend(on_disk);
+        let is_expected = deletion_is_to_queue(conn, item, &ignore).await?
+            && !clashes::is_leaving(conn, item).await?
+            && !(item.is_import_pending()
+                && ops::is_queued(conn, item.id, Operation::Download).await?);
+        if !is_expected {
+            continue;
+        }
+        if matches!(look_for(local_root, &paths), Look::Found) {
+            return Ok(Vec::new());
+        }
+        missing.append(&mut paths);
+    }
+    Ok(missing)
+}
+
+/// The paths each row can be at on disk, given the renames that [`resume_local_renames`] has
+/// still to apply: each one or not, in their order.
+fn possible_paths(rows: &[SyncItem], renamed: &[(ops::OpId, ItemId, String)]) -> Vec<Vec<String>> {
+    let mut paths: Vec<_> = rows
+        .iter()
+        .map(|row| vec![row.relative_path.clone()])
+        .collect();
+    for (_, id, to) in renamed {
+        let Some(moved) = rows.iter().position(|row| row.id == *id) else {
+            continue;
+        };
+        let from = paths[moved].clone();
+        for paths in &mut paths {
+            for i in 0..paths.len() {
+                for from in &from {
+                    let Some(below) = paths[i].strip_prefix(from.as_str()) else {
+                        continue;
+                    };
+                    let path = format!("{to}{below}");
+                    if (below.is_empty() || below.starts_with('/')) && !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// What [`look_for`] sees.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Look {
+    /// At least one of the files is there.
+    Found,
+    /// None is.
+    Absent,
+    /// None is seen, but the disk could not tell for all of them: why, for the first one.
+    Unknown(String),
+}
+
+/// Look for the files at `paths`, relative to `root`, until one is found.
+pub fn look_for(root: &Path, paths: &[String]) -> Look {
+    let mut unknown = None;
+    for path in paths {
+        let path = root.join(path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => return Look::Found,
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(e) => {
+                unknown.get_or_insert_with(|| format!("`{}`: {e}", path.display()));
+            }
+        }
+    }
+    unknown.map_or(Look::Absent, Look::Unknown)
 }
 
 /// Walk the local tree, returning every file and directory beneath `root` (excluding
@@ -851,6 +969,260 @@ mod tests {
             ];
             assert_eq!(queued, expected.map(|(path, op)| (path.to_owned(), op)));
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_is_expected_unless_it_left_or_never_came() {
+        type Setup = (ItemState, Option<i64>, Option<Operation>);
+        let cases: [(&str, Setup, bool); 10] = [
+            ("a.txt", (ItemState::Synced, None, None), true),
+            (
+                "a.txt",
+                (ItemState::Synced, None, Some(Operation::Upload)),
+                true,
+            ),
+            (
+                "a.txt",
+                (ItemState::Synced, None, Some(Operation::Download)),
+                true,
+            ),
+            ("a.txt", (ItemState::PendingLocal, None, None), true),
+            (
+                "a.txt",
+                (ItemState::PendingLocal, None, Some(Operation::Download)),
+                false,
+            ),
+            (
+                "a.txt",
+                (ItemState::Synced, None, Some(Operation::DeleteRemote)),
+                false,
+            ),
+            ("a.txt", (ItemState::Synced, Some(1), None), false),
+            ("a.gdoc", (ItemState::Skipped, None, None), false),
+            ("a.swp", (ItemState::Synced, None, None), false),
+            (
+                "a.txt",
+                (ItemState::Synced, None, Some(Operation::DeleteLocal)),
+                false,
+            ),
+        ];
+        for (path, (state, trashed_at, op), expected) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+            let conn = db.connection();
+            let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+            let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+                .await
+                .unwrap();
+            let expects = async || {
+                let ignored = ["*.swp".to_owned()];
+                let missing = missing_files(&db, mapping_id, tmp.path(), &ignored).await;
+                !missing.unwrap().is_empty()
+            };
+            record_synced_dir(&db, mapping_id, "d", "d").await.unwrap();
+            record_synced_item(&db, mapping_id, "new.txt", None, 1, "m".into())
+                .await
+                .unwrap();
+            assert!(!expects().await);
+
+            record_synced_item(&db, mapping_id, path, Some("id".into()), 1, "m".into())
+                .await
+                .unwrap();
+            let item = items::get_by_relative_path(conn, mapping_id, path).await;
+            let id = item.unwrap().unwrap().id;
+            items::set_state(conn, id, state).await.unwrap();
+            if let Some(at) = trashed_at {
+                items::mark_trashed(conn, id, at).await.unwrap();
+            }
+            if let Some(op) = op {
+                ops::enqueue(conn, id, op, None, 1).await.unwrap();
+            }
+            assert_eq!(expects().await, expected, "{path} {state:?} {op:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_is_not_expected_once_its_folder_leaves() {
+        for (op, expected) in [
+            (Operation::DeleteRemote, false),
+            (Operation::DeleteLocal, false),
+            (Operation::RenameRemote, true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+            let conn = db.connection();
+            let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+            let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+                .await
+                .unwrap();
+            for dir in ["d", "d/sub", "other"] {
+                record_synced_dir(&db, mapping_id, dir, dir).await.unwrap();
+            }
+            let id = Some("id".to_owned());
+            record_synced_item(&db, mapping_id, "d/sub/a.txt", id, 1, "m".into())
+                .await
+                .unwrap();
+            for (dir, expected) in [("other", true), ("d", expected)] {
+                let item = items::get_by_relative_path(conn, mapping_id, dir).await;
+                ops::enqueue(conn, item.unwrap().unwrap().id, op, None, 1)
+                    .await
+                    .unwrap();
+                let missing = missing_files(&db, mapping_id, tmp.path(), &[]).await;
+                assert_eq!(!missing.unwrap().is_empty(), expected, "{op:?} on {dir}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn files_are_missing_until_one_of_them_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("a.txt")).unwrap();
+        for stray in ["stray.txt", ".a.swp", "d"] {
+            std::fs::write(root.join(stray), "stray").unwrap();
+        }
+        let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+            .await
+            .unwrap();
+        for path in ["a.txt", "d/b.txt"] {
+            record_synced_item(&db, mapping_id, path, Some(path.into()), 1, "m".into())
+                .await
+                .unwrap();
+        }
+        record_synced_item(&db, mapping_id, "stray.txt", None, 1, "m".into())
+            .await
+            .unwrap();
+        let missing = async || missing_files(&db, mapping_id, &root, &[]).await.unwrap();
+        assert_eq!(missing().await, ["a.txt", "d/b.txt"]);
+
+        let item = items::get_by_relative_path(conn, mapping_id, "a.txt").await;
+        let id = item.unwrap().unwrap().id;
+        conflicts::insert(conn, id, "a.txt", "a.conflict.txt", 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            missing().await,
+            ["a.conflict.txt", "a.txt", "d/b.txt"],
+            "nor is its copy there"
+        );
+        std::fs::write(root.join("a.conflict.txt"), "mine").unwrap();
+        assert!(missing().await.is_empty());
+        std::fs::remove_file(root.join("a.conflict.txt")).unwrap();
+
+        std::fs::remove_file(root.join("d")).unwrap();
+        std::fs::create_dir(root.join("d")).unwrap();
+        assert!(!missing().await.is_empty());
+        std::fs::write(root.join("d/b.txt"), "b").unwrap();
+        assert!(missing().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_file_drive_may_have_got_is_expected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+            .await
+            .unwrap();
+        record_synced_item(&db, mapping_id, "a.txt", None, 1, "m".into())
+            .await
+            .unwrap();
+        let item = items::get_by_relative_path(conn, mapping_id, "a.txt").await;
+        let id = item.unwrap().unwrap().id;
+        let op = ops::enqueue(conn, id, Operation::Upload, None, 1)
+            .await
+            .unwrap();
+        let missing = async || {
+            missing_files(&db, mapping_id, tmp.path(), &[])
+                .await
+                .unwrap()
+        };
+        assert!(missing().await.is_empty(), "never sent");
+
+        let creation = ops::Creation {
+            id: "new".to_owned(),
+            path: "a.txt".to_owned(),
+        };
+        ops::record_creation(conn, op, &creation).await.unwrap();
+        assert_eq!(missing().await, ["a.txt"]);
+    }
+
+    /// The queue as an earlier version left it, see [`resume_local_renames`].
+    #[tokio::test]
+    async fn a_file_renamed_by_an_earlier_version_is_found_at_its_new_path() {
+        let renames = [
+            ("d/sub/x.txt", "d/sub/y.txt"),
+            ("d/sub", "d/s"),
+            ("d", "e"),
+            ("a.txt", "b.txt"),
+            ("a.txt", "c.txt"),
+        ];
+        for (on_disk, found) in [
+            ("d/sub/x.txt", true),
+            ("e/sub/x.txt", true),
+            ("e/s/x.txt", true),
+            ("e/s/y.txt", true),
+            ("d/s/y.txt", true),
+            ("b.txt", true),
+            ("c.txt", true),
+            ("d2/y.txt", true),
+            ("e2/y.txt", false),
+            ("stray.txt", false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("root");
+            let on_disk = root.join(on_disk);
+            std::fs::create_dir_all(on_disk.parent().unwrap()).unwrap();
+            std::fs::write(&on_disk, "v").unwrap();
+            let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+            let conn = db.connection();
+            let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+            let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+                .await
+                .unwrap();
+            for dir in ["d", "d/sub", "d2"] {
+                record_synced_dir(&db, mapping_id, dir, dir).await.unwrap();
+            }
+            for file in ["a.txt", "d/sub/x.txt", "d2/y.txt"] {
+                record_synced_item(&db, mapping_id, file, Some(file.into()), 1, "m".into())
+                    .await
+                    .unwrap();
+            }
+            for (from, to) in renames {
+                let item = items::get_by_relative_path(conn, mapping_id, from).await;
+                let payload = serde_json::json!({ "new_relative_path": to }).to_string();
+                let id = item.unwrap().unwrap().id;
+                ops::enqueue(conn, id, Operation::RenameRemote, Some(&payload), 1)
+                    .await
+                    .unwrap();
+            }
+            let missing = missing_files(&db, mapping_id, &root, &[]).await.unwrap();
+            assert_eq!(missing.is_empty(), found, "{}", on_disk.display());
+        }
+    }
+
+    #[test]
+    fn a_file_the_disk_does_not_tell_about_is_not_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A link to itself fails with ELOOP, whoever runs the tests.
+        std::os::unix::fs::symlink("loop", tmp.path().join("loop")).unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "a").unwrap();
+        let look = |paths: &[&str]| {
+            let paths: Vec<_> = paths.iter().map(|p| (*p).to_owned()).collect();
+            look_for(tmp.path(), &paths)
+        };
+        assert_eq!(look(&["gone.txt", "a.txt/b.txt"]), Look::Absent);
+        assert_eq!(look(&[]), Look::Absent);
+        let unknown = look(&["gone.txt", "loop/b.txt"]);
+        assert!(
+            matches!(&unknown, Look::Unknown(why) if why.contains("loop/b.txt")),
+            "{unknown:?}"
+        );
+        assert_eq!(look(&["loop/b.txt", "a.txt"]), Look::Found);
     }
 
     #[test]

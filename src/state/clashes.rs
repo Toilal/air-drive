@@ -421,6 +421,18 @@ fn is_leaving_drive(tx: &Transaction<'_>, item: &SyncItem) -> rusqlite::Result<b
     Ok(queued_at_or_above(tx, item, Operation::DeleteRemote, i64::MAX)?.is_some())
 }
 
+/// Whether the deletion of `item`, or of a folder above it, is queued, on Drive or here.
+pub async fn is_leaving(conn: &Connection, item: &SyncItem) -> Result<bool> {
+    let item = item.clone();
+    conn.call(move |c| {
+        let tx = c.transaction()?;
+        Ok(is_leaving_drive(&tx, &item)?
+            || queued_at_or_above(&tx, &item, Operation::DeleteLocal, i64::MAX)?.is_some())
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// The first `op` queued for `item` or a folder above it, the topmost one, with that item.
 /// Only those tried fewer than `max_attempts` times count.
 fn queued_at_or_above(

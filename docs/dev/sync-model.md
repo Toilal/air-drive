@@ -625,7 +625,8 @@ rclone exits with the same code whether Drive is unreachable or the file is the 
 if it is transient or about the account: the dispatcher needs to know nothing of rclone.
 
 `blocked_kind` separates **terminal** failures that need user action — `auth`
-(re-link), `remote` (watched folder gone), `mapping` (local path missing) — from
+(re-link), `remote` (watched folder gone), `mapping`
+([synced files missing](#none-of-the-synced-files-is-there)) — from
 the **recoverable** `transient` kind. When a `changes.list` poll, or an operation,
 fails past the HTTP layer's own retry budget (network / 5xx), the poller or the
 dispatcher flips to `transient` so `status` shows "Drive unreachable" instead of
@@ -674,6 +675,37 @@ token from the refresh token stored in `tokens.json` and classifies failures:
 Whenever the cached access token is stale the provider re-reads `tokens.json`,
 so the tokens written by `air-drive link` are picked up by a running daemon
 without a restart (`link` also clears the `auth` block).
+
+## None of the synced files is there
+
+A disk that is not mounted leaves a bare folder at its mount point, where the start-up scan
+would take every file for deleted. So before the daemon asks Drive anything, `start`
+(`ensure_local_files`) looks for the files that were synced (`reconcile::missing_files`), and
+stops at the first one it finds. When there is none, the disk is taken for missing, whatever
+else the folder holds: a stray file at the mount point tells nothing.
+
+A file whose creation on Drive was under way is looked for too, since the scan would delete it
+there. Not looked for: a file whose deletion, or that of a folder above it, is queued on
+either side, one from Drive that was never written here, and one with an ignored name. Folders
+and native Google Docs are not either, as the start-up scan keeps their rows when they are
+deleted while the daemon is stopped. The local version of a file in [conflict](#conflicts),
+set aside, stands for that file, and so does what is at the path of a rename queued by a
+version whose rows had not followed (see [Startup catch-up](#startup-catch-up)).
+
+- In a terminal, the user is asked. On yes, the start goes on and the scan queues the
+  deletions.
+- Otherwise the `mapping` block is set, and the start waits there: no first sync, scan, poll
+  or operation, nor control socket. The files are looked for every 30 s. Once one is back, the
+  block is cleared and the start goes on: the watcher is attached to what is there then, since
+  an inotify watch made before the mount would stay on the folder below it.
+- When the disk answers with another error than "not found", the files are not taken for
+  deleted: the start waits in the same way, the block giving the error, and fails with it in a
+  terminal.
+
+`mapping` takes the place of a `transient` block, never of `auth` nor `remote`
+(`meta::set_mapping`), and clearing it leaves these in place (`meta::clear_if_mapping`). It is
+set again at each look, as `link` clears any block, and one left by a previous run is
+cleared at each start.
 
 ## Startup catch-up
 

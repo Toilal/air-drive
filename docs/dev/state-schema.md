@@ -54,7 +54,7 @@ The linked Google Drive account.
 
 One local↔remote folder pair. When `air-drive map` changes the account or either folder, the
 transaction that writes the row also empties `drive_change_cursor`, `sync_item`,
-`pending_operation` and `conflict_record`, and lifts the `remote` block of `state_meta`.
+`pending_operation` and `conflict_record`, and lifts the `remote` or `mapping` block of `state_meta`.
 
 | Column               | Type    | Notes                                                |
 | -------------------- | ------- | ---------------------------------------------------- |
@@ -133,7 +133,7 @@ state can be added as columns without breaking compat.
 | Column             | Type    | Notes                                          |
 | ------------------ | ------- | ---------------------------------------------- |
 | `id`               | INTEGER | PK, `CHECK (id = 1)`.                           |
-| `blocked_kind`     | TEXT    | `auth` \| `remote` \| `mapping` \| `transient` (nullable). `transient` is recoverable (auto-cleared on the next successful Drive call); the others are terminal. |
+| `blocked_kind`     | TEXT    | `auth` \| `remote` \| `mapping` \| `transient` (nullable). `transient` is recoverable (auto-cleared on the next successful Drive call); the others are terminal, `mapping` being cleared by the daemon once one of the synced files is back. |
 | `blocked_message`  | TEXT    | Human-readable block reason (nullable).        |
 | `blocked_at`       | INTEGER | Unix epoch (nullable).                          |
 | `last_sync_at`     | INTEGER | Unix epoch (nullable).                          |
