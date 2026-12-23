@@ -141,7 +141,19 @@ pub async fn apply_local(
                     if !conflict::set_aside(db, local_root, item.id, &from_rel, &to_rel)
                         .await? =>
                 {
-                    renames::follow_local(db.connection(), item.id, &to_rel, unix_now()).await?;
+                    let conn = db.connection();
+                    renames::follow_local(conn, item.id, &to_rel, unix_now()).await?;
+                    // The start-up scan missed them at their former path.
+                    for item in renames::with_queued_deletion(conn, mapping_id, &to_rel).await? {
+                        let found = classify_local(
+                            &local_root.join(&item.relative_path),
+                            local_root,
+                            symlinks,
+                        );
+                        if found.is_some_and(|found| same_kind(item.kind, found)) {
+                            ops::cancel_remote_delete(conn, &item).await?;
+                        }
+                    }
                 }
                 _ => {
                     // Renamed from outside the watched tree (or the daemon never saw
@@ -1710,6 +1722,38 @@ mod tests {
             .unwrap();
             let row = items::get_by_id(conn, id).await.unwrap().unwrap();
             assert_eq!((row.state, row.trashed_at), (expected, None));
+        }
+    }
+
+    /// The start-up scan queues the deletion of what it misses at its former path.
+    #[tokio::test]
+    async fn a_rename_cancels_the_deletion_of_what_is_at_the_new_path_only() {
+        let (tmp, db, mapping_id) = setup().await;
+        let conn = db.connection();
+        insert_synced(&db, mapping_id, "d", ItemKind::Dir).await;
+        for path in ["d/kept", "d/gone", "e2"] {
+            let id = insert_synced(&db, mapping_id, path, ItemKind::File).await;
+            ops::enqueue(conn, id, Operation::DeleteRemote, None, 1)
+                .await
+                .unwrap();
+        }
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("e")).unwrap();
+        for path in ["e/kept", "e2"] {
+            std::fs::write(root.join(path), "x").unwrap();
+        }
+        let renamed = WatchEvent::Renamed {
+            from: root.join("d"),
+            to: root.join("e"),
+        };
+        apply_local(renamed, &db, mapping_id, &root, SymlinkPolicy::Skip)
+            .await
+            .unwrap();
+        for (path, is_deleted) in [("e/kept", false), ("e/gone", true), ("e2", true)] {
+            let item = items::get_by_relative_path(conn, mapping_id, path).await;
+            let id = item.unwrap().unwrap().id;
+            let queued = ops::is_queued(conn, id, Operation::DeleteRemote).await;
+            assert_eq!(queued.unwrap(), is_deleted, "{path}");
         }
     }
 }

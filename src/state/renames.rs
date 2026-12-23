@@ -254,6 +254,28 @@ pub(super) fn subtree(
     .collect()
 }
 
+/// The items at or below `path` whose deletion on Drive is queued.
+pub async fn with_queued_deletion(
+    conn: &Connection,
+    mapping_id: MappingId,
+    path: &str,
+) -> Result<Vec<SyncItem>> {
+    let path = path.to_owned();
+    conn.call(move |c| {
+        let below = format!("{path}/");
+        let deletion = Operation::DeleteRemote.as_sql();
+        Ok(c.prepare(&format!(
+            "{ITEM} WHERE mapping_id = ?1
+                      AND id IN (SELECT sync_item_id FROM pending_operation WHERE op = ?2)
+                      AND (relative_path = ?3 OR substr(relative_path, 1, length(?4)) = ?4)"
+        ))?
+        .query_map(params![mapping_id.0, deletion, path, below], row_to_item)?
+        .collect::<rusqlite::Result<_>>()?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
 pub(super) fn is_below(row: &SyncItem, folder: &str) -> bool {
     row.relative_path
         .strip_prefix(folder)

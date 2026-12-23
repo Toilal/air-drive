@@ -37,17 +37,25 @@ const T_ON_DRIVE: Duration = Duration::from_secs(60);
 const FIRST: &str = "a.txt";
 const LAST: &str = "z.txt";
 
+/// Paths, sorted, with the md5 of the files.
+type Tree = Vec<(String, String)>;
+
 struct Scan {
     mock: DriveMock,
     fx: FsFixture,
     root_id: String,
+    /// The Drive ids of what is in sync.
+    synced: Vec<String>,
     cancel: CancellationToken,
     daemon: JoinHandle<air_drive::error::Result<()>>,
 }
 
 impl Scan {
     /// A daemon that starts on the files `d/<n>.txt`, in sync, and on a few new ones.
-    async fn start(synced: usize, sending: Sending) -> Self {
+    ///
+    /// The new ones out of `d` are only there for [`Moment::Listed`]: without them, the scan ends
+    /// at once, and what it queued by mistake runs before a late event is applied.
+    async fn held_at(moment: Moment, synced: usize, sending: Sending) -> Self {
         let mock = DriveMock::start().await;
         let root_id = mock.insert_folder(None, "Sync");
         let fx = fs_fixture();
@@ -75,6 +83,7 @@ impl Scan {
             rows.push((format!("d/{name}"), "file", id, Some(content)));
         }
         mock.state.lock().unwrap().change_log.clear();
+        let ids = rows.iter().map(|(_, _, id, _)| id.clone()).collect();
         with_state_db(&fx, |conn| {
             let tx = conn.unchecked_transaction().unwrap();
             for (path, kind, id, content) in rows {
@@ -90,11 +99,13 @@ impl Scan {
             }
             tx.commit().unwrap();
         });
-        for name in [FIRST, LAST] {
-            std::fs::write(fx.local_dir.join(name), name).unwrap();
-        }
-        for n in 0..FEW {
-            std::fs::write(fx.local_dir.join(format!("e{n}.txt")), "between").unwrap();
+        if moment == Moment::Listed {
+            for name in [FIRST, LAST] {
+                std::fs::write(fx.local_dir.join(name), name).unwrap();
+            }
+            for n in 0..FEW {
+                std::fs::write(fx.local_dir.join(format!("e{n}.txt")), "between").unwrap();
+            }
         }
 
         let token = Arc::new(StaticToken::new("t"));
@@ -115,13 +126,16 @@ impl Scan {
             local_deletes: LocalDeleteMode::Trash,
         };
         let daemon = tokio::spawn(daemon::run(context, cancel.clone()));
-        Self {
+        let scan = Self {
             mock,
             fx,
             root_id,
+            synced: ids,
             cancel,
             daemon,
-        }
+        };
+        scan.hold(moment).await;
+        scan
     }
 
     fn local(&self, path: &str) -> PathBuf {
@@ -165,28 +179,32 @@ impl Scan {
         assert_eq!(self.is_known(FIRST), moment == Moment::Listed);
     }
 
-    /// The paths of the synced folder.
-    fn on_disk(&self) -> Vec<String> {
-        let mut paths = Vec::new();
+    /// The paths of the synced folder, with the md5 of the files.
+    fn on_disk(&self) -> Tree {
+        let mut tree = Tree::new();
         let mut folders = vec![self.fx.local_dir.clone()];
         while let Some(folder) = folders.pop() {
             for entry in std::fs::read_dir(folder).unwrap() {
                 let path = entry.unwrap().path();
                 let relative = path.strip_prefix(&self.fx.local_dir).unwrap();
-                paths.push(relative.to_string_lossy().into_owned());
+                let relative = relative.to_string_lossy().into_owned();
                 if path.is_dir() {
+                    tree.push((relative, String::new()));
                     folders.push(path);
+                } else {
+                    let md5 = common::hex_md5(&std::fs::read(&path).unwrap());
+                    tree.push((relative, md5));
                 }
             }
         }
-        paths.sort();
-        paths
+        tree.sort();
+        tree
     }
 
-    /// The paths of what Drive has, by id.
-    fn on_drive(&self) -> HashMap<String, String> {
+    /// The paths of what Drive has, with the md5 of the files, by id.
+    fn on_drive(&self) -> HashMap<String, (String, String)> {
         let st = self.mock.state.lock().unwrap();
-        let mut paths = HashMap::new();
+        let mut found = HashMap::new();
         let mut folders = vec![(self.root_id.clone(), String::new())];
         while let Some((id, prefix)) = folders.pop() {
             for file in st.children_of(&id).into_iter().filter(|f| !f.trashed) {
@@ -194,15 +212,16 @@ impl Scan {
                 if file.is_folder() {
                     folders.push((file.id.clone(), format!("{path}/")));
                 }
-                paths.insert(file.id.clone(), path);
+                found.insert(file.id.clone(), (path, file.md5.clone()));
             }
         }
-        paths
+        found
     }
 
     /// The paths Drive will have once the queued operations ran.
     fn once_sent(&self) -> Vec<String> {
-        let mut paths = self.on_drive();
+        let on_drive = self.on_drive().into_iter();
+        let mut paths: HashMap<_, _> = on_drive.map(|(id, (path, _))| (id, path)).collect();
         with_state_db(&self.fx, |conn| {
             let mut queued = conn
                 .prepare(
@@ -234,7 +253,7 @@ impl Scan {
 
     /// Everything done here is queued for Drive.
     async fn queues_all(self) {
-        let on_disk = self.on_disk();
+        let on_disk: Vec<_> = self.on_disk().into_iter().map(|(path, _)| path).collect();
         let mut sent = self.once_sent();
         let mut changed_at = Instant::now();
         while sent != on_disk {
@@ -252,13 +271,17 @@ impl Scan {
         self.stop().await;
     }
 
-    /// Everything done here is on Drive.
-    async fn sends_all(self) {
+    /// Everything done here is on Drive, where `kept` of the items that were there before are
+    /// the same ones.
+    async fn sends_all(self, kept: usize) {
         let on_disk = self.on_disk();
-        let is_sent = wait_until(T_ON_DRIVE, || async { sorted(self.on_drive()) == on_disk });
+        let on_drive = || sorted(self.on_drive());
+        let is_sent = wait_until(T_ON_DRIVE, || async { on_drive() == on_disk });
         let is_sent = is_sent.await;
-        let on_drive = sorted(self.on_drive());
-        assert!(is_sent, "{on_drive:?}, instead of {on_disk:?}");
+        assert!(is_sent, "{:?}, instead of {on_disk:?}", on_drive());
+        let ids = self.on_drive();
+        let still_there = self.synced.iter().filter(|id| ids.contains_key(*id));
+        assert_eq!(still_there.count(), kept);
         self.stop().await;
     }
 
@@ -281,7 +304,7 @@ impl Scan {
     }
 }
 
-fn sorted(paths: HashMap<String, String>) -> Vec<String> {
+fn sorted<T: Ord>(paths: HashMap<String, T>) -> Vec<T> {
     let mut paths: Vec<_> = paths.into_values().collect();
     paths.sort();
     paths
@@ -307,16 +330,14 @@ const MOMENTS: [Moment; 2] = [Moment::Watching, Moment::Listed];
 
 #[tokio::test]
 async fn thousands_of_files_created_during_the_scan_are_all_queued() {
-    let scan = Scan::start(0, Sending::Held).await;
-    scan.hold(Moment::Listed).await;
+    let scan = Scan::held_at(Moment::Listed, 0, Sending::Held).await;
     scan.create(MANY);
     scan.queues_all().await;
 }
 
 #[tokio::test]
 async fn thousands_of_files_deleted_and_renamed_during_the_scan_are_all_queued() {
-    let scan = Scan::start(MANY, Sending::Held).await;
-    scan.hold(Moment::Listed).await;
+    let scan = Scan::held_at(Moment::Listed, MANY, Sending::Held).await;
     scan.delete_and_rename(MANY);
     scan.queues_all().await;
 }
@@ -324,29 +345,26 @@ async fn thousands_of_files_deleted_and_renamed_during_the_scan_are_all_queued()
 #[tokio::test]
 async fn files_created_during_the_scan_reach_drive() {
     for moment in MOMENTS {
-        let scan = Scan::start(0, Sending::Live).await;
-        scan.hold(moment).await;
+        let scan = Scan::held_at(moment, 0, Sending::Live).await;
         scan.create(FEW);
-        scan.sends_all().await;
+        scan.sends_all(1).await;
     }
 }
 
 #[tokio::test]
 async fn files_deleted_and_renamed_during_the_scan_are_so_on_drive() {
     for moment in MOMENTS {
-        let scan = Scan::start(FEW, Sending::Live).await;
-        scan.hold(moment).await;
+        let scan = Scan::held_at(moment, FEW, Sending::Live).await;
         scan.delete_and_rename(FEW);
-        scan.sends_all().await;
+        scan.sends_all(1 + FEW / 5).await;
     }
 }
 
 #[tokio::test]
 async fn a_folder_renamed_during_the_scan_is_so_on_drive() {
     for moment in MOMENTS {
-        let scan = Scan::start(FEW, Sending::Live).await;
-        scan.hold(moment).await;
+        let scan = Scan::held_at(moment, FEW, Sending::Live).await;
         std::fs::rename(scan.local("d"), scan.local("moved")).unwrap();
-        scan.sends_all().await;
+        scan.sends_all(1 + FEW).await;
     }
 }

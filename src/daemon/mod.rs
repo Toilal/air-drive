@@ -112,9 +112,8 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
 
     // 1. Local watcher (notify) → raw events channel.
     let ignore_matcher = Arc::new(watch::build_ignore_matcher(&ctx.watch_ignore_patterns)?);
-    let (_watcher_keepalive, watcher_rx) =
+    let (_watcher_keepalive, mut watcher_rx) =
         watch::Watcher::start(&ctx.local_root, ignore_matcher, ctx.symlinks)?;
-    let raw_forwarder = forward_channel(watcher_rx, raw_tx, cancel.clone());
 
     let retried =
         crate::state::ops::retry_given_up(ctx.db.connection(), crate::state::unix_now()).await?;
@@ -142,7 +141,12 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
         Err(e) => tracing::warn!(error = %e, "startup local scan failed; continuing"),
     }
 
+    // Before any operation runs: the scan takes what was renamed meanwhile for deleted and
+    // created, until its event tells.
+    catch_up(&ctx, &mut watcher_rx, &cancel).await;
+
     // 2. Debounce.
+    let raw_forwarder = forward_channel(watcher_rx, raw_tx, cancel.clone());
     let debounce_task = tokio::spawn(debounce::run(
         raw_rx,
         debounced_tx,
@@ -341,6 +345,39 @@ async fn join_until_deadline<T>(
             "task still running at shutdown deadline — aborting"
         );
         task.abort();
+    }
+}
+
+/// How long the events of the start-up scan are waited for when they keep coming.
+const CATCH_UP_LIMIT: Duration = Duration::from_secs(5);
+
+/// Apply what happened during the start-up scan, up to the first pause as long as the window
+/// of the debouncer.
+async fn catch_up(
+    ctx: &DaemonContext,
+    rx: &mut mpsc::UnboundedReceiver<WatchEvent>,
+    cancel: &CancellationToken,
+) {
+    if rx.is_empty() {
+        return;
+    }
+    let mut events = Vec::new();
+    rx.recv_many(&mut events, rx.len()).await;
+    let limit = tokio::time::Instant::now() + CATCH_UP_LIMIT;
+    while tokio::time::Instant::now() < limit
+        && let Ok(Some(ev)) = tokio::time::timeout(debounce::DEFAULT_WINDOW, rx.recv()).await
+    {
+        events.push(ev);
+    }
+    for ev in debounce::coalesce(events) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let applied =
+            continuous::apply_local(ev, &ctx.db, ctx.mapping_id, &ctx.local_root, ctx.symlinks);
+        if let Err(e) = applied.await {
+            tracing::warn!(error = %e, "apply_local failed");
+        }
     }
 }
 

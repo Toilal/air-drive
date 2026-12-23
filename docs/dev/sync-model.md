@@ -819,7 +819,10 @@ both sides:
   files only: a folder deleted while the daemon was stopped, or during the initial
   reconciliation, stays on Drive, empty.
   The watcher is live before the scan starts. What changes meanwhile is applied from its events
-  once the scan is over, and a file that is gone when its turn comes is left to them.
+  once the scan is over (`daemon::catch_up`), and a file that is gone when its turn comes is left
+  to them. No operation runs before: the scan can take a renamed file for one deleted and
+  another created, and the event, which tells that it is the same one, then cancels its
+  deletion.
 
 ## Safety net
 

@@ -54,7 +54,7 @@ pub async fn run(
                 }
             }
             _ = tokio::time::sleep_until(sleep_target) => {
-                for ev in pending.take_due(Instant::now()) {
+                for ev in pending.take_due(Some(Instant::now())) {
                     if tx.send(ev).await.is_err() {
                         return;
                     }
@@ -63,6 +63,16 @@ pub async fn run(
             }
         }
     }
+}
+
+/// What [`run`] makes of these events when they come within the same window.
+pub fn coalesce(events: Vec<WatchEvent>) -> Vec<WatchEvent> {
+    let mut pending = Pending::default();
+    let start = Instant::now();
+    for (rank, ev) in (0..).zip(events) {
+        take_in(ev, &mut pending, start + Duration::from_millis(rank));
+    }
+    pending.take_due(None)
 }
 
 /// The events held back, by path (see [`key_of`]), with their deadlines.
@@ -120,12 +130,12 @@ impl Pending {
         self.events.values().map(|(_, deadline)| *deadline).min()
     }
 
-    /// Take the events due at `now` out, in the order they happened.
-    fn take_due(&mut self, now: Instant) -> Vec<WatchEvent> {
+    /// Take the events due at `now` out, or all of them, in the order they happened.
+    fn take_due(&mut self, now: Option<Instant>) -> Vec<WatchEvent> {
         let mut due: Vec<(Instant, bool, PathBuf)> = self
             .events
             .iter()
-            .filter(|(_, (_, deadline))| *deadline <= now)
+            .filter(|(_, (_, deadline))| now.is_none_or(|now| *deadline <= now))
             .map(|(key, (ev, deadline))| (*deadline, is_deletion(ev), key.clone()))
             .collect();
         due.sort();
@@ -337,6 +347,7 @@ mod tests {
         }
         drop(raw_tx);
         let _ = task.await;
+        assert_eq!(coalesce(events.to_vec()), out);
         out
     }
 
