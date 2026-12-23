@@ -76,6 +76,25 @@ unexpected full download can be vetoed — and proceeds without prompting when
 stdin is not a TTY (systemd, scripts, CI). Declining at the prompt exits without
 starting.
 
+When the local folder is **empty although files were synced**, its disk is probably not
+mounted (removable, encrypted or network disk), and air-drive does not take the files for
+deleted:
+
+- in a terminal, it asks whether you deleted them on purpose. Yes deletes them on Drive
+  too; no exits without starting. If the first synchronization was not over, it asks instead
+  whether to download the files again into the folder;
+- otherwise (systemd, scripts, `--detached`), nothing is synced in either direction, and
+  [`air-drive status`](#status) tells why. The folder is looked at again every 30 seconds,
+  and the sync starts on its own once it holds something. If you did delete the files on
+  purpose, stop the daemon, run `air-drive start` in a terminal and answer yes.
+
+As the sync starts with the first file found, stop the daemon before you copy files back
+into the folder one by one, from a backup for example: those not copied yet would be taken
+for deleted.
+
+This check is made at start only. A folder that you empty while the daemon runs is emptied
+on Drive too.
+
 - `--remote-poll-interval <SECONDS>` — override
   `[daemon].remote_poll_interval_seconds` (clamped to `10..=60`).
 - `-d`, `--detached` — fork the daemon into the background and return
@@ -108,7 +127,8 @@ air-drive stop
 Print the current daemon state (account, mapping, pending counters, failed
 changes, blocked state, unresolved conflicts, and any skipped items). When the daemon is
 `blocked`, a `blocked by` line gives the reason: `auth` (run `air-drive link`),
-`remote` (watched Drive folder removed), `mapping` (local folder missing), or
+`remote` (watched Drive folder removed), `mapping` (local folder empty although files were
+synced, see [`start`](#start)), or
 `transient` (Drive unreachable; clears on its own, and the changes that waited are
 then sent).
 

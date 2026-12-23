@@ -218,6 +218,7 @@ async fn delete_local_live() {
 async fn delete_local_startup() {
     let (mock, _root_id, fx, id) = converged_with_file("d.txt", b"bye").await;
 
+    fx.never_empty();
     std::fs::remove_file(fx.local_dir.join("d.txt")).unwrap();
     let mut daemon = DaemonProcess::spawn(&fx, &mock, &["--remote-poll-interval", "10"]).await;
 

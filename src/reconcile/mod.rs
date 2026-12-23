@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use globset::GlobSet;
+use tokio_rusqlite::Connection;
 
 use crate::config::SymlinkPolicy;
 use crate::drive::http::DriveHttp;
@@ -32,7 +33,7 @@ use crate::engine::{BulkDownload, BulkUpload, SyncEngine};
 use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::cursor;
-use crate::state::items::{self, ItemKind, ItemState, NewSyncItem};
+use crate::state::items::{self, ItemKind, ItemState, NewSyncItem, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
 use crate::state::renames;
@@ -525,20 +526,15 @@ pub async fn startup_local_scan(
             items::delete(db.connection(), item.id).await?;
             continue;
         }
-        if item.kind != ItemKind::File
-            || item.state == ItemState::Skipped
-            || item.trashed_at.is_some()
-            || local_file_paths.contains(item.relative_path.as_str())
-            || is_ignored(&ignore, &item.relative_path)
+        let conn = db.connection();
+        if local_file_paths.contains(item.relative_path.as_str())
+            || !deletion_is_to_queue(conn, &item, &ignore).await?
         {
             continue;
         }
-        let conn = db.connection();
         // With a download queued, it is about to be written: the daemon may have set the
         // local version aside itself, for a conflict that is still open.
-        if ops::is_queued(conn, item.id, Operation::Download).await?
-            || ops::is_queued(conn, item.id, Operation::DeleteRemote).await?
-        {
+        if ops::is_queued(conn, item.id, Operation::Download).await? {
             continue;
         }
         continuous::apply_local(
@@ -553,6 +549,58 @@ pub async fn startup_local_scan(
     }
 
     Ok(replayed)
+}
+
+/// Whether the start-up scan has to delete `item` on Drive when it is missing here.
+async fn deletion_is_to_queue(
+    conn: &Connection,
+    item: &SyncItem,
+    ignore: &GlobSet,
+) -> Result<bool> {
+    Ok(item.kind == ItemKind::File
+        && item.state != ItemState::Skipped
+        && item.trashed_at.is_none()
+        && !is_ignored(ignore, &item.relative_path)
+        && !ops::is_queued(conn, item.id, Operation::DeleteRemote).await?)
+}
+
+/// Whether the synced folder has to hold a file: one that was synced, and whose deletion is
+/// not queued. The rows of folders and of native Google Docs do not tell, as they stay when
+/// those are deleted while the daemon is stopped.
+pub async fn expects_local_files(
+    db: &Db,
+    mapping_id: MappingId,
+    ignore_patterns: &[String],
+) -> Result<bool> {
+    let conn = db.connection();
+    let ignore = crate::watch::build_ignore_matcher(ignore_patterns)?;
+    for item in items::list_for_mapping(conn, mapping_id).await? {
+        if item.remote_id.is_none() || !deletion_is_to_queue(conn, &item, &ignore).await? {
+            continue;
+        }
+        let never_written =
+            item.is_import_pending() && ops::is_queued(conn, item.id, Operation::Download).await?;
+        if !never_written {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the synced folder holds nothing, the staging folder and a desktop trash left out.
+pub fn is_empty_root(root: &Path) -> Result<bool> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if !is_left_out(&entry.path(), root) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn is_left_out(path: &Path, root: &Path) -> bool {
+    path.file_name() == Some(crate::engine::staging::PARTIAL_DIR.as_ref())
+        || crate::trash::is_in_trash(path, root)
 }
 
 /// Walk the local tree, returning every file and directory beneath `root` (excluding
@@ -576,8 +624,7 @@ fn collect_local(
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == crate::engine::staging::PARTIAL_DIR || crate::trash::is_in_trash(&path, root) {
+        if is_left_out(&path, root) {
             continue;
         }
         let rel = path
@@ -851,6 +898,84 @@ mod tests {
             ];
             assert_eq!(queued, expected.map(|(path, op)| (path.to_owned(), op)));
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_is_expected_unless_it_left_or_never_came() {
+        type Setup = (ItemState, Option<i64>, Option<Operation>);
+        let cases: [(&str, Setup, bool); 9] = [
+            ("a.txt", (ItemState::Synced, None, None), true),
+            (
+                "a.txt",
+                (ItemState::Synced, None, Some(Operation::Upload)),
+                true,
+            ),
+            (
+                "a.txt",
+                (ItemState::Synced, None, Some(Operation::Download)),
+                true,
+            ),
+            ("a.txt", (ItemState::PendingLocal, None, None), true),
+            (
+                "a.txt",
+                (ItemState::PendingLocal, None, Some(Operation::Download)),
+                false,
+            ),
+            (
+                "a.txt",
+                (ItemState::Synced, None, Some(Operation::DeleteRemote)),
+                false,
+            ),
+            ("a.txt", (ItemState::Synced, Some(1), None), false),
+            ("a.gdoc", (ItemState::Skipped, None, None), false),
+            ("a.swp", (ItemState::Synced, None, None), false),
+        ];
+        for (path, (state, trashed_at, op), expected) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+            let conn = db.connection();
+            let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+            let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+                .await
+                .unwrap();
+            let expects = async || {
+                expects_local_files(&db, mapping_id, &["*.swp".to_owned()])
+                    .await
+                    .unwrap()
+            };
+            record_synced_dir(&db, mapping_id, "d", "d").await.unwrap();
+            record_synced_item(&db, mapping_id, "new.txt", None, 1, "m".into())
+                .await
+                .unwrap();
+            assert!(!expects().await);
+
+            record_synced_item(&db, mapping_id, path, Some("id".into()), 1, "m".into())
+                .await
+                .unwrap();
+            let item = items::get_by_relative_path(conn, mapping_id, path).await;
+            let id = item.unwrap().unwrap().id;
+            items::set_state(conn, id, state).await.unwrap();
+            if let Some(at) = trashed_at {
+                items::mark_trashed(conn, id, at).await.unwrap();
+            }
+            if let Some(op) = op {
+                ops::enqueue(conn, id, op, None, 1).await.unwrap();
+            }
+            assert_eq!(expects().await, expected, "{path} {state:?} {op:?}");
+        }
+    }
+
+    #[test]
+    fn a_root_with_only_staging_and_trash_is_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(is_empty_root(tmp.path()).unwrap());
+        for left_out in [crate::engine::staging::PARTIAL_DIR, ".Trash-1000/files"] {
+            std::fs::create_dir_all(tmp.path().join(left_out)).unwrap();
+        }
+        assert!(is_empty_root(tmp.path()).unwrap());
+        std::fs::create_dir(tmp.path().join("d")).unwrap();
+        assert!(!is_empty_root(tmp.path()).unwrap());
+        assert!(is_empty_root(&tmp.path().join("missing")).is_err());
     }
 
     #[test]

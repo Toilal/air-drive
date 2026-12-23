@@ -122,6 +122,8 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 serde_json = "1"
 md-5 = "0.10"
 hex = "0.4"
+# Pseudo-terminals, to answer the questions of the CLI.
+nix = { version = "0.29", features = ["term"] }
 # Auto-load `<repo>/.env` for local e2e runs so developers don't need to
 # `set -a; source .env; set +a` every shell. CI passes env vars directly.
 dotenvy = "0.15"
@@ -174,6 +176,10 @@ path = "tests/integration/missing_local_root.rs"
 [[test]]
 name = "remap"
 path = "tests/integration/remap.rs"
+
+[[test]]
+name = "empty_local_root"
+path = "tests/integration/empty_local_root.rs"
 
 [[test]]
 name = "sync_matrix"

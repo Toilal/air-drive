@@ -19,6 +19,11 @@ use std::io::{BufRead, IsTerminal, Write};
 
 use crate::error::Result;
 
+/// Whether there is someone to answer: stdin is a TTY.
+pub fn is_interactive() -> bool {
+    std::io::stdin().is_terminal()
+}
+
 /// Ask the user a yes/no question. Returns:
 ///
 /// - `Ok(true)` when stdin is a TTY and the user typed `y` / `yes` (case
@@ -28,7 +33,7 @@ use crate::error::Result;
 ///
 /// The prompt is written to stderr so it survives stdout redirection.
 pub fn confirm(question: &str) -> Result<bool> {
-    if !std::io::stdin().is_terminal() {
+    if !is_interactive() {
         return Ok(false);
     }
     let mut stderr = std::io::stderr().lock();
@@ -55,7 +60,7 @@ pub fn confirm(question: &str) -> Result<bool> {
 /// - On a TTY: prompt `[Y/n]`, default Yes. Only an explicit `n` / `no` (case
 ///   insensitive) returns `Ok(false)`; empty input or EOF proceeds.
 pub fn confirm_or_auto(question: &str) -> Result<bool> {
-    if !std::io::stdin().is_terminal() {
+    if !is_interactive() {
         return Ok(true);
     }
     let mut stderr = std::io::stderr().lock();

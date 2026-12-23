@@ -23,11 +23,14 @@ use crate::error::{Error, Result};
 use crate::reconcile;
 use crate::state::cursor;
 use crate::state::mapping::FolderMapping;
-use crate::state::{Db, accounts, mapping};
+use crate::state::{Db, accounts, mapping, meta, unix_now};
 
 /// Env marker set on the detached child so it runs the daemon in the foreground
 /// instead of detaching again (which would recurse).
 const DETACHED_CHILD_ENV: &str = "AIR_DRIVE_DETACHED_CHILD";
+
+/// How often an empty synced folder is looked at again.
+const EMPTY_ROOT_RECHECK: Duration = Duration::from_secs(30);
 
 /// Run the `start` subcommand. Honours the `--remote-poll-interval` override.
 pub async fn run(
@@ -69,6 +72,9 @@ pub async fn run(
         ));
     };
 
+    // It tells what a previous run found.
+    meta::clear_if_mapping(db.connection(), unix_now()).await?;
+
     // 3. First-time gate. With no change cursor yet, this start performs the
     //    initial full reconciliation — the only way to bootstrap a mapping, so
     //    it runs automatically when non-interactive (systemd, scripts). An
@@ -103,6 +109,11 @@ pub async fn run(
     // surface as a raw `notify watch(...): No such file or directory` error;
     // honour `watch.auto_create_root` instead.
     ensure_local_root(&local_root, cfg.watch.auto_create_root)?;
+    // Before anything reads or writes either side.
+    if !ensure_local_files(&db, cfg, &mapping_row, &local_root, do_initial).await? {
+        tracing::info!("synced folder left empty; not starting the daemon");
+        return Ok(ExitCode::Ok);
+    }
     // Remote-side counterpart: probe that `remote_folder_id` still resolves to
     // a live (non-trashed) folder. If it was trashed between two daemon runs
     // and the user originally pointed `map` at a `path:` notation target, we
@@ -287,6 +298,62 @@ fn ensure_local_root(path: &Path, auto_create: bool) -> Result<()> {
             path.display()
         ))),
     }
+}
+
+/// Make sure that a synced folder found empty although files were synced is not one whose
+/// disk is missing: every file would be taken for deleted. Returns `false` when the daemon
+/// must not start.
+///
+/// - On an interactive stdin (TTY): ask the user.
+/// - Otherwise: set the `mapping` block and wait until the folder holds something. No signal
+///   handler is installed yet, so SIGTERM and SIGINT end the process at once.
+async fn ensure_local_files(
+    db: &Db,
+    cfg: &Config,
+    mapping_row: &FolderMapping,
+    local_root: &Path,
+    do_initial: bool,
+) -> Result<bool> {
+    if !reconcile::is_empty_root(local_root)?
+        || !reconcile::expects_local_files(db, mapping_row.id, &cfg.watch.ignore_patterns).await?
+    {
+        return Ok(true);
+    }
+    let root = local_root.display();
+    if interactive::is_interactive() {
+        let question = if do_initial {
+            "Download the files again into it?"
+        } else {
+            "Were the files deleted on purpose, and must they be deleted on Drive too?"
+        };
+        return interactive::confirm(&format!(
+            "synced folder `{root}` is empty although files were synced. \
+             If its disk is not mounted, answer no. {question}"
+        ));
+    }
+
+    let conn = db.connection();
+    let message = format!(
+        "synced folder `{root}` is empty although files were synced: nothing is synced until \
+         it holds something. Mount its disk if it is on one. If the files were deleted on \
+         purpose, stop the daemon and run `air-drive start` in a terminal to confirm it."
+    );
+    tracing::error!("{message}");
+    loop {
+        // Set again each time: `air-drive link` clears any block.
+        if let Err(e) = meta::set_mapping(conn, &message, unix_now()).await {
+            tracing::warn!(error = %e, "failed to persist mapping block");
+        }
+        tokio::time::sleep(EMPTY_ROOT_RECHECK).await;
+        match reconcile::is_empty_root(local_root) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => tracing::warn!(error = %e, "cannot read the synced folder"),
+        }
+    }
+    meta::clear_if_mapping(conn, unix_now()).await?;
+    tracing::info!("the synced folder holds something again — cleared mapping block");
+    Ok(true)
 }
 
 /// Verify the remote root recorded in `folder_mapping` still resolves to a

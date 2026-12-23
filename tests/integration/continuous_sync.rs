@@ -2972,6 +2972,7 @@ async fn us2_15_renames_queued_by_an_earlier_version_are_carried_out() {
 async fn us2_15_rename_into_a_folder_gone_since_does_not_create_it() {
     let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
     s.stop().await;
+    s.fx.never_empty();
     std::fs::remove_file(s.local("a.txt")).unwrap();
     with_state_db(&s.fx, |c| {
         c.execute_batch(
@@ -3351,6 +3352,7 @@ impl Synced {
 #[tokio::test]
 async fn us2_20_file_deleted_after_the_daemon_was_killed_during_an_upload_is_deleted_on_drive() {
     let mut s = Synced::killed_during_an_upload().await;
+    s.fx.never_empty();
     std::fs::remove_file(s.local("a.txt")).unwrap();
     s.run().await;
     s.wait_remote(&[("a.txt", "a.txt", true)]).await;
@@ -3361,6 +3363,7 @@ async fn us2_20_file_deleted_after_the_daemon_was_killed_during_an_upload_is_del
 #[tokio::test]
 async fn us2_20_file_deleted_while_stopped_comes_back_with_a_change_made_on_drive() {
     let mut s = Synced::killed_during_an_upload().await;
+    s.fx.never_empty();
     std::fs::remove_file(s.local("a.txt")).unwrap();
     s.edit_on_drive("a.txt", b"theirs");
     s.run().await;
@@ -5664,6 +5667,7 @@ async fn us2_22_file_edited_on_both_sides_while_stopped_keeps_both() {
 async fn us2_22_file_deleted_while_stopped_comes_back_with_a_change_made_on_drive() {
     for start in STARTS {
         let mut s = Synced::stopped(&["a.txt"]).await;
+        s.fx.never_empty();
         std::fs::remove_file(s.local("a.txt")).unwrap();
         s.edit_on_drive("a.txt", b"theirs");
         s.run_as(start).await;
@@ -5677,6 +5681,7 @@ async fn us2_22_file_deleted_while_stopped_with_its_download_queued_comes_back()
     s.edit_on_drive("a.txt", b"theirs");
     s.wait_downloads(1, 0).await;
     s.stop().await;
+    s.fx.never_empty();
     std::fs::remove_file(s.local("a.txt")).unwrap();
     s.run().await;
     s.takes_the_version_from_drive().await;
@@ -5689,6 +5694,7 @@ async fn us2_22_folder_deleted_while_stopped_with_a_download_queued_keeps_that_f
     s.edit_on_drive("d/a.txt", b"theirs");
     s.wait_downloads(1, 0).await;
     s.stop().await;
+    s.fx.never_empty();
     std::fs::remove_dir_all(s.local("d")).unwrap();
     s.run().await;
     s.converges(&[("d", "d", FOLDER), ("d/a.txt", "d/a.txt", Some(b"theirs"))])
