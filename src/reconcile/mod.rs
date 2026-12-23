@@ -92,6 +92,7 @@ pub async fn initial(
 
     let local_entries = walk_local(local_root, symlinks)?;
     let remote_entries = walk_remote(http, remote_root_id).await?;
+    forget_what_moved(db, mapping_id, &remote_entries).await?;
 
     let local_files: Vec<&LocalEntry> = local_entries.iter().filter(|e| !e.is_dir).collect();
     let remote_files: Vec<&RemoteEntry> = remote_entries.iter().filter(|e| !e.is_dir).collect();
@@ -294,7 +295,6 @@ pub async fn initial(
         if look_for(local_root, &[rel.to_owned()]) == Look::Found {
             record_synced_item(db, mapping_id, rel, Some(id.to_owned()), size, md5).await?;
         } else {
-            tracing::warn!(relative_path = %rel, "not downloaded by the bulk transfer, queued");
             queue_missing_download(db, mapping_id, rel, id, size, &md5).await?;
         }
     }
@@ -916,9 +916,38 @@ async fn record_synced_item(
     Ok(())
 }
 
+/// Drop the rows that an interrupted pass left, with their operations, unless Drive still has
+/// the same item at the same path. Such a row would tie what is at its path now to an item
+/// that was moved or deleted on Drive since.
+async fn forget_what_moved(
+    db: &Db,
+    mapping_id: MappingId,
+    remote_entries: &[RemoteEntry],
+) -> Result<()> {
+    let on_drive: HashSet<(String, &str)> = remote_entries
+        .iter()
+        .map(|entry| {
+            let path = &entry.relative_path;
+            let is_shortcut = !entry.is_dir && shortcut::is_native(&entry.mime_type);
+            let path = match is_shortcut {
+                true => shortcut::relative_path(path, &entry.mime_type),
+                false => path.clone(),
+            };
+            (path, entry.id.as_str())
+        })
+        .collect();
+    for row in items::list_for_mapping(db.connection(), mapping_id).await? {
+        let id = row.remote_id.as_deref().unwrap_or_default();
+        if !on_drive.contains(&(row.relative_path.clone(), id)) {
+            items::delete(db.connection(), row.id).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Queue the download of a file that is not at `rel` once the bulk transfer is over, as for
-/// one that is new on Drive. The row that an interrupted pass left for it is replaced; one
-/// about something else keeps the path.
+/// one that is new on Drive. The row that an interrupted pass left for it is replaced; that of
+/// another file of the same name on Drive keeps the path.
 async fn queue_missing_download(
     db: &Db,
     mapping_id: MappingId,
@@ -934,6 +963,7 @@ async fn queue_missing_download(
         }
         items::delete(conn, row.id).await?;
     }
+    tracing::warn!(relative_path = %rel, "not downloaded by the bulk transfer, queued");
     continuous::import_file(db, mapping_id, rel, remote_id, size, md5).await
 }
 
@@ -947,6 +977,63 @@ mod tests {
         assert_eq!(split_parent("a.txt"), ("", "a.txt"));
         assert_eq!(split_parent("dir/a.txt"), ("dir", "a.txt"));
         assert_eq!(split_parent("a/b/c.txt"), ("a/b", "c.txt"));
+    }
+
+    #[tokio::test]
+    async fn a_row_of_an_interrupted_pass_stays_only_for_the_same_item_at_the_same_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+            .await
+            .unwrap();
+        for (path, id) in [
+            ("same.txt", Some("same")),
+            ("moved.txt", Some("moved")),
+            ("replaced.txt", Some("old")),
+            ("deleted.txt", Some("deleted")),
+            ("unsent.txt", None),
+        ] {
+            let (id, md5) = (id.map(str::to_owned), "v0".to_owned());
+            record_synced_item(&db, mapping_id, path, id, 2, md5)
+                .await
+                .unwrap();
+        }
+        for (path, id) in [("d", "d"), ("replaced", "old-d")] {
+            record_synced_dir(&db, mapping_id, path, id).await.unwrap();
+        }
+        for (path, id) in [("doc.gdoc", "doc"), ("old.gdoc", "moved-doc")] {
+            let recorded = record_skipped_shortcut(&db, mapping_id, path, id).await;
+            recorded.unwrap();
+        }
+
+        let entry = |path: &str, id: &str, mime: &str, md5: Option<&str>| RemoteEntry {
+            relative_path: path.to_owned(),
+            id: id.to_owned(),
+            is_dir: mime.ends_with("folder"),
+            size: 2,
+            md5: md5.map(str::to_owned),
+            mime_type: mime.to_owned(),
+        };
+        let file = |path, id| entry(path, id, "text/plain", Some("v1"));
+        let folder = |path, id| entry(path, id, "application/vnd.google-apps.folder", None);
+        let doc = |path, id| entry(path, id, "application/vnd.google-apps.document", None);
+        let on_drive = [
+            file("same.txt", "same"),
+            file("elsewhere.txt", "moved"),
+            file("replaced.txt", "new"),
+            file("unsent.txt", "theirs"),
+            folder("d", "d"),
+            folder("replaced", "new-d"),
+            doc("doc", "doc"),
+            doc("new", "moved-doc"),
+        ];
+        forget_what_moved(&db, mapping_id, &on_drive).await.unwrap();
+
+        let rows = items::list_for_mapping(conn, mapping_id).await.unwrap();
+        let left: Vec<_> = rows.iter().map(|row| row.relative_path.as_str()).collect();
+        assert_eq!(left, ["d", "doc.gdoc", "same.txt"]);
     }
 
     /// A pass that runs again finds the rows of the one that was interrupted.

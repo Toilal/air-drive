@@ -937,8 +937,56 @@ async fn us1_11_files_left_out_of_the_bulk_transfer_reach_the_other_side() {
     }
 }
 
+/// The first pass is interrupted, then Drive changes before the next one.
 #[tokio::test]
-async fn us1_11_file_deleted_here_during_the_uploads_was_downloaded() {
+async fn us1_13_a_file_moved_on_drive_since_an_interrupted_pass_is_another_one() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let moved = mock.insert_file(Some(&root_id), "a.txt", b"a");
+    let replaced = mock.insert_file(Some(&root_id), "b.txt", b"b");
+    let folder = mock.insert_folder(Some(&root_id), "d");
+    let fx = fs_fixture();
+    seed(&fx, &root_id);
+    start(&fx, &mock);
+    with_state_db(&fx, |c| {
+        c.execute("DELETE FROM drive_change_cursor", []).unwrap();
+    });
+    let (new, new_folder) = {
+        let mut st = mock.state.lock().unwrap();
+        st.files.get_mut(&moved).unwrap().name = "moved.txt".to_owned();
+        st.files.get_mut(&folder).unwrap().name = "e".to_owned();
+        st.files.remove(&replaced);
+        let new = st.insert_file(Some(&root_id), "b.txt", b"new".to_vec());
+        (new, st.insert_folder(Some(&root_id), "d"))
+    };
+    std::fs::remove_file(fx.local_dir.join("b.txt")).unwrap();
+    start(&fx, &mock);
+
+    let ids = with_state_db(&fx, |c| {
+        c.prepare("SELECT relative_path, remote_id FROM sync_item ORDER BY relative_path")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<(String, String)>>()
+    });
+    let uploaded = {
+        let st = mock.state.lock().unwrap();
+        let mut files = st.files.values();
+        files.find(|f| f.name == "a.txt").unwrap().id.clone()
+    };
+    let expected = [
+        ("a.txt", uploaded),
+        ("b.txt", new),
+        ("d", new_folder),
+        ("e", folder),
+        ("moved.txt", moved),
+    ];
+    assert_eq!(ids, expected.map(|(path, id)| (path.to_owned(), id)));
+}
+
+#[tokio::test]
+async fn us1_12_file_deleted_here_during_the_uploads_was_downloaded() {
     let mock = DriveMock::start().await;
     let root_id = mock.insert_folder(None, "Sync");
     let id = mock.insert_file(Some(&root_id), "theirs.txt", b"theirs");
