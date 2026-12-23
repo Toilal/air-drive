@@ -182,6 +182,10 @@ name = "empty_local_root"
 path = "tests/integration/empty_local_root.rs"
 
 [[test]]
+name = "startup_scan"
+path = "tests/integration/startup_scan.rs"
+
+[[test]]
 name = "sync_matrix"
 path = "tests/integration/sync_matrix.rs"
 

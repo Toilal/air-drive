@@ -3,7 +3,7 @@
 //! [`Watcher`] wraps `notify::RecommendedWatcher` (inotify on Linux), maps raw
 //! `notify::Event`s into the daemon-internal [`WatchEvent`] enum, applies the
 //! `[watch].symlinks` policy ([`classify_local`]) and drops special files, and
-//! forwards everything to a tokio mpsc channel that the debouncer
+//! forwards everything to an unbounded tokio mpsc channel that the debouncer
 //! (`super::debounce`) consumes.
 //!
 //! The watcher holds the inotify file descriptor for the entire lifetime of the
@@ -150,16 +150,15 @@ impl Watcher {
     /// the **file name** of every event path; matching files are dropped before
     /// reaching the channel, folders are not.
     ///
-    /// Channel capacity is generous (1024) so a burst of editor saves doesn't
-    /// drop events. If the channel ever fills, the bridge thread logs a
-    /// `tracing::warn` and continues — losing one watch event is preferable to
-    /// blocking the inotify thread.
+    /// The channel has no limit, as nothing reads it during the start-up scan, which can
+    /// last for minutes: a lost event is a change that stays off Drive, and a blocked
+    /// inotify thread has the kernel drop them instead.
     pub fn start(
         local_root: &Path,
         ignore: Arc<GlobSet>,
         symlinks: SymlinkPolicy,
-    ) -> Result<(Self, mpsc::Receiver<WatchEvent>)> {
-        let (tx, rx) = mpsc::channel::<WatchEvent>(1024);
+    ) -> Result<(Self, mpsc::UnboundedReceiver<WatchEvent>)> {
+        let (tx, rx) = mpsc::unbounded_channel::<WatchEvent>();
         let root = Arc::new(local_root.to_path_buf());
 
         let handler_root = root.clone();
@@ -187,12 +186,8 @@ impl Watcher {
                 convert_event(&ev, &handler_root, &handler_ignore, symlinks, &mut pending)
             };
             for ev in converted {
-                // `try_send` is non-blocking. Capacity > 1024 should swallow
-                // every realistic burst, but if it doesn't we'd rather drop a
-                // single event than block the inotify thread.
-                if let Err(e) = tx.try_send(ev) {
-                    tracing::warn!(error = %e, "watch channel full or closed");
-                }
+                // Refused only once the receiver is gone, when the daemon stops.
+                let _ = tx.send(ev);
             }
         };
 
@@ -457,7 +452,7 @@ fn drain_stale_renames(pending: &mut PendingRenames, now: Instant, ttl: Duration
 async fn reap_renames(
     pending: SharedRenames,
     ignore: Arc<GlobSet>,
-    tx: mpsc::Sender<WatchEvent>,
+    tx: mpsc::UnboundedSender<WatchEvent>,
     ttl: Duration,
     interval: Duration,
 ) {
@@ -474,7 +469,7 @@ async fn reap_renames(
             drain_stale_renames(&mut guard, Instant::now(), ttl)
         };
         for path in drained {
-            if tx.send(deletion(path, &ignore)).await.is_err() {
+            if tx.send(deletion(path, &ignore)).is_err() {
                 return;
             }
         }
@@ -913,7 +908,7 @@ mod tests {
             .unwrap()
             .insert(7, RenameSource::new(gone.clone()));
 
-        let (tx, mut rx) = mpsc::channel::<WatchEvent>(8);
+        let (tx, mut rx) = mpsc::unbounded_channel::<WatchEvent>();
         // ttl = 0 → the entry is stale on the first tick.
         let task = tokio::spawn(reap_renames(
             pending.clone(),

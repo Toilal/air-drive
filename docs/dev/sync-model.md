@@ -13,6 +13,10 @@ The `watch` module wraps `notify` (inotify on Linux). Raw filesystem events are
 noisy — a single save can produce several events — so they pass through a
 **debouncer** (`watch/debounce.rs`) before becoming `WatchEvent`s.
 
+The channel the watcher writes to has **no limit**: nothing reads it during the
+[start-up scan](#startup-catch-up), and an event dropped there would be a change that never
+reaches Drive. The channels after it hold 1,024 events each, and wait for room.
+
 Files whose **name** matches any `[watch].ignore_patterns` glob are dropped at
 this stage: no upload, no rename propagation, no delete propagation. The patterns
 never apply to a **folder**, live or at start-up: it is synced whatever its name. See
@@ -814,6 +818,16 @@ both sides:
   version may have been set aside for a [conflict](#conflicts). The scan looks for missing
   files only: a folder deleted while the daemon was stopped, or during the initial
   reconciliation, stays on Drive, empty.
+  The watcher is live before the scan starts. What changes meanwhile is applied from its events
+  once the scan is over (`daemon::catch_up`), and a file that is gone when its turn comes is left
+  to them. No operation runs before: the scan can take a renamed file for one deleted and
+  another created, and the event, which tells that it is the same one, then cancels its
+  deletion.
+  The scan may have missed any part of what was renamed meanwhile, and the event does not tell
+  what had changed in it before. Once the events are applied, all that was renamed is compared
+  with its rows, where it is now (`reconcile::compare_renamed`), which reads its files again.
+  What is renamed once more during that comparison is compared once more. Events that keep
+  coming are waited for up to 5 seconds in all.
 
 ## Safety net
 

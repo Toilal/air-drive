@@ -13,7 +13,9 @@ mod moves;
 pub mod pause;
 pub mod runtime;
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -112,9 +114,8 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
 
     // 1. Local watcher (notify) → raw events channel.
     let ignore_matcher = Arc::new(watch::build_ignore_matcher(&ctx.watch_ignore_patterns)?);
-    let (_watcher_keepalive, watcher_rx) =
+    let (_watcher_keepalive, mut watcher_rx) =
         watch::Watcher::start(&ctx.local_root, ignore_matcher, ctx.symlinks)?;
-    let raw_forwarder = forward_channel(watcher_rx, raw_tx, cancel.clone());
 
     let retried =
         crate::state::ops::retry_given_up(ctx.db.connection(), crate::state::unix_now()).await?;
@@ -141,8 +142,12 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
         Ok(n) => tracing::info!(replayed = n, "startup scan: replayed local changes"),
         Err(e) => tracing::warn!(error = %e, "startup local scan failed; continuing"),
     }
+    // Before any operation runs: the scan takes what was renamed meanwhile for deleted and
+    // created, until its event tells.
+    catch_up(&ctx, &mut watcher_rx, CATCH_UP_LIMIT, &cancel).await;
 
     // 2. Debounce.
+    let raw_forwarder = forward_channel(watcher_rx, raw_tx, cancel.clone());
     let debounce_task = tokio::spawn(debounce::run(
         raw_rx,
         debounced_tx,
@@ -344,11 +349,113 @@ async fn join_until_deadline<T>(
     }
 }
 
-/// Spawn a small task that pumps events from the watcher's mpsc into the
-/// debouncer's mpsc. Pure plumbing — the watcher returns its own channel
-/// because `notify` doesn't know about tokio.
+/// How long the events of the start-up scan are waited for, in all, when they keep coming.
+const CATCH_UP_LIMIT: Duration = Duration::from_secs(5);
+
+/// Apply what happened during the start-up scan, up to a pause as long as the window of the
+/// debouncer, then compare what was renamed, where it is now.
+///
+/// What is renamed again during that comparison escapes it in the same way: this goes on until
+/// nothing was. `patience` only bounds the waits, as operations that run on what such a
+/// comparison concluded would delete files on Drive.
+async fn catch_up(
+    ctx: &DaemonContext,
+    rx: &mut mpsc::UnboundedReceiver<WatchEvent>,
+    mut patience: Duration,
+    cancel: &CancellationToken,
+) {
+    let mut compared = BTreeSet::from([ctx.local_root.clone()]);
+    while !compared.is_empty() {
+        let events = received(rx, &mut patience).await;
+        let renamed = renamed_among(compared, &events);
+        for ev in debounce::coalesce(events) {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let applied =
+                continuous::apply_local(ev, &ctx.db, ctx.mapping_id, &ctx.local_root, ctx.symlinks);
+            if let Err(e) = applied.await {
+                tracing::warn!(error = %e, "apply_local failed");
+            }
+        }
+        let comparison = crate::reconcile::compare_renamed(
+            &renamed,
+            &ctx.db,
+            ctx.mapping_id,
+            &ctx.local_root,
+            &ctx.watch_ignore_patterns,
+            ctx.symlinks,
+        );
+        if let Err(e) = comparison.await {
+            tracing::warn!(error = %e, "what was renamed during the startup scan is not compared");
+        }
+        compared = renamed;
+    }
+}
+
+/// The events that came, and those that come before a pause, waited for no longer than
+/// `patience`, which decreases by as much. The time of one pause is always given, for the events
+/// of what was just done.
+async fn received(
+    rx: &mut mpsc::UnboundedReceiver<WatchEvent>,
+    patience: &mut Duration,
+) -> Vec<WatchEvent> {
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    let start = tokio::time::Instant::now();
+    let limit = start + (*patience).max(debounce::DEFAULT_WINDOW);
+    while tokio::time::Instant::now() < limit
+        && let Ok(Some(ev)) = tokio::time::timeout(debounce::DEFAULT_WINDOW, rx.recv()).await
+    {
+        events.push(ev);
+    }
+    *patience = patience.saturating_sub(start.elapsed());
+    events
+}
+
+/// Where `events` took what they renamed, among what is at the paths of `compared` and below.
+fn renamed_among(mut compared: BTreeSet<PathBuf>, events: &[WatchEvent]) -> BTreeSet<PathBuf> {
+    let mut renamed = BTreeSet::new();
+    for ev in events {
+        let WatchEvent::Renamed { from, to } = ev else {
+            continue;
+        };
+        let mut above = from.ancestors().skip(1);
+        let is_below = above.any(|path| compared.contains(path) || renamed.contains(path));
+        let mut moved = take_renamed(&mut compared, from, to);
+        moved.append(&mut take_renamed(&mut renamed, from, to));
+        renamed.append(&mut moved);
+        if is_below {
+            renamed.insert(to.clone());
+        }
+    }
+    renamed
+}
+
+/// Take the paths at or below `from` out, with their place at or below `to`.
+fn take_renamed(paths: &mut BTreeSet<PathBuf>, from: &Path, to: &Path) -> BTreeSet<PathBuf> {
+    let below = paths.range::<Path, _>((Bound::Included(from), Bound::Unbounded));
+    let taken: Vec<PathBuf> = below
+        .take_while(|path| path.starts_with(from))
+        .cloned()
+        .collect();
+    let mut renamed = BTreeSet::new();
+    for path in taken {
+        paths.remove(&path);
+        if let Ok(rest) = path.strip_prefix(from) {
+            // Joining an empty path would add a separator.
+            renamed.insert(to.join(rest).components().collect());
+        }
+    }
+    renamed
+}
+
+/// Spawn a small task that pumps events from the unbounded channel of the watcher into the
+/// bounded one of the debouncer, waiting for room there.
 fn forward_channel(
-    mut rx: mpsc::Receiver<WatchEvent>,
+    mut rx: mpsc::UnboundedReceiver<WatchEvent>,
     tx: mpsc::Sender<WatchEvent>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
@@ -389,5 +496,216 @@ async fn wait_for_shutdown_signal() {
     tokio::select! {
         _ = sigterm.recv() => {}
         _ = sigint.recv() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::items::{self, ItemKind, ItemState, NewSyncItem};
+    use crate::state::ops::Operation;
+
+    #[test]
+    fn what_is_renamed_among_what_was_compared_is_found_where_it_is() {
+        let paths = |paths: &[&str]| -> BTreeSet<PathBuf> {
+            let paths = paths.iter().map(|path| Path::new("/r").join(path));
+            paths.map(|path| path.components().collect()).collect()
+        };
+        let among = |compared: &[&str], renames: &[(&str, &str)]| {
+            let renames = renames.iter().map(|(from, to)| WatchEvent::Renamed {
+                from: Path::new("/r").join(from),
+                to: Path::new("/r").join(to),
+            });
+            renamed_among(paths(compared), &renames.collect::<Vec<_>>())
+        };
+        for (compared, renames, expected) in [
+            (&[""][..], &[("d", "e"), ("a/b", "c")][..], &["e", "c"][..]),
+            (
+                &[""],
+                &[("d", "e"), ("e", "f/e"), ("f", "g")],
+                &["g", "g/e"],
+            ),
+            (&["d"], &[("d", "e")], &["e"]),
+            (&["d"], &[("d/a", "a"), ("a", "b")], &["b"]),
+            (&["d/a", "d.txt"], &[("d", "e")], &["e/a"]),
+            (&["d"], &[("d", "e"), ("e/a", "b")], &["e", "b"]),
+            (&["f"], &[("f.tmp", "f"), ("dir", "f.d")], &[]),
+        ] {
+            let renamed = among(compared, renames);
+            assert_eq!(renamed, paths(expected), "{compared:?} {renames:?}");
+            assert!(
+                renamed
+                    .iter()
+                    .all(|path| !path.to_str().unwrap().ends_with('/'))
+            );
+        }
+    }
+
+    async fn context(tmp: &Path) -> DaemonContext {
+        use crate::state::{accounts, mapping};
+        let local_root = tmp.join("root");
+        std::fs::create_dir(&local_root).unwrap();
+        let db = Db::open(&tmp.join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+            .await
+            .unwrap();
+        let token = Arc::new(crate::drive::auth::StaticToken::new("t"));
+        let nowhere = "http://127.0.0.1:9".to_owned();
+        let http = DriveHttp::with_bases(token, nowhere.clone(), nowhere).unwrap();
+        let deletes = crate::config::RemoteDeleteMode::Trash;
+        DaemonContext {
+            db,
+            engine: Arc::new(crate::engine::http::HttpEngine::new(http.clone(), deletes)),
+            http,
+            mapping_id,
+            local_root,
+            remote_root: Arc::new(RemoteRoot::new("rid".to_owned())),
+            remote_poll_interval: Duration::from_secs(10),
+            runtime_dir: tmp.join("runtime"),
+            watch_ignore_patterns: Vec::new(),
+            symlinks: crate::config::SymlinkPolicy::Skip,
+            local_deletes: crate::config::LocalDeleteMode::Trash,
+        }
+    }
+
+    async fn insert_synced(ctx: &DaemonContext, path: &str, kind: ItemKind) {
+        let row = NewSyncItem {
+            mapping_id: ctx.mapping_id,
+            relative_path: path.to_owned(),
+            kind,
+            remote_id: Some(path.to_owned()),
+            size: Some(2),
+            md5: Some("v0".to_owned()),
+            local_inode: None,
+            last_synced_at: 1,
+            state: ItemState::Synced,
+        };
+        items::insert(ctx.db.connection(), &row).await.unwrap();
+    }
+
+    async fn queued(ctx: &DaemonContext) -> Vec<(String, Operation)> {
+        let conn = ctx.db.connection();
+        let mut queued = Vec::new();
+        for op in crate::state::ops::all(conn).await.unwrap() {
+            let item = items::get_by_id(conn, op.sync_item_id).await.unwrap();
+            queued.push((item.unwrap().relative_path, op.op));
+        }
+        queued.sort_by(|a, b| a.0.cmp(&b.0));
+        queued
+    }
+
+    fn renamed(ctx: &DaemonContext, from: &str, to: &str) -> WatchEvent {
+        WatchEvent::Renamed {
+            from: ctx.local_root.join(from),
+            to: ctx.local_root.join(to),
+        }
+    }
+
+    /// The scan sees the folder at neither of its paths, and its event comes late.
+    #[tokio::test]
+    async fn a_folder_renamed_as_the_scan_lists_the_tree_is_compared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path()).await;
+        insert_synced(&ctx, "d", ItemKind::Dir).await;
+        for path in ["d/edited", "d/gone"] {
+            insert_synced(&ctx, path, ItemKind::File).await;
+        }
+        let hidden = tmp.path().join("hidden");
+        std::fs::create_dir(&hidden).unwrap();
+        for name in ["edited", "new"] {
+            std::fs::write(hidden.join(name), "v1").unwrap();
+        }
+        let (root, skip) = (&ctx.local_root, ctx.symlinks);
+        crate::reconcile::startup_local_scan(&ctx.db, ctx.mapping_id, root, &[], skip)
+            .await
+            .unwrap();
+        std::fs::rename(&hidden, root.join("last")).unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let late = async {
+            tokio::time::sleep(debounce::DEFAULT_WINDOW / 4).await;
+            tx.send(renamed(&ctx, "d", "e")).unwrap();
+            tx.send(renamed(&ctx, "e", "last")).unwrap();
+        };
+        let cancel = CancellationToken::new();
+        tokio::join!(catch_up(&ctx, &mut rx, CATCH_UP_LIMIT, &cancel), late);
+
+        let expected = [
+            ("last", Operation::RenameRemote),
+            ("last/edited", Operation::Upload),
+            ("last/gone", Operation::DeleteRemote),
+            ("last/new", Operation::Upload),
+        ];
+        let expected = expected.map(|(path, op)| (path.to_owned(), op));
+        assert_eq!(queued(&ctx).await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_folder_renamed_again_during_its_comparison_is_compared_again() {
+        const COUNT: usize = 50;
+        for patience in [CATCH_UP_LIMIT, Duration::ZERO] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ctx = context(tmp.path()).await;
+            insert_synced(&ctx, "d", ItemKind::Dir).await;
+            std::fs::create_dir(ctx.local_root.join("e")).unwrap();
+            for n in 0..COUNT {
+                let name = format!("{n:02}");
+                insert_synced(&ctx, &format!("d/{name}"), ItemKind::File).await;
+                std::fs::write(ctx.local_root.join("e").join(name), "v1").unwrap();
+            }
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            tx.send(renamed(&ctx, "d", "e")).unwrap();
+            let again = async {
+                let is_upload = |(_, op): &(_, Operation)| *op == Operation::Upload;
+                let compared = loop {
+                    let compared = queued(&ctx).await.iter().filter(|op| is_upload(op)).count();
+                    if compared > 0 {
+                        break compared;
+                    }
+                };
+                let from = ctx.local_root.join("e");
+                std::fs::rename(from, ctx.local_root.join("f")).unwrap();
+                tx.send(renamed(&ctx, "e", "f")).unwrap();
+                assert!(compared < COUNT, "the comparison is over");
+            };
+            let cancel = CancellationToken::new();
+            let both = async { tokio::join!(catch_up(&ctx, &mut rx, patience, &cancel), again) };
+            let in_time = tokio::time::timeout(Duration::from_secs(60), both).await;
+            assert!(in_time.is_ok(), "never compared");
+
+            let uploads = (0..COUNT).map(|n| (format!("f/{n:02}"), Operation::Upload));
+            let mut expected = vec![("f".to_owned(), Operation::RenameRemote); 2];
+            expected.extend(uploads);
+            assert_eq!(queued(&ctx).await, expected, "{patience:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pause_is_waited_for_once_there_is_no_patience_left() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let late = async {
+            tokio::time::sleep(debounce::DEFAULT_WINDOW / 4).await;
+            tx.send(WatchEvent::Created("/r/a".into())).unwrap();
+        };
+        let mut patience = Duration::ZERO;
+        let (events, ()) = tokio::join!(received(&mut rx, &mut patience), late);
+        assert_eq!(events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn events_that_keep_coming_are_waited_for_up_to_the_limit() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sender = tokio::spawn(async move {
+            while tx.send(WatchEvent::Created("/r/a".into())).is_ok() {
+                tokio::time::sleep(debounce::DEFAULT_WINDOW / 20).await;
+            }
+        });
+        let mut patience = 2 * debounce::DEFAULT_WINDOW;
+        assert!(!received(&mut rx, &mut patience).await.is_empty());
+        assert!(patience.is_zero());
+        drop(rx);
+        sender.await.unwrap();
     }
 }
