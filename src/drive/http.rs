@@ -336,7 +336,7 @@ impl DriveHttp {
 
     /// `POST <upload_base>/files?uploadType=resumable` — [`Self::patch_upload_resumable`] for
     /// a new file, which exists once every byte has arrived. With an `id` in `metadata`, from
-    /// [`crate::drive::metadata::generate_ids`], Drive answers `409` when it has that file
+    /// [`crate::drive::metadata::generate_id`], Drive answers `409` when it has that file
     /// already.
     pub async fn post_upload_resumable(
         &self,
