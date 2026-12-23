@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::config::SymlinkPolicy;
 use crate::error::Result;
-use crate::state::items::{self, ItemKind, ItemState};
+use crate::state::items::{self, ItemKind, ItemState, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
 use crate::state::{Db, unix_now};
@@ -57,7 +57,10 @@ pub async fn move_aside(
         return Ok(());
     };
     let below = format!("{link}/");
-    download_again(db, mapping_id, |path| path.starts_with(&below)).await?;
+    download_again(db, mapping_id, |item| {
+        item.relative_path.starts_with(&below)
+    })
+    .await?;
     let row = items::get_by_relative_path(db.connection(), mapping_id, link).await?;
     let (at, keeper) = (local_root.join(link), row.map(|row| row.id));
     conflict::move_aside(db, mapping_id, local_root, &at, keeper).await?;
@@ -67,7 +70,7 @@ pub async fn move_aside(
     Ok(())
 }
 
-/// Take the items at the paths `is_replaced` tells of for what they are once a link has taken
+/// Take the items `is_replaced` tells of for what they are once a link has taken
 /// their place: not on disk. Those of Drive are queued to be written there again, as if they
 /// were new, and the others are forgotten.
 ///
@@ -76,11 +79,11 @@ pub async fn move_aside(
 pub async fn download_again(
     db: &Db,
     mapping_id: MappingId,
-    is_replaced: impl Fn(&str) -> bool,
+    is_replaced: impl Fn(&SyncItem) -> bool,
 ) -> Result<()> {
     let conn = db.connection();
     let rows = items::list_for_mapping(conn, mapping_id).await?;
-    if !rows.iter().any(|row| is_replaced(&row.relative_path)) {
+    if !rows.iter().any(|row| is_replaced(row)) {
         return Ok(());
     }
     let mut deleted: Vec<String> = Vec::new();
@@ -90,7 +93,7 @@ pub async fn download_again(
             deleted.push(format!("{path}/"));
             continue;
         }
-        if !is_replaced(path)
+        if !is_replaced(&item)
             || item.trashed_at.is_some()
             || deleted.iter().any(|folder| path.starts_with(folder))
             || ops::is_local_delete_pending(conn, mapping_id, path).await?

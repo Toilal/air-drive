@@ -1198,7 +1198,9 @@ mod tests {
         for link in ["a.txt", "doc.gdoc", "d"] {
             symlink(&outside, root.join(link)).unwrap();
         }
-        crate::reconcile::startup_local_scan(&db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+        // The pattern is about files: it leaves the folder of that name synced.
+        let ignored = ["d".to_owned()];
+        crate::reconcile::startup_local_scan(&db, mapping_id, &root, &ignored, SymlinkPolicy::Skip)
             .await
             .unwrap();
         let queued = ops::all(conn).await.unwrap();

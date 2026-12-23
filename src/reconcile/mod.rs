@@ -522,8 +522,12 @@ async fn compare(
     // A link that is not followed is no deletion of what it took the place of.
     let is_replaced = |path: &str| links::find(local_root, path, symlinks).is_some();
     let is_compared = |path: &str| tops.is_none_or(|tops| is_at_or_below(path, tops));
-    let is_to_come =
-        |path: &str| is_compared(path) && is_replaced(path) && !is_ignored(ignore, path);
+    let is_to_come = |item: &SyncItem| {
+        let path = &item.relative_path;
+        is_compared(path)
+            && is_replaced(path)
+            && (item.kind == ItemKind::Dir || !is_ignored(ignore, path))
+    };
     links::download_again(db, mapping_id, is_to_come).await?;
 
     // Files we had synced that vanished locally while down → Deleted events.

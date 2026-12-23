@@ -92,7 +92,8 @@ async fn make_way(
     if is_link(local_root, to, symlinks)? {
         let path = conflict::strip_root(to, local_root)?;
         let below = format!("{path}/");
-        let is_replaced = |at: &str| at == path || at.starts_with(&below);
+        let is_replaced =
+            |item: &SyncItem| item.relative_path == path || item.relative_path.starts_with(&below);
         links::download_again(db, mapping_id, is_replaced).await?;
     }
     let moved = row_at(db, mapping_id, local_root, from).await?;

@@ -1399,7 +1399,8 @@ async fn rename_on_disk(
     }
     if links::find(local_root, &item.relative_path, symlinks).is_some() {
         let below = format!("{}/", item.relative_path);
-        let is_replaced = |path: &str| path == item.relative_path || path.starts_with(&below);
+        let is_replaced =
+            |row: &items::SyncItem| row.id == item.id || row.relative_path.starts_with(&below);
         return links::download_again(db, item.mapping_id, is_replaced).await;
     }
     let rename = || {
