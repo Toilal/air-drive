@@ -1890,6 +1890,50 @@ async fn us1_17_changes_made_here_during_the_first_pass_reach_drive() {
     daemon.shutdown().await;
 }
 
+/// The third file fills a batch: the others are in place while the last one is received.
+#[tokio::test]
+async fn us1_17_files_changed_once_downloaded_by_the_first_pass_follow() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let names = ["deleted", "edited", "edited there", "last"];
+    let ids = names.map(|name| mock.insert_file(Some(&root_id), name, b"v0"));
+    let edit_there = |content: &[u8]| {
+        let edit = |file: &mut common::DriveFile| file.content = content.to_vec();
+        mock.state.lock().unwrap().change(&ids[2], edit);
+    };
+    let tell_size = |size| {
+        let mut st = mock.state.lock().unwrap();
+        st.files.get_mut(&ids[2]).unwrap().told_size = size;
+    };
+    tell_size(Some(1 << 30));
+    let fx = fs_fixture();
+    seed(&fx, &root_id);
+    mock.state.lock().unwrap().downloads.delays = [(ids[0].clone(), SLOW)].into();
+
+    let args = ["--remote-poll-interval", "10"];
+    let daemon = common::DaemonProcess::launch(&fx, &mock, &args);
+    let is_asked = common::wait_until(T_SETTLED, || async {
+        mock.state.lock().unwrap().downloads.started > 0
+    });
+    assert!(is_asked.await);
+    mock.state.lock().unwrap().downloads.delays = [(ids[3].clone(), SLOW)].into();
+    edit_there(b"v1");
+    let in_place = common::wait_until(T_SETTLED, || async {
+        fx.local_dir.join("edited there").exists()
+    });
+    assert!(in_place.await);
+    assert!(!fx.local_dir.join("last").exists());
+    std::fs::remove_file(fx.local_dir.join("deleted")).unwrap();
+    fx.populate_local(&[("edited", b"v1" as &[u8])]);
+    tell_size(None);
+    edit_there(b"v2");
+
+    let expected = [("edited", "v1"), ("edited there", "v2"), ("last", "v0")];
+    settles_on(&fx, &mock, &root_id, &expected).await;
+    daemon.shutdown().await;
+    assert!(mock.state.lock().unwrap().files[&ids[0]].trashed);
+}
+
 /// It was never synced: the version from Drive is no longer hidden by the local one.
 #[tokio::test]
 async fn us1_17_file_that_differs_deleted_here_during_the_first_pass_comes_from_drive() {
