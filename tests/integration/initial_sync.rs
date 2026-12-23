@@ -862,10 +862,10 @@ async fn us1_10_file_changed_on_one_side_since_an_interrupted_pass_is_no_conflic
 }
 
 // ---------------------------------------------------------------------------
-// files that the bulk transfer leaves out
+// files that the bulk download leaves out
 // ---------------------------------------------------------------------------
 
-/// Have the daemon of `fx` run an rclone whose bulk transfers succeed and move nothing. A
+/// Have the daemon of `fx` run an rclone whose bulk downloads succeed and move nothing. A
 /// single file is read from the folder this returns, where it is named like its id.
 #[cfg(unix)]
 fn use_rclone_without_bulk(fx: &common::FsFixture) -> std::path::PathBuf {
@@ -888,7 +888,7 @@ fn use_rclone_without_bulk(fx: &common::FsFixture) -> std::path::PathBuf {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn us1_11_files_left_out_of_the_bulk_transfer_reach_the_other_side() {
+async fn us1_11_files_left_out_of_the_bulk_download_reach_the_other_side() {
     let names = ["a.txt", "line\nbreak.txt"];
     // Whether the daemon stops right after the first sync.
     for is_stopped in [false, true] {
@@ -910,7 +910,7 @@ async fn us1_11_files_left_out_of_the_bulk_transfer_reach_the_other_side() {
             let (code, _o, stderr) = run(cmd);
             assert_eq!(code, 0, "{stderr}");
             assert_eq!(fx.walk_local().len(), 2);
-            assert_eq!(on_drive(&mock, &root_id).len(), 2);
+            assert_eq!(on_drive(&mock, &root_id).len(), 4);
         }
         let mut expected: Vec<(String, Vec<u8>)> = Vec::new();
         for (dir, content) in [("mine", b"mine" as &[u8]), ("theirs", b"theirs")] {
@@ -1014,6 +1014,164 @@ async fn us1_12_file_deleted_here_during_the_uploads_was_downloaded() {
     second.shutdown().await;
     assert!(is_deleted);
     assert_eq!(fx.walk_local(), [("mine.txt".to_owned(), b"mine".to_vec())]);
+}
+
+// ---------------------------------------------------------------------------
+// what happens on Drive while the first sync runs
+// ---------------------------------------------------------------------------
+
+/// The rows that are files, as `(path, Drive id, md5)`.
+fn synced_files(fx: &common::FsFixture) -> Vec<(String, Option<String>, Option<String>)> {
+    with_state_db(fx, |c| {
+        c.prepare(
+            "SELECT relative_path, remote_id, md5 FROM sync_item WHERE kind = 'file'
+             ORDER BY relative_path",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    })
+}
+
+fn queued(fx: &common::FsFixture) -> i64 {
+    with_state_db(fx, |c| {
+        c.query_row("SELECT COUNT(*) FROM pending_operation", [], |r| r.get(0))
+            .unwrap()
+    })
+}
+
+/// Run the daemon on a new `docs/notes.txt` that reads `mine`. While the first sync downloads
+/// something else, which is trashed right after, `docs/notes.txt` is created on Drive with
+/// `theirs`: its id is returned.
+async fn created_on_drive_during_the_downloads(
+    fx: &common::FsFixture,
+    mock: &DriveMock,
+    root_id: &str,
+    theirs: &[u8],
+) -> (common::DaemonProcess, String) {
+    let docs = mock.insert_folder(Some(root_id), "docs");
+    let slow = mock.insert_file(Some(root_id), "slow.txt", b"slow");
+    fx.populate_local(&[("docs/notes.txt", b"mine" as &[u8])]);
+    seed(fx, root_id);
+    mock.state.lock().unwrap().downloads.delay = std::time::Duration::from_secs(3);
+    let daemon = common::DaemonProcess::launch(fx, mock, &["--remote-poll-interval", "10"]);
+    let started = common::wait_until(T_SETTLED, || async {
+        mock.state.lock().unwrap().downloads.started > 0
+    });
+    assert!(started.await);
+    let id = mock.insert_file(Some(&docs), "notes.txt", theirs);
+    assert_eq!(mock.upload_count().await, 0);
+    let is_over = common::wait_until(T_SETTLED, || async {
+        fx.config_dir.join("runtime/control.sock").exists()
+    });
+    assert!(is_over.await);
+    std::fs::remove_file(fx.local_dir.join("slow.txt")).unwrap();
+    let is_gone = common::wait_until(T_SETTLED, || async {
+        mock.state.lock().unwrap().files[&slow].trashed
+    });
+    assert!(is_gone.await);
+    mock.state.lock().unwrap().files.remove(&slow);
+    (daemon, id)
+}
+
+#[tokio::test]
+async fn us1_14_file_created_on_drive_during_the_first_sync_keeps_its_name() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let fx = fs_fixture();
+    let (daemon, id) = created_on_drive_during_the_downloads(&fx, &mock, &root_id, b"theirs").await;
+    keeps_both(&fx, &mock, &root_id, "docs/notes.txt").await;
+    daemon.shutdown().await;
+    let st = mock.state.lock().unwrap();
+    assert_eq!(
+        (st.files[&id].name.as_str(), st.updates.received),
+        ("notes.txt", 0)
+    );
+}
+
+#[tokio::test]
+async fn us1_14_file_created_on_drive_during_the_first_sync_with_the_same_content_is_it() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let fx = fs_fixture();
+    let (daemon, id) = created_on_drive_during_the_downloads(&fx, &mock, &root_id, b"mine").await;
+    let expected = [("docs/notes.txt".to_owned(), b"mine".to_vec())];
+    let row = [(
+        "docs/notes.txt".to_owned(),
+        Some(id),
+        Some(hex_md5(b"mine")),
+    )];
+    let is_settled = common::wait_until(T_SETTLED, || async {
+        queued(&fx) == 0 && synced_files(&fx) == row
+    });
+    let is_settled = is_settled.await;
+    daemon.shutdown().await;
+    assert!(is_settled, "{:?}", synced_files(&fx));
+    assert_eq!(fx.walk_local(), expected);
+    assert_eq!(on_drive(&mock, &root_id), expected);
+    assert_eq!(conflicts(&fx), []);
+    assert_eq!(mock.upload_count().await, 0);
+}
+
+#[tokio::test]
+async fn us1_14_file_drive_refuses_does_not_hold_the_others_of_the_first_sync() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let fx = fs_fixture();
+    let names: Vec<_> = (0..12).map(|i| format!("{i:02}.txt")).collect();
+    for name in &names {
+        fx.populate_local(&[(name, name.as_bytes())]);
+    }
+    seed(&fx, &root_id);
+    mock.state.lock().unwrap().creations.refused = Some("03.txt".to_owned());
+
+    start(&fx, &mock);
+    let mut others = fx.walk_local();
+    others.retain(|(name, _)| name != "03.txt");
+    assert_eq!(on_drive(&mock, &root_id), others);
+    assert_eq!(queued(&fx), 1);
+
+    mock.state.lock().unwrap().creations.refused = None;
+    let daemon = daemon(&fx, &mock).await;
+    let is_settled = common::wait_until(T_SETTLED, || async {
+        queued(&fx) == 0 && on_drive(&mock, &root_id) == fx.walk_local()
+    });
+    let is_settled = is_settled.await;
+    daemon.shutdown().await;
+    assert!(is_settled, "{:?}", on_drive(&mock, &root_id));
+    assert_eq!(fx.walk_local().len(), names.len());
+}
+
+#[tokio::test]
+async fn us1_14_first_sync_killed_during_its_uploads_leaves_each_file_once() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let fx = fs_fixture();
+    for i in 0..20 {
+        let name = format!("{i:02}.txt");
+        fx.populate_local(&[(&name, name.as_bytes())]);
+    }
+    seed(&fx, &root_id);
+    mock.state.lock().unwrap().creations.delay = std::time::Duration::from_secs(2);
+
+    let first = common::DaemonProcess::launch(&fx, &mock, &[]);
+    // Those of the first round are recorded by then, those of the second one are not.
+    let is_under_way =
+        common::wait_until(T_SETTLED, || async { mock.upload_count().await > 8 }).await;
+    first.kill().await;
+    assert!(is_under_way);
+    let sent = on_drive(&mock, &root_id).len();
+    assert!((9..20).contains(&sent), "{sent}");
+    assert!(synced_files(&fx).len() < sent);
+
+    mock.state.lock().unwrap().creations.delay = std::time::Duration::ZERO;
+    start(&fx, &mock);
+    assert_eq!(on_drive(&mock, &root_id), fx.walk_local());
+    assert_eq!(mock.upload_count().await, 20);
+    assert_eq!((synced_files(&fx).len(), queued(&fx)), (20, 0));
+    assert_eq!(conflicts(&fx), []);
 }
 
 // ---------------------------------------------------------------------------

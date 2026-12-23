@@ -1664,14 +1664,6 @@ mod tests {
         ) -> Result<()> {
             Ok(())
         }
-        async fn bulk_upload(
-            &self,
-            _: &[crate::engine::BulkUpload],
-            _: &Path,
-            _: &str,
-        ) -> Result<()> {
-            Ok(())
-        }
     }
 
     /// A dispatcher over a [`Queue`] and a Drive that answers every request with `status`.

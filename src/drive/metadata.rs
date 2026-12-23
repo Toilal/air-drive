@@ -227,12 +227,23 @@ pub const ROOT_PLACEHOLDER: &str = "root";
 /// Make the id of an item to create. Drive answers `409` to a creation that uses it again
 /// ([`Error::is_id_taken`]), so that one whose answer was lost can be repeated safely.
 pub async fn generate_id(http: &DriveHttp) -> Result<String> {
-    let query = [("count", "1"), ("fields", "ids")];
-    let body = http.get_json("files/generateIds", &query).await?;
-    body.pointer("/ids/0")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    generate_ids(http, 1)
+        .await?
+        .pop()
         .ok_or_else(|| Error::Drive("files.generateIds gave no id".into()))
+}
+
+/// [`generate_id`] for `count` items, 1000 at most, in a single request.
+pub async fn generate_ids(http: &DriveHttp, count: usize) -> Result<Vec<String>> {
+    let count = count.to_string();
+    let query = [("count", count.as_str()), ("fields", "ids")];
+    let body = http.get_json("files/generateIds", &query).await?;
+    let ids = body.get("ids").and_then(Value::as_array);
+    Ok(ids
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect())
 }
 
 /// Create a Drive folder named `name` under `parent_id`. Used by the reconciler when

@@ -16,13 +16,13 @@
 pub mod conflict;
 pub mod continuous;
 pub mod fingerprint;
+mod first_uploads;
 pub mod shortcut;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use globset::GlobSet;
 use tokio_rusqlite::Connection;
@@ -30,8 +30,9 @@ use tokio_rusqlite::Connection;
 use crate::config::SymlinkPolicy;
 use crate::drive::http::DriveHttp;
 use crate::drive::metadata;
-use crate::engine::{BulkDownload, BulkUpload, SyncEngine};
+use crate::engine::{BulkDownload, SyncEngine};
 use crate::error::{Error, Result};
+use crate::reconcile::first_uploads::{FirstUploads, NewFile};
 use crate::state::Db;
 use crate::state::clashes;
 use crate::state::conflicts;
@@ -42,10 +43,6 @@ use crate::state::ops::{self, Operation};
 use crate::state::renames;
 use crate::state::unix_now;
 use crate::watch::{LocalKind, WatchEvent, classify_local};
-
-/// How many times to retry the targeted lookup of an uploaded file the
-/// post-sync remote walk didn't see yet (Drive eventual consistency).
-const AFTER_WALK_RETRIES: u32 = 4;
 
 /// One file under the local watched root, as discovered by [`walk_local`].
 #[derive(Debug, Clone)]
@@ -177,12 +174,12 @@ pub async fn initial(
         }
     }
 
-    // 2. Classify leaf files into the three buckets the bulk transfer / state
+    // 2. Classify leaf files into the three buckets the transfers / state
     //    pass act on. The engine is a dumb pipe: it only ever moves the exact
-    //    paths we put in these lists, so every special case (ignore patterns,
+    //    paths we give it, so every special case (ignore patterns,
     //    native Docs, conflicts) is resolved *here*, by inclusion/exclusion.
     let mut downloads: Vec<BulkDownload> = Vec::new();
-    let mut uploads: Vec<BulkUpload> = Vec::new();
+    let mut uploads: Vec<NewFile> = Vec::new();
     // remote-only files we'll record as synced once they are on the disk.
     let mut remote_only: Vec<(&str, &str, i64, String)> = Vec::new();
 
@@ -222,15 +219,14 @@ pub async fn initial(
         if shortcut::is_shortcut(&local_root.join(&local.relative_path)).await {
             continue;
         }
-        let (parent_rel, name) = split_parent(&local.relative_path);
+        let (parent_rel, _) = split_parent(&local.relative_path);
         let parent_id = remote_folder_ids
             .get(parent_rel)
             .cloned()
             .unwrap_or_else(|| remote_root_id.to_owned());
-        uploads.push(BulkUpload {
-            rel_path: local.relative_path.clone(),
-            remote_parent_id: parent_id,
-            name: name.to_owned(),
+        uploads.push(NewFile {
+            path: local.relative_path.clone(),
+            parent_id,
         });
     }
 
@@ -275,15 +271,15 @@ pub async fn initial(
         }
     }
 
-    // 3. Bulk transfer. One batched call per direction (see `SyncEngine`):
-    //    `RcloneEngine` runs a single `rclone copy --files-from-raw` with live
-    //    progress; `HttpEngine` loops per file. The list contents already
-    //    encode every policy decision from §1–§2.
+    // 3. Download in one batched call (see `SyncEngine`): `RcloneEngine` runs a
+    //    single `rclone copy --files-from-raw` with live progress; `HttpEngine`
+    //    loops per file. The list contents already encode every policy decision
+    //    from §1–§2.
     tracing::info!(
         downloads = downloads.len(),
         uploads = uploads.len(),
         dirs = dir_paths.len(),
-        "initial reconciliation: starting bulk transfer"
+        "initial reconciliation: starting the transfers"
     );
     engine
         .bulk_download(&downloads, remote_root_id, local_root)
@@ -298,75 +294,15 @@ pub async fn initial(
             queue_missing_download(db, mapping_id, rel, id, size, &md5).await?;
         }
     }
-    engine
-        .bulk_upload(&uploads, local_root, remote_root_id)
-        .await?;
-
-    // 4. Local-only files only get their Drive id after the upload, so re-walk the
-    // remote once (O(dirs) `files.list`, not O(files) spawns) and match by path.
-    //
-    // A just-uploaded file can be briefly invisible to `files.list` (Drive
-    // eventual consistency); for any still-missing path we retry a targeted
-    // lookup under its (already-known) parent folder. Recording it reliably HERE
-    // matters: an unrecorded upload reappears as a phantom "new" file in the
-    // change feed later and cascades into bugs — e.g. a folder rename downloading
-    // the phantom into the new path and then failing the dir rename with
-    // ENOTEMPTY (issue #19).
-    if !uploads.is_empty() {
-        let after = walk_remote(http, remote_root_id).await?;
-        let after_by_path: HashMap<&str, &RemoteEntry> = after
-            .iter()
-            .filter(|e| !e.is_dir)
-            .map(|r| (r.relative_path.as_str(), r))
-            .collect();
-        let mut pending: Vec<&BulkUpload> = Vec::new();
-        for up in &uploads {
-            match after_by_path
-                .get(up.rel_path.as_str())
-                .and_then(|r| r.md5.as_ref().map(|m| (*r, m.clone())))
-            {
-                Some((r, md5)) => {
-                    record_synced_item(
-                        db,
-                        mapping_id,
-                        &up.rel_path,
-                        Some(r.id.clone()),
-                        r.size,
-                        md5,
-                    )
-                    .await?;
-                }
-                None => pending.push(up),
-            }
-        }
-        // Retry the stragglers with a targeted parent listing, backing off to let
-        // Drive's index catch up.
-        for attempt in 0..AFTER_WALK_RETRIES {
-            if pending.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(400 * u64::from(attempt + 1))).await;
-            let mut still = Vec::new();
-            for up in pending {
-                match lookup_uploaded(http, &up.remote_parent_id, &up.name).await {
-                    Some((id, size, md5)) => {
-                        record_synced_item(db, mapping_id, &up.rel_path, Some(id), size, md5)
-                            .await?;
-                    }
-                    None => still.push(up),
-                }
-            }
-            pending = still;
-        }
-        for up in pending {
-            tracing::warn!(
-                relative_path = %up.rel_path,
-                "not on Drive after the bulk transfer, queued"
-            );
-            let event = WatchEvent::Created(local_root.join(&up.rel_path));
-            continuous::apply_local(event, db, mapping_id, local_root, symlinks).await?;
-        }
-    }
+    // 4. Upload the rest, each file recorded once Drive has it.
+    let first_uploads = FirstUploads {
+        http,
+        engine: &engine,
+        db,
+        mapping_id,
+        local_root,
+    };
+    first_uploads.run(uploads).await?;
 
     // 5. Persist the changes-cursor baseline AFTER convergence so the continuous loop
     //    doesn't replay events the initial pass already covered.
@@ -797,23 +733,6 @@ async fn walk_remote(http: &DriveHttp, root_id: &str) -> Result<Vec<RemoteEntry>
     Ok(out)
 }
 
-/// Look up a just-uploaded file directly under its (known) Drive parent folder,
-/// returning `(id, size, md5)` when it is present with an md5. Used to record an
-/// upload the post-sync remote walk missed because of Drive eventual
-/// consistency. Any error / absence yields `None` (the caller retries or warns).
-async fn lookup_uploaded(
-    http: &DriveHttp,
-    parent_id: &str,
-    name: &str,
-) -> Option<(String, i64, String)> {
-    let children = metadata::list_children(http, parent_id).await.ok()?;
-    let child = children
-        .into_iter()
-        .find(|c| !c.is_folder() && c.name == name)?;
-    let md5 = child.md5?;
-    Some((child.id, child.size.unwrap_or(0), md5))
-}
-
 /// Split a relative path into `(parent_dir, file_name)`. `"a/b/c.txt"` → `("a/b", "c.txt")`,
 /// `"top.txt"` → `("", "top.txt")`.
 fn split_parent(rel: &str) -> (&str, &str) {
@@ -891,6 +810,18 @@ async fn record_synced_item(
     size: i64,
     md5: String,
 ) -> Result<()> {
+    record_file(db, mapping_id, relative_path, remote_id, size, Some(md5)).await
+}
+
+/// Without an `md5`, which Drive may not tell, the file is taken for edited since.
+async fn record_file(
+    db: &Db,
+    mapping_id: MappingId,
+    relative_path: &str,
+    remote_id: Option<String>,
+    size: i64,
+    md5: Option<String>,
+) -> Result<()> {
     // Idempotent on re-run of an interrupted initial pass — see `record_synced_dir`.
     if items::get_by_relative_path(db.connection(), mapping_id, relative_path)
         .await?
@@ -906,7 +837,7 @@ async fn record_synced_item(
             kind: ItemKind::File,
             remote_id,
             size: Some(size),
-            md5: Some(md5),
+            md5,
             local_inode: None,
             last_synced_at: unix_now(),
             state: ItemState::Synced,

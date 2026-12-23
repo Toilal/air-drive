@@ -18,7 +18,7 @@ use serde_json::json;
 use crate::config::RemoteDeleteMode;
 use crate::drive::http::DriveHttp;
 use crate::engine::staging::{self, FileState, Staged};
-use crate::engine::{BulkDownload, BulkUpload, Deleted, RemoteFile, SyncEngine, Updated};
+use crate::engine::{BulkDownload, Deleted, RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
 
 /// In-process HTTP engine.
@@ -277,21 +277,6 @@ impl SyncEngine for HttpEngine {
             self.download(&item.remote_id, local_root)
                 .await?
                 .promote(&dest, replaces)?;
-        }
-        Ok(())
-    }
-
-    async fn bulk_upload(
-        &self,
-        items: &[BulkUpload],
-        local_root: &Path,
-        _remote_root_id: &str,
-    ) -> Result<()> {
-        for item in items {
-            let src = local_root.join(&item.rel_path);
-            let id = crate::drive::metadata::generate_id(&self.http).await?;
-            self.upload(&src, &item.remote_parent_id, &item.name, &id)
-                .await?;
         }
         Ok(())
     }

@@ -540,28 +540,48 @@ their files for deleted. The pass:
 5. Records the `both` files that have the same md5. With another one, the file from Drive
    is to keep the name, but nothing is changed here: the local one is queued for `upload` as a
    new file, which [finds the other one](#from-events-to-operations) on Drive.
-6. Moves the `local-only` and `remote-only` sets in **two batched transfers** via
-   [`SyncEngine::bulk_upload`] / `bulk_download` (see
-   [architecture](architecture.md#sync-engine)), then re-walks the remote once to
-   record the uploaded files' Drive ids in `sync_item`. A transfer that succeeds can have
+6. Downloads the `remote-only` set in **one batched transfer** via
+   [`SyncEngine::bulk_download`] (see
+   [architecture](architecture.md#sync-engine)). A transfer that succeeds can have
    left files out: rclone writes a few characters otherwise in a name (a line break or another
    control character, `／`, `‛`), and is not given such a name. A download is
    recorded as synced only when its file is on the disk, looked at before the uploads start;
-   otherwise it gets the row and the queued `download` of a new file of Drive. A local file
-   that Drive still does not list after a few tries is queued for `upload`.
-7. Captures a Drive `changes.getStartPageToken` baseline **last**, so the
+   otherwise it gets the row and the queued `download` of a new file of Drive.
+7. Creates the `local-only` files on Drive, as described [below](#uploads-of-the-first-sync).
+8. Captures a Drive `changes.getStartPageToken` baseline **last**, so the
    continuous loop only sees events that happened *after* the initial pass.
 
 The reconciler owns every policy decision here — the engine only moves the exact paths it is
-handed, so the bulk transfer can never sync an ignored or native-Doc file, nor replace either
+handed, so the transfers can never sync an ignored or native-Doc file, nor replace either
 version of a conflicting one.
+
+### Uploads of the first sync
+
+Drive can have changed a lot since it was listed: the downloads alone can take hours. So each
+file is created on its own, like [any new file](#from-events-to-operations), 8 at a time
+(`reconcile::first_uploads`):
+
+- Its name is looked up in its folder just before. When Drive has a file there, nothing is sent
+  and the local one is queued for `upload`: that operation links the two when the content is the
+  same, and opens a [conflict](#conflicts) otherwise.
+- It is created with an id made beforehand; the ids are asked for 100 at a time. Its row is
+  recorded as soon as Drive has it, with the size and md5 that Drive tells: an edit made while
+  it was sent is then a difference with the row, that a scan finds.
+- When it fails for a reason of its own, it is queued for `upload` with that id, so that a
+  creation whose answer was lost is found again. The others go on. When Drive cannot be reached
+  or refuses the account, asked for something that depends on no item after a transient error,
+  the pass stops, and starts over at the next `start`.
+
+Each file takes three requests or more. `DriveHttp` holds them to the quota, 10 a second once a
+burst of 100 is spent, so about 3 small files a second go up. The number of files done is
+logged at `info` every 10 seconds.
 
 A file that is deleted here while the downloads run is downloaded again, as nothing tells it
 from one that was left out.
 
 Persisting the cursor last means an interrupted initial pass leaves files copied
 but no cursor; the next `start` simply re-runs the (idempotent) pass — md5-equal
-files are recorded without re-transfer. The rows of the interrupted pass are dropped first, with
+files, those just uploaded included, are recorded without re-transfer. The rows of the interrupted pass are dropped first, with
 their operations, when Drive no longer has the same item at the same path. A `both` file that
 such a pass had synced, and that changed on one side only since, is no conflict: its new
 version is uploaded, or queued for `download`.

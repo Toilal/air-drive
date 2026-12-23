@@ -41,7 +41,7 @@ completes inside systemd's stop timeout.
 | `daemon/`     | Orchestration: the event loop (`mod.rs`), the op dispatcher (`runtime.rs`), the renames on disk that keep what is at the destination (`moves.rs`), single-instance lock (`lock.rs`), the control socket (`pause.rs`: pause/resume + `status-path` per-file status + `subscribe` live-activity stream), per-file status derivation for the shell overlay (`file_status.rs`), in-flight op tracking (`in_flight.rs`). |
 | `drive/`      | Google Drive REST client: OAuth (`auth.rs`, plus the daemon's refresh-only provider in `refresh.rs`), HTTP plumbing (`http.rs`), `changes.list` polling (`changes.rs`), metadata helpers (`metadata.rs`), the id of the synced folder (`root.rs`). |
 | `engine/`     | The `SyncEngine` trait (`mod.rs`) and its implementations: `RcloneEngine` (`rclone.rs`), an HTTP-based engine (`http.rs`), rclone binary resolution (`rclone_path.rs`), verified auto-download (`rclone_download.rs`), staging dirs (`staging.rs`). |
-| `reconcile/`  | Turns events into operations: the one-shot initial pass (`mod.rs`), continuous `apply_local`/`apply_batch` (`continuous.rs`), conflict handling (`conflict.rs`), content fingerprinting (`fingerprint.rs`), native-doc shortcut files (`shortcut.rs`). |
+| `reconcile/`  | Turns events into operations: the one-shot initial pass (`mod.rs`) and its uploads (`first_uploads.rs`), continuous `apply_local`/`apply_batch` (`continuous.rs`), conflict handling (`conflict.rs`), content fingerprinting (`fingerprint.rs`), native-doc shortcut files (`shortcut.rs`). |
 | `state/`      | SQLite persistence: schema + migrations (`schema.rs`), and typed accessors per table (`accounts.rs`, `mapping.rs`, `items.rs`, `ops.rs`, `cursor.rs`, `conflicts.rs`, `meta.rs`), what a local rename does to the rows (`renames.rs`), and what one made on Drive does to the item at its new path (`clashes.rs`). |
 | `trash.rs`    | Moves an item to the desktop trash (freedesktop.org Trash specification), and recognises a trash that sits inside the synced folder. |
 | `watch/`      | Local filesystem watcher (`notify`) and debouncer (`debounce.rs`).                              |
@@ -88,7 +88,7 @@ event-driven loops above are.
 <a id="sync-engine"></a>
 Application code never touches `rclone`'s CLI directly; it depends on the
 `SyncEngine` trait in `engine/mod.rs`. `RcloneEngine` drives the `rclone` binary
-via `tokio::process::Command` for downloads and bulk transfers. What is about a given Drive
+via `tokio::process::Command` for downloads, one by one or in bulk. What is about a given Drive
 id (`upload`, `update`, `move_remote`, `delete_remote`) goes through the Drive API, since
 rclone addresses by path. A native Rust engine (`NativeEngine`) is the
 long-term goal and must be substitutable without touching the rest of the
@@ -97,14 +97,16 @@ daemon. See [`../../CLAUDE.md`](../../CLAUDE.md) §IV.
 The trait's steady-state surface is **per-file** (`upload`, `download`,
 `move_remote`, `delete_remote`, …) — that granularity is what the event-driven
 loop is built on, and the continuous loop uses nothing else. The one exception is
-**bootstrap**: `bulk_download` / `bulk_upload` move a pre-computed *set* of files
+**bootstrap**: `bulk_download` moves a pre-computed *set* of files
 in a single batched transfer, used only by the [initial
 reconciliation](sync-model.md#initial-reconciliation) where O(files) process
-spawns would dominate. `RcloneEngine` realises them as one `rclone copy
---files-from-raw` per direction (with `--transfers`/`--checkers` parallelism and
+spawns would dominate. `RcloneEngine` realises it as one `rclone copy
+--files-from-raw` (with `--transfers`/`--checkers` parallelism and
 `--stats` progress streamed line-by-line to the `rclone` tracing target, visible
 at `info`); `HttpEngine` as a per-file loop. The reconciler still owns all policy
-— the engine only moves the exact paths it is handed.
+— the engine only moves the exact paths it is handed. Uploads spawn no process, so the
+initial reconciliation calls `upload` for each file, 8 at a time
+(`reconcile::first_uploads`).
 
 `upload` creates a file with the Drive id it is given, and never replaces anything. An id that
 Drive has already is an error of its own (`Error::is_id_taken`), so that a creation whose

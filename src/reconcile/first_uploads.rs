@@ -1,0 +1,448 @@
+//! The uploads of the first sync: the files that Drive did not have when it was listed.
+//!
+//! The listing can be hours old by then, so each name is looked up again just before its file is
+//! created. What cannot be settled here is queued for `upload`, which the dispatcher carries out
+//! once the first sync is over.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::task::JoinSet;
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
+
+use crate::drive::http::DriveHttp;
+use crate::drive::metadata;
+use crate::engine::{RemoteFile, SyncEngine};
+use crate::error::{Error, Result};
+use crate::reconcile::{continuous, record_file, split_parent};
+use crate::state::Db;
+use crate::state::mapping::MappingId;
+use crate::state::ops::{self, Creation, UploadPayload};
+
+/// How many files are uploaded at the same time. Each one takes three requests or more, which
+/// [`DriveHttp`] paces to stay within the quota: more of them would only wait.
+const AT_A_TIME: usize = 8;
+
+/// How many ids are asked for in one request, of the 1000 that Drive allows.
+const IDS_PER_REQUEST: usize = 100;
+
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+
+/// A local file to create on Drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct NewFile {
+    /// Relative to the synced folder.
+    pub path: String,
+    /// The Drive folder it goes to.
+    pub parent_id: String,
+}
+
+/// Where the files come from, and go to.
+pub(super) struct FirstUploads<'a> {
+    pub http: &'a DriveHttp,
+    pub engine: &'a Arc<dyn SyncEngine>,
+    pub db: &'a Db,
+    pub mapping_id: MappingId,
+    pub local_root: &'a Path,
+}
+
+impl FirstUploads<'_> {
+    /// Create `files` on Drive, and record each one as soon as it is there.
+    ///
+    /// A file is queued for `upload` instead when Drive has one of its name by now, or when it
+    /// fails for a reason of its own. When Drive cannot be used at all, the error is returned
+    /// and the uploads under way are dropped.
+    pub async fn run(&self, files: Vec<NewFile>) -> Result<()> {
+        let total = files.len();
+        let mut waiting = files.into_iter();
+        let mut ids = Vec::new();
+        let mut under_way = JoinSet::new();
+        let (mut done, mut bytes) = (0usize, 0i64);
+        let mut progress = interval_at(Instant::now() + PROGRESS_INTERVAL, PROGRESS_INTERVAL);
+        progress.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            while under_way.len() < AT_A_TIME
+                && let Some(file) = waiting.next()
+            {
+                if ids.is_empty() {
+                    let count = IDS_PER_REQUEST.min(waiting.len() + 1);
+                    ids = metadata::generate_ids(self.http, count).await?;
+                }
+                let Some(id) = ids.pop() else {
+                    return Err(Error::Drive("files.generateIds gave no id".into()));
+                };
+                let (http, engine) = (self.http.clone(), self.engine.clone());
+                let local = self.local_root.join(&file.path);
+                under_way.spawn(async move {
+                    let created = create(&http, engine.as_ref(), local, &file, &id).await;
+                    (file, id, created)
+                });
+            }
+            tokio::select! {
+                joined = under_way.join_next() => {
+                    let Some(joined) = joined else { break };
+                    let (file, id, created) = joined.map_err(std::io::Error::from)?;
+                    done += 1;
+                    bytes += self.settle(&file.path, id, created).await?;
+                }
+                _ = progress.tick() => {
+                    tracing::info!(done, total, bytes, "initial reconciliation: uploading");
+                }
+            }
+        }
+        if total > 0 {
+            tracing::info!(done, total, bytes, "initial reconciliation: uploads over");
+        }
+        Ok(())
+    }
+
+    /// Record or queue the file at `path`, `created` being what became of it. Returns how many
+    /// bytes Drive got.
+    async fn settle(
+        &self,
+        path: &str,
+        id: String,
+        created: Result<Option<RemoteFile>>,
+    ) -> Result<i64> {
+        match created {
+            Ok(Some(file)) => {
+                let (id, size) = (Some(file.id), file.size);
+                record_file(self.db, self.mapping_id, path, id, size, file.md5).await?;
+                Ok(size)
+            }
+            Ok(None) => {
+                tracing::info!(relative_path = %path, "its name was taken on Drive meanwhile, queued");
+                self.queue(path, None).await?;
+                Ok(0)
+            }
+            Err(e) => {
+                self.check_access(&e).await?;
+                tracing::warn!(relative_path = %path, error = %e, "not uploaded, queued");
+                self.queue(path, Some(id)).await?;
+                Ok(0)
+            }
+        }
+    }
+
+    /// Fail when `error` is not about the file, but tells that Drive cannot be used. Drive can
+    /// answer 5xx about one item only, so it is asked for something else.
+    async fn check_access(&self, error: &Error) -> Result<()> {
+        if let Error::Oauth(why) = error {
+            return Err(Error::Oauth(why.clone()));
+        }
+        if error.is_transient()
+            && let Err(e) = self.http.probe().await
+            && e.is_access_failure()
+        {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Queue the upload of the file at `path`, if it is still there. `tried` is the id it may
+    /// have been created with.
+    async fn queue(&self, path: &str, tried: Option<String>) -> Result<()> {
+        if !self.local_root.join(path).is_file() {
+            return Ok(());
+        }
+        let payload = tried.map(|id| {
+            let path = path.to_owned();
+            ops::encode_payload(&UploadPayload {
+                creates: Some(Creation { id, path }),
+                ..UploadPayload::default()
+            })
+        });
+        continuous::queue_new_file(self.db, self.mapping_id, path, payload.as_deref()).await
+    }
+}
+
+/// Create `file` with `id`, from its content at `local`. `None` when Drive has a file of its
+/// name already.
+async fn create(
+    http: &DriveHttp,
+    engine: &dyn SyncEngine,
+    local: PathBuf,
+    file: &NewFile,
+    id: &str,
+) -> Result<Option<RemoteFile>> {
+    let (_, name) = split_parent(&file.path);
+    let found = metadata::children_named(http, &file.parent_id, name).await?;
+    if found.iter().any(|namesake| namesake.md5.is_some()) {
+        return Ok(None);
+    }
+    engine
+        .upload(&local, &file.parent_id, name, id)
+        .await
+        .map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use tokio::sync::Barrier;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::drive::auth::StaticToken;
+    use crate::engine::staging::Staged;
+    use crate::engine::{BulkDownload, Deleted, Updated};
+    use crate::state::items::{self, ItemState};
+    use crate::state::ops::Operation;
+    use crate::state::{accounts, mapping};
+
+    type Answer = fn(&str) -> Result<Option<&'static str>>;
+
+    /// An engine that only uploads: Drive gets the md5 that `answer` tells for each name. With
+    /// a `gate`, the uploads wait for each other there.
+    struct Uploads {
+        answer: Answer,
+        gate: Option<Barrier>,
+        /// How many there are now, and the most there were.
+        under_way: Mutex<(usize, usize)>,
+    }
+
+    #[async_trait::async_trait]
+    impl SyncEngine for Uploads {
+        async fn upload(&self, _: &Path, _: &str, name: &str, id: &str) -> Result<RemoteFile> {
+            {
+                let mut under_way = self.under_way.lock().unwrap();
+                under_way.0 += 1;
+                under_way.1 = under_way.1.max(under_way.0);
+            }
+            if let Some(gate) = &self.gate {
+                gate.wait().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            self.under_way.lock().unwrap().0 -= 1;
+            Ok(RemoteFile {
+                id: id.to_owned(),
+                mime: String::new(),
+                size: 7,
+                md5: (self.answer)(name)?.map(str::to_owned),
+            })
+        }
+        async fn update(&self, _: &str, _: &Path, _: &[String]) -> Result<Updated> {
+            unimplemented!()
+        }
+        async fn download(&self, _: &str, _: &Path) -> Result<Staged> {
+            unimplemented!()
+        }
+        async fn move_remote(&self, _: &str, _: &str, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+        async fn delete_remote(&self, _: &str, _: Option<&[String]>) -> Result<Deleted> {
+            unimplemented!()
+        }
+        async fn create_dir_remote(&self, _: &str, _: &str) -> Result<RemoteFile> {
+            unimplemented!()
+        }
+        async fn remove_dir_remote(&self, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+        async fn bulk_download(&self, _: &[BulkDownload], _: &str, _: &Path) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    struct Fixture {
+        drive: MockServer,
+        dir: tempfile::TempDir,
+        db: Db,
+        mapping_id: MappingId,
+        engine: Arc<Uploads>,
+    }
+
+    impl Fixture {
+        /// Drive answers `about` to a probe, and has no file.
+        async fn new(about: u16, answer: Answer) -> Self {
+            Self::gated(about, answer, None).await
+        }
+
+        async fn gated(about: u16, answer: Answer, gate: Option<Barrier>) -> Self {
+            let drive = MockServer::start().await;
+            let ids: Vec<_> = (0..IDS_PER_REQUEST).map(|i| format!("id-{i}")).collect();
+            for (at, answer) in [
+                ("/about", ResponseTemplate::new(about)),
+                (
+                    "/files",
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "files": [] })),
+                ),
+            ] {
+                let mock = Mock::given(method("GET")).and(path(at));
+                mock.respond_with(answer).mount(&drive).await;
+            }
+            Mock::given(path("/files/generateIds"))
+                .respond_with(move |request: &wiremock::Request| {
+                    let count = request.url.query_pairs().find(|(k, _)| k == "count");
+                    let count: usize = count.unwrap().1.parse().unwrap();
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "ids": ids[..count] }))
+                })
+                .mount(&drive)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let db = Db::open(&dir.path().join("state.db")).await.unwrap();
+            let conn = db.connection();
+            let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+            let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1);
+            let mapping_id = mapping_id.await.unwrap();
+            let under_way = Mutex::default();
+            let engine = Arc::new(Uploads {
+                answer,
+                gate,
+                under_way,
+            });
+            Self {
+                drive,
+                dir,
+                db,
+                mapping_id,
+                engine,
+            }
+        }
+
+        /// Upload `names`, all of which are on the disk but `gone.txt`.
+        async fn run(&self, names: &[&str]) -> Result<()> {
+            let files = names.iter().map(|name| {
+                if *name != "gone.txt" {
+                    std::fs::write(self.dir.path().join(name), "content").unwrap();
+                }
+                NewFile {
+                    path: (*name).to_owned(),
+                    parent_id: "folder".to_owned(),
+                }
+            });
+            let token = Arc::new(StaticToken::new("t"));
+            let http = DriveHttp::with_bases(token, self.drive.uri(), self.drive.uri()).unwrap();
+            let engine: Arc<dyn SyncEngine> = self.engine.clone();
+            let uploads = FirstUploads {
+                http: &http,
+                engine: &engine,
+                db: &self.db,
+                mapping_id: self.mapping_id,
+                local_root: self.dir.path(),
+            };
+            uploads.run(files.collect()).await
+        }
+
+        /// The paths queued for upload, each with the id it may have been created with.
+        async fn queued(&self) -> Vec<(String, Option<String>)> {
+            let conn = self.db.connection();
+            let mut queued = Vec::new();
+            for op in ops::all(conn).await.unwrap() {
+                assert_eq!(op.op, Operation::Upload);
+                let item = items::get_by_id(conn, op.sync_item_id).await.unwrap();
+                let creation = ops::creation_of(conn, op.sync_item_id).await.unwrap();
+                queued.push((item.unwrap().relative_path, creation.map(|c| c.id)));
+            }
+            queued
+        }
+
+        async fn row(&self, path: &str) -> Option<items::SyncItem> {
+            let conn = self.db.connection();
+            let row = items::get_by_relative_path(conn, self.mapping_id, path).await;
+            row.unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn files_go_8_at_a_time_and_their_ids_are_asked_for_together() {
+        let f = Fixture::gated(200, |_| Ok(Some("sent")), Some(Barrier::new(8))).await;
+        let names: Vec<_> = (0..24).map(|i| format!("{i}.txt")).collect();
+        let paths: Vec<_> = names.iter().map(String::as_str).collect();
+        let done = tokio::time::timeout(Duration::from_secs(30), f.run(&paths));
+        done.await.unwrap().unwrap();
+        assert_eq!(f.engine.under_way.lock().unwrap().1, 8);
+        assert!(f.queued().await.is_empty());
+        for name in &names {
+            assert!(f.row(name).await.unwrap().remote_id.is_some());
+        }
+        let requests = f.drive.received_requests().await.unwrap();
+        let counts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.url.path() == "/files/generateIds")
+            .map(|r| r.url.query().unwrap().to_owned())
+            .collect();
+        assert_eq!(counts, ["count=24&fields=ids"]);
+    }
+
+    /// The content can be edited while it is sent.
+    #[tokio::test]
+    async fn a_row_tells_what_drive_got() {
+        let f = Fixture::new(200, |name| Ok((name == "a.txt").then_some("sent"))).await;
+        f.run(&["a.txt", "untold.txt"]).await.unwrap();
+        for (name, md5) in [("a.txt", Some("sent")), ("untold.txt", None)] {
+            let row = f.row(name).await.unwrap();
+            assert_eq!((row.size, row.md5.as_deref()), (Some(7), md5));
+            assert_eq!(row.state, ItemState::Synced);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_fails_alone_is_queued_with_the_id_it_may_have() {
+        let f = Fixture::new(200, |name| match name {
+            "refused.txt" => Err(Error::DriveHttp {
+                status: 403,
+                body: String::new(),
+            }),
+            "unavailable.txt" => Err(Error::Network("reset".into())),
+            "gone.txt" => Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()),
+            _ => Ok(Some("sent")),
+        })
+        .await;
+        f.run(&["refused.txt", "unavailable.txt", "gone.txt", "a.txt"])
+            .await
+            .unwrap();
+        let mut queued = f.queued().await;
+        queued.sort();
+        assert!(queued.iter().all(|(_, id)| id.is_some()), "{queued:?}");
+        let paths: Vec<_> = queued.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["refused.txt", "unavailable.txt"]);
+        assert!(f.row("a.txt").await.unwrap().remote_id.is_some());
+        assert!(f.row("gone.txt").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_uploads_stop_without_access_to_drive() {
+        let network: Answer = |_| Err(Error::Network("no route to host".into()));
+        let account: Answer = |_| Err(Error::Oauth("revoked".into()));
+        for (about, answer) in [(503, network), (401, network), (200, account)] {
+            let f = Fixture::new(about, answer).await;
+            let error = f.run(&["a.txt"]).await.unwrap_err();
+            assert!(error.is_access_failure(), "{error:?}");
+            assert!(f.queued().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_whose_name_is_taken_on_drive_is_queued_as_it_is() {
+        let f = Fixture::new(200, |_| Ok(Some("sent"))).await;
+        let named =
+            |name: &str| format!("'folder' in parents and trashed = false and name = '{name}'");
+        let folder = "application/vnd.google-apps.folder";
+        for (name, mime, md5) in [
+            ("taken.txt", "text/plain", Some("theirs")),
+            ("folder", folder, None),
+        ] {
+            let mut found = serde_json::json!({ "id": name, "name": name, "mimeType": mime });
+            if let Some(md5) = md5 {
+                found["md5Checksum"] = md5.into();
+            }
+            Mock::given(method("GET"))
+                .and(query_param("q", named(name)))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "files": [found] })),
+                )
+                .with_priority(1)
+                .mount(&f.drive)
+                .await;
+        }
+        f.run(&["taken.txt", "folder"]).await.unwrap();
+        assert_eq!(f.queued().await, [("taken.txt".to_owned(), None)]);
+        assert!(f.row("folder").await.unwrap().remote_id.is_some());
+    }
+}

@@ -5,7 +5,7 @@ bypass two non-trivial pieces of code:
 
 - The `RcloneEngine` subprocess invocation against an actual `rclone` binary —
   the `RCLONE_CONFIG_AIRDRIVE_*` env-var handoff, the bulk `copy`
-  in each direction, and the `backend copyid` a single file is downloaded with.
+  of the downloads, and the `backend copyid` a single file is downloaded with.
 - The OAuth refresh dance against Google's real token endpoint, including the
   Desktop-OAuth quirk that Google requires a `client_secret` even though PKCE
   handles the actual auth proof.
@@ -19,7 +19,7 @@ self-skip when the required env vars are missing.
 | Test | What it validates |
 |------|--------------------|
 | `e1_link_reaches_real_drive` | `air-drive link` reaches `about.user` and persists a real email. |
-| `e2_initial_sync_uploads_via_rclone` | Local file → Drive via `rclone copy`, md5 verified through `files.list`. |
+| `e2_initial_sync_uploads` | Local file → Drive via a resumable upload, md5 verified through `files.list`. |
 | `e3_initial_sync_downloads_via_rclone` | File seeded on Drive → fresh local dir via `rclone copy`, byte content verified. |
 | `e4_initial_sync_creates_empty_local_dir_on_drive` | An empty local dir is created as a folder on Drive (#1). |
 | `e5_initial_sync_creates_empty_drive_dir_locally` | An empty Drive folder is materialised locally (#1). |
