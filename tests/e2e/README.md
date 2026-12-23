@@ -4,9 +4,8 @@ This suite exists because the mocked integration tests (`tests/integration/`)
 bypass two non-trivial pieces of code:
 
 - The `RcloneEngine` subprocess invocation against an actual `rclone` binary —
-  the `RCLONE_CONFIG_AIRDRIVE_*` env-var handoff, the `copyto` / `moveto`
-  / `delete` invocations, and the metadata-lookup-then-`copyto` dance the
-  download path uses (rclone Drive addresses by path, we have an id).
+  the `RCLONE_CONFIG_AIRDRIVE_*` env-var handoff, the bulk `copy`
+  in each direction, and the `backend copyid` a single file is downloaded with.
 - The OAuth refresh dance against Google's real token endpoint, including the
   Desktop-OAuth quirk that Google requires a `client_secret` even though PKCE
   handles the actual auth proof.
@@ -20,8 +19,8 @@ self-skip when the required env vars are missing.
 | Test | What it validates |
 |------|--------------------|
 | `e1_link_reaches_real_drive` | `air-drive link` reaches `about.user` and persists a real email. |
-| `e2_initial_sync_uploads_via_rclone` | Local file → Drive via `rclone copyto`, md5 verified through `files.list`. |
-| `e3_initial_sync_downloads_via_rclone` | File seeded on Drive → fresh local dir via `rclone copyto`, byte content verified. |
+| `e2_initial_sync_uploads_via_rclone` | Local file → Drive via `rclone copy`, md5 verified through `files.list`. |
+| `e3_initial_sync_downloads_via_rclone` | File seeded on Drive → fresh local dir via `rclone copy`, byte content verified. |
 | `e4_initial_sync_creates_empty_local_dir_on_drive` | An empty local dir is created as a folder on Drive (#1). |
 | `e5_initial_sync_creates_empty_drive_dir_locally` | An empty Drive folder is materialised locally (#1). |
 | `e6_initial_sync_uploads_nested_file_into_created_dir` | A nested file lands in a Drive folder created on the fly (dir-create + upload interplay, #1). |
@@ -34,7 +33,7 @@ self-skip when the required env vars are missing.
 | `e13_local_delete_trashes_on_drive` | A local delete propagates to Drive as a **trash** (default policy): the file leaves the listing but stays recoverable with `trashed=true`, not permanently deleted. |
 | `e14_local_move_out_of_tree_trashes_on_drive` | Moving a file *out of the watched tree* (a lone inotify rename `From`, e.g. sending it to the desktop trash) propagates as a delete on Drive instead of being lost until the safety-net reconcile. |
 | `e16_generated_id_is_taken_once_by_a_resumable_upload` | A resumable upload takes an id from `files.generateIds`, and Drive answers `409` when it is sent again. Creates a single file, right in the parent folder. |
-| `e17_unusual_names_reach_the_other_side` | Names that start with `#`, `;` or a space, end with a space or hold a line break are synced both ways from the first sync on. |
+| `e17_unusual_names_reach_the_other_side` | Names that start with `#`, `;` or a space, end with a space, or hold a line break or a character that rclone writes otherwise are synced both ways from the first sync on. |
 
 ## Required env vars
 

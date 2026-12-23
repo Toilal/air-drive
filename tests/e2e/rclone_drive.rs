@@ -33,8 +33,8 @@
 //!   `.gdoc` shortcut file (JSON pointer) and is never uploaded back (#3).
 //! - **rapid saves** — a file replaced several times while it uploads keeps its Drive
 //!   id and its local copy.
-//! - **unusual names** — names with a `#`, a `;`, a space at an end or a line break are
-//!   synced both ways by the first sync and what it queues.
+//! - **unusual names** — names with a `#`, a `;`, a space at an end, a line break or a
+//!   character that rclone writes otherwise are synced both ways by the first sync and what it queues.
 //!
 //! See `tests/e2e/README.md` for the setup procedure (GCP project, OAuth Desktop
 //! credentials, token acquisition).
@@ -1183,7 +1183,16 @@ async fn e17_unusual_names_reach_the_other_side() {
     skip_unless_configured!(cfg);
     let fx = common::E2eFixture::new(cfg).await;
 
-    let names = ["#SIDE", ";SIDE", " SIDE", "SIDE ", "line\nSIDE"];
+    let names = [
+        "#SIDE",
+        ";SIDE",
+        " SIDE",
+        "SIDE ",
+        "line\nSIDE",
+        "tab\tSIDE",
+        "／SIDE",
+        "‛SIDE",
+    ];
     let mut expected = Vec::new();
     for name in names {
         let [theirs, mine] = ["theirs", "mine"].map(|side| name.replace("SIDE", side));

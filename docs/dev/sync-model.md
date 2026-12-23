@@ -544,7 +544,8 @@ their files for deleted. The pass:
    [`SyncEngine::bulk_upload`] / `bulk_download` (see
    [architecture](architecture.md#sync-engine)), then re-walks the remote once to
    record the uploaded files' Drive ids in `sync_item`. A transfer that succeeds can have
-   left files out: rclone cannot be given a name that holds a line break. A download is
+   left files out: rclone writes a few characters otherwise in a name (a line break or another
+   control character, `／`, `‛`), and is not given such a name. A download is
    recorded as synced only when its file is on the disk, looked at before the uploads start;
    otherwise it gets the row and the queued `download` of a new file of Drive. A local file
    that Drive still does not list after a few tries is queued for `upload`.
@@ -555,10 +556,10 @@ The reconciler owns every policy decision here — the engine only moves the exa
 handed, so the bulk transfer can never sync an ignored or native-Doc file, nor replace either
 version of a conflicting one.
 
-Persisting the cursor last means an interrupted initial pass leaves files copied
 A file that is deleted here while the downloads run is downloaded again, as nothing tells it
 from one that was left out.
 
+Persisting the cursor last means an interrupted initial pass leaves files copied
 but no cursor; the next `start` simply re-runs the (idempotent) pass — md5-equal
 files are recorded without re-transfer. The rows of the interrupted pass are dropped first, with
 their operations, when Drive no longer has the same item at the same path. A `both` file that

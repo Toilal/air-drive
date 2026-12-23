@@ -865,8 +865,8 @@ async fn us1_10_file_changed_on_one_side_since_an_interrupted_pass_is_no_conflic
 // files that the bulk transfer leaves out
 // ---------------------------------------------------------------------------
 
-/// Have `cmd` run with an rclone whose bulk transfers succeed and move nothing. A single file
-/// is read from the folder this returns, by its name.
+/// Have the daemon of `fx` run an rclone whose bulk transfers succeed and move nothing. A
+/// single file is read from the folder this returns, where it is named like its id.
 #[cfg(unix)]
 fn use_rclone_without_bulk(fx: &common::FsFixture) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -876,7 +876,7 @@ fn use_rclone_without_bulk(fx: &common::FsFixture) -> std::path::PathBuf {
     let script = format!(
         "#!/bin/sh\n\
          case \"$1\" in version) echo 'rclone v1.72.1'; exit;; esac\n\
-         case \"$3\" in copyto) cp \"{}/${{4#airdrive:}}\" \"$5\";; esac\n",
+         case \"$4\" in copyid) cp \"{}/$6\" \"$7\";; esac\n",
         content.display()
     );
     std::fs::write(&rclone, script).unwrap();
@@ -899,8 +899,8 @@ async fn us1_11_files_left_out_of_the_bulk_transfer_reach_the_other_side() {
         let fx = fs_fixture();
         seed(&fx, &root_id);
         let content = use_rclone_without_bulk(&fx);
-        for name in names {
-            std::fs::write(content.join(name), b"theirs").unwrap();
+        for (name, id) in names.iter().zip(&ids) {
+            std::fs::write(content.join(id), b"theirs").unwrap();
             fx.populate_local(&[(&format!("mine/{name}"), b"mine" as &[u8])]);
         }
 
