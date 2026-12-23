@@ -1197,7 +1197,7 @@ async fn place(
             if let Some(parent) = local.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            version.promote(&local, replaces)?;
+            version.promote(&local, replaces).await?;
         }
 
         let (size, md5) = (Some(version.size), Some(version.md5.as_str()));

@@ -540,13 +540,30 @@ their files for deleted. The pass:
 5. Records the `both` files that have the same md5. With another one, the file from Drive
    is to keep the name, but nothing is changed here: the local one is queued for `upload` as a
    new file, which [finds the other one](#from-events-to-operations) on Drive.
-6. Downloads the `remote-only` set in **one batched transfer** via
-   [`SyncEngine::bulk_download`] (see
-   [architecture](architecture.md#sync-engine)). A transfer that succeeds can have
-   left files out: rclone writes a few characters otherwise in a name (a line break or another
-   control character, `／`, `‛`), and is not given such a name. A download is
-   recorded as synced only when its file is on the disk, looked at before the uploads start;
-   otherwise it gets the row and the queued `download` of a new file of Drive.
+6. Fetches the `remote-only` set (`reconcile/downloads.rs`) by batches of 1,000 files or 1 GiB
+   at most, one [`SyncEngine::bulk_download`](architecture.md#sync-engine) each, so that the
+   files appear as the sync goes. The engine writes to `.air-drive-partial/first-sync/`, never
+   to the synced folder, which can change at any time. After a batch, each file:
+   - is moved to its path when nothing is there, and recorded with the size and md5 of what was
+     received. A folder of another filesystem is reached by a copy, made in a
+     `.air-drive-partial/` next to the file and then renamed;
+   - otherwise gets the row and the queued `download` of a new file of Drive. A file created
+     there meanwhile is compared with it once it is downloaded: linked when the content is the
+     same, otherwise a [conflict](#conflicts), the one from Drive keeping the name. If it is gone
+     by then, the one from Drive takes its place;
+   - gets the same queued `download` when it was not received. A batch that fails without Drive
+     or the account being the cause does not stop the next ones. rclone writes a few characters
+     otherwise in a name (a line break or another control character, `／`, `‛`), and is not given
+     such a name.
+
+   Among items of the same name in the same place on Drive, a folder is preferred, otherwise a
+   single file is queued for `download` from the start, as rclone would take either one. The
+   others stay on Drive only, with a warning in the log.
+
+   A folder that is deleted here meanwhile is made again for the files still to be placed in it.
+   What an interrupted batch had received in `.air-drive-partial/first-sync/` is put in place
+   when Drive still has the same content. The rest of that folder is dropped before the first
+   batch, and the folder is gone once the downloads are over.
 7. Creates the `local-only` files on Drive, as described [below](#uploads-of-the-first-sync).
 8. Captures a Drive `changes.getStartPageToken` baseline **last**, so the
    continuous loop only sees events that happened *after* the initial pass.
@@ -579,9 +596,6 @@ file is created on its own, like [any new file](#from-events-to-operations), 8 a
 Each file takes three requests or more. `DriveHttp` holds them to the quota, 10 a second once a
 burst of 100 is spent, so about 3 small files a second go up. The number of files done is
 logged at `info` every 10 seconds.
-
-A file that is deleted here while the downloads run is downloaded again, as nothing tells it
-from one that was left out.
 
 Persisting the cursor last means an interrupted initial pass leaves files copied
 but no cursor; the next `start` simply re-runs the (idempotent) pass — md5-equal

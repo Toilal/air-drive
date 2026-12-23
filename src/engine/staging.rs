@@ -1,16 +1,16 @@
 //! Download staging — atomic rename + orphan cleanup.
 //!
 //! Both [`super::http::HttpEngine`] and [`super::rclone::RcloneEngine`] stage downloads
-//! into `<local_root>/.air-drive-partial/<op-id>` and only `rename(2)` them into the
-//! final location once the bytes are fully written. The rename is atomic on the same
-//! filesystem (POSIX guarantee), which means a crash mid-download never leaves a
-//! truncated file at the destination path.
+//! into `<local_root>/.air-drive-partial/<op-id>`, or below [`first_sync_dir`] for the first
+//! sync, and the bytes reach the final location only once they are all written. That last step
+//! is atomic, which means a crash mid-download never leaves a truncated file at the destination
+//! path.
 //!
 //! The destination can be edited, renamed or deleted at any time: [`Staged::promote`] writes
 //! nothing over a file that is not the one the caller compared.
 //!
-//! On daemon startup, [`cleanup_orphans`] sweeps any leftovers under
-//! `.air-drive-partial/` from a previous crash.
+//! On daemon startup, [`cleanup_orphans`] sweeps the single files that a previous crash left.
+//! What a first sync received stays, for the next one to use.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 use crate::reconcile::fingerprint;
 
-/// Subdirectory name (relative to the watched local root) used for partial downloads.
+/// Name of the folder used for partial downloads: in the watched local root, and for a moment in
+/// a folder of another filesystem ([`Staged::promote`]). It is never synced, wherever it is.
 pub const PARTIAL_DIR: &str = ".air-drive-partial";
 
 /// Compute a unique staging path for the given local root and op id. The directory is
@@ -27,6 +28,25 @@ pub fn stage_path(local_root: &Path, op_id: &str) -> Result<PathBuf> {
     let dir = local_root.join(PARTIAL_DIR);
     std::fs::create_dir_all(&dir)?;
     Ok(dir.join(op_id))
+}
+
+/// The folder where the first sync receives its downloads, each at its path in the synced folder.
+pub fn first_sync_dir(local_root: &Path) -> PathBuf {
+    local_root.join(PARTIAL_DIR).join("first-sync")
+}
+
+/// Remove [`first_sync_dir`] with what is left in it.
+pub fn discard_first_sync(local_root: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(first_sync_dir(local_root)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::Io(e)),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `path` is in a [`PARTIAL_DIR`] of the synced folder, or is one.
+pub fn is_partial(path: &Path, local_root: &Path) -> bool {
+    path.strip_prefix(local_root)
+        .is_ok_and(|rel| rel.components().any(|c| c.as_os_str() == PARTIAL_DIR))
 }
 
 /// Whether something is at `path`, a dangling symlink included.
@@ -73,7 +93,7 @@ pub struct Staged {
 }
 
 impl Staged {
-    /// Take over the bytes written at `path`, a [`stage_path`].
+    /// Take over the bytes written at `path`, a [`stage_path`] or below [`first_sync_dir`].
     pub async fn new(path: PathBuf) -> Result<Self> {
         match fingerprint::compute_local(&path).await {
             Ok((size, md5)) => Ok(Self { path, size, md5 }),
@@ -89,14 +109,25 @@ impl Staged {
     ///
     /// Fails and writes nothing when the parent directory is missing, or when what is at
     /// `final_path` is not in that state any more.
-    pub fn promote(&self, final_path: &Path, replaces: Option<FileState>) -> Result<()> {
-        if FileState::read(final_path) != replaces {
-            return Err(Error::Mapping(format!(
-                "{} changed before its new version was in place",
-                final_path.display()
-            )));
+    ///
+    /// The synced folder can hold folders of other filesystems, that nothing is moved to: the
+    /// bytes are copied there first, in a [`PARTIAL_DIR`] next to `final_path`.
+    pub async fn promote(&self, final_path: &Path, replaces: Option<FileState>) -> Result<()> {
+        match move_to(&self.path, final_path, replaces) {
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+            moved => return moved,
         }
-        std::fs::rename(&self.path, final_path).map_err(Error::Io)
+        let near = stage_path(
+            final_path.parent().unwrap_or(final_path),
+            &final_path.file_name().unwrap_or_default().to_string_lossy(),
+        )?;
+        let copied = copy_as_it_is(&self.path, &near).await;
+        let moved = copied.and_then(|()| move_to(&near, final_path, replaces));
+        discard(&near)?;
+        if let Some(folder) = near.parent() {
+            let _ = std::fs::remove_dir(folder);
+        }
+        moved
     }
 }
 
@@ -105,6 +136,49 @@ impl Drop for Staged {
         if let Err(e) = discard(&self.path) {
             tracing::warn!(path = %self.path.display(), error = %e, "could not remove partial");
         }
+    }
+}
+
+/// Copy a file with its modification time.
+async fn copy_as_it_is(from: &Path, to: &Path) -> Result<()> {
+    tokio::fs::copy(from, to).await?;
+    let modified = std::fs::metadata(from)?.modified()?;
+    let copy = std::fs::File::options().append(true).open(to)?;
+    Ok(copy.set_modified(modified)?)
+}
+
+fn move_to(from: &Path, to: &Path, replaces: Option<FileState>) -> Result<()> {
+    if FileState::read(to) != replaces {
+        return Err(changed(to));
+    }
+    match replaces {
+        Some(_) => std::fs::rename(from, to).map_err(Error::Io),
+        None => move_to_free_path(from, to),
+    }
+}
+
+fn changed(path: &Path) -> Error {
+    let path = path.display();
+    Error::Mapping(format!(
+        "{path} changed before its new version was in place"
+    ))
+}
+
+/// Rename a file, and fail when something is at `to`, even if it was just created.
+fn move_to_free_path(from: &Path, to: &Path) -> Result<()> {
+    use std::io::ErrorKind::{AlreadyExists, PermissionDenied, Unsupported};
+    match std::fs::hard_link(from, to) {
+        Ok(()) => {
+            // In place already: what is left at `from` goes with the `Staged`.
+            let _ = discard(from);
+            Ok(())
+        }
+        Err(e) if e.kind() == AlreadyExists => Err(changed(to)),
+        // Some filesystems, such as FAT, have no hard links.
+        Err(e) if matches!(e.kind(), PermissionDenied | Unsupported) => {
+            std::fs::rename(from, to).map_err(Error::Io)
+        }
+        Err(e) => Err(Error::Io(e)),
     }
 }
 
@@ -118,8 +192,9 @@ pub fn discard(staging: &Path) -> Result<()> {
     }
 }
 
-/// Remove every leftover entry under `<local_root>/.air-drive-partial/`. Logs a warning
-/// for each cleared file via [`tracing`]. Missing partial dir is a no-op.
+/// Remove every leftover file at the top of `<local_root>/.air-drive-partial/`. Logs a warning
+/// for each cleared file via [`tracing`]. Missing partial dir is a no-op. The folders stay: the
+/// next first sync goes on from [`first_sync_dir`].
 pub fn cleanup_orphans(local_root: &Path) -> Result<usize> {
     let dir = local_root.join(PARTIAL_DIR);
     let entries = match std::fs::read_dir(&dir) {
@@ -163,7 +238,7 @@ mod tests {
         for content in [b"hello", b"again"] {
             std::fs::write(&staging, content).unwrap();
             let staged = Staged::new(staging.clone()).await.unwrap();
-            staged.promote(&dest, FileState::read(&dest)).unwrap();
+            staged.promote(&dest, FileState::read(&dest)).await.unwrap();
             assert!(!staging.exists());
             assert_eq!(std::fs::read(&dest).unwrap(), content);
             let written = fingerprint::compute_local(&dest).await.unwrap();
@@ -182,12 +257,70 @@ mod tests {
             let staged = Staged::new(staging.clone()).await.unwrap();
             staged
                 .promote(&tmp.path().join(dest), replaces)
+                .await
                 .unwrap_err();
             drop(staged);
             assert!(!staging.exists());
             assert!(!tmp.path().join(dest).exists());
         }
         assert!(!tmp.path().join("gone").exists());
+    }
+
+    /// A folder on another disk than the temporary ones, which not every computer has.
+    fn on_another_filesystem(tmp: &Path) -> Option<tempfile::TempDir> {
+        let other = tempfile::tempdir_in("/dev/shm").ok()?;
+        let device = |path| std::fs::metadata(path).map(|m| m.dev()).ok();
+        (device(other.path()) != device(tmp)).then_some(other)
+    }
+
+    #[tokio::test]
+    async fn promote_reaches_a_folder_of_another_filesystem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(other) = on_another_filesystem(tmp.path()) else {
+            eprintln!("there is a single filesystem: nothing is checked");
+            return;
+        };
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let dest = other.path().join("out.bin");
+        let stage = async |content: &str| {
+            let staging = stage_path(tmp.path(), "op").unwrap();
+            std::fs::write(&staging, content).unwrap();
+            let file = std::fs::File::options().append(true).open(&staging);
+            file.unwrap().set_modified(modified).unwrap();
+            Staged::new(staging).await.unwrap()
+        };
+        for content in ["new", "newer"] {
+            let staged = stage(content).await;
+            staged.promote(&dest, FileState::read(&dest)).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), content);
+            let written = std::fs::metadata(&dest).unwrap();
+            assert_eq!(written.modified().unwrap(), modified);
+        }
+        stage("other").await.promote(&dest, None).await.unwrap_err();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "newer");
+        assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 1);
+        let left = std::fs::read_dir(tmp.path().join(PARTIAL_DIR)).unwrap();
+        assert_eq!(left.count(), 0);
+    }
+
+    #[test]
+    fn a_file_is_moved_over_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [from, taken, link, free] =
+            ["from", "taken", "link", "free"].map(|name| tmp.path().join(name));
+        std::fs::write(&from, b"theirs").unwrap();
+        std::fs::write(&taken, b"mine").unwrap();
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        for to in [&taken, &link] {
+            move_to_free_path(&from, to).unwrap_err();
+            assert_eq!(std::fs::read(&from).unwrap(), b"theirs");
+        }
+        assert_eq!(std::fs::read(&taken).unwrap(), b"mine");
+        assert!(link.is_symlink());
+
+        move_to_free_path(&from, &free).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&free).unwrap(), b"theirs");
     }
 
     #[tokio::test]
@@ -223,7 +356,7 @@ mod tests {
             change(&dest);
             let changed = std::fs::read(&dest).unwrap();
             let staged = Staged::new(staging.clone()).await.unwrap();
-            staged.promote(&dest, replaces).unwrap_err();
+            staged.promote(&dest, replaces).await.unwrap_err();
             drop(staged);
             assert!(!staging.exists());
             assert_eq!(std::fs::read(&dest).unwrap(), changed);
@@ -258,8 +391,15 @@ mod tests {
             let p = stage_path(tmp.path(), name).unwrap();
             std::fs::write(&p, b"leftover").unwrap();
         }
+        let received = first_sync_dir(tmp.path()).join("a.txt");
+        std::fs::create_dir_all(received.parent().unwrap()).unwrap();
+        std::fs::write(&received, b"received").unwrap();
         let removed = cleanup_orphans(tmp.path()).unwrap();
         assert_eq!(removed, 3);
+        assert!(received.exists());
+        for _ in 0..2 {
+            discard_first_sync(tmp.path()).unwrap();
+        }
         let leftover = std::fs::read_dir(tmp.path().join(PARTIAL_DIR))
             .unwrap()
             .count();

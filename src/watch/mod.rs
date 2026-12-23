@@ -22,6 +22,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatc
 use tokio::sync::mpsc;
 
 use crate::config::SymlinkPolicy;
+use crate::engine::staging::is_partial;
 use crate::error::{Error, Result};
 use crate::reconcile::conflict;
 
@@ -223,7 +224,7 @@ impl Watcher {
 ///
 /// - paths rejected by the `symlinks` policy / special files ([`classify_local`])
 /// - files whose name is ignored (never folders: they are synced whatever their name)
-/// - paths under `<root>/.air-drive-partial/` — those are our own staging artefacts
+/// - paths in a `.air-drive-partial` folder — those are our own staging artefacts
 /// - paths in a desktop trash that sits inside the root ([`crate::trash::is_in_trash`])
 ///
 /// ## Rename correlation
@@ -256,12 +257,11 @@ fn convert_event(
     pending_renames: &mut PendingRenames,
 ) -> Vec<WatchEvent> {
     let mut out = Vec::new();
-    let stage_dir = root.join(crate::engine::staging::PARTIAL_DIR);
 
     let paths: Vec<&PathBuf> = ev
         .paths
         .iter()
-        .filter(|p| !p.starts_with(&stage_dir) && !crate::trash::is_in_trash(p, root))
+        .filter(|p| !is_partial(p, root) && !crate::trash::is_in_trash(p, root))
         .collect();
     let accepted = |p: &PathBuf| accept_local_file(p, ignore, root, symlinks);
     let tracker = ev.attrs.tracker();
@@ -382,9 +382,7 @@ fn resolve_rename(
     if is_folder {
         source = source.map(|from| first_source(from, pending_renames));
     }
-    if to.starts_with(root.join(crate::engine::staging::PARTIAL_DIR))
-        || (kind.is_none() && !is_gone)
-    {
+    if is_partial(to, root) || (kind.is_none() && !is_gone) {
         return None;
     }
     Some(match source {
@@ -1101,6 +1099,34 @@ mod tests {
         let mut pending = HashMap::new();
         assert_eq!(convert_rename(root, 1, &from, &trashed, &mut pending), gone);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn what_is_staged_in_any_folder_is_no_event() {
+        use notify::event::CreateKind;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let staging = root.join("disk/.air-drive-partial");
+        std::fs::create_dir_all(&staging).unwrap();
+        let (staged, placed) = (staging.join("a.txt"), root.join("disk/a.txt"));
+        for path in [&staged, &placed] {
+            std::fs::write(path, b"content").unwrap();
+        }
+        let mut pending = HashMap::new();
+        let none = build_ignore_matcher(&[]).unwrap();
+        for (path, events) in [
+            (&staging, vec![]),
+            (&staged, vec![]),
+            (&placed, vec![WatchEvent::Created(placed.clone())]),
+        ] {
+            let created =
+                notify::Event::new(EventKind::Create(CreateKind::Any)).add_path(path.clone());
+            let skip = SymlinkPolicy::Skip;
+            assert_eq!(
+                convert_event(&created, root, &none, skip, &mut pending),
+                events
+            );
+        }
     }
 
     #[test]
