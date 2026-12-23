@@ -32,6 +32,7 @@ use crate::drive::metadata;
 use crate::engine::{BulkDownload, BulkUpload, SyncEngine};
 use crate::error::{Error, Result};
 use crate::state::Db;
+use crate::state::clashes;
 use crate::state::cursor;
 use crate::state::items::{self, ItemKind, ItemState, NewSyncItem, SyncItem};
 use crate::state::mapping::MappingId;
@@ -564,8 +565,8 @@ async fn deletion_is_to_queue(
         && !ops::is_queued(conn, item.id, Operation::DeleteRemote).await?)
 }
 
-/// Whether the synced folder has to hold a file: one that was synced, and whose deletion is
-/// not queued. The rows of folders and of native Google Docs do not tell, as they stay when
+/// Whether the synced folder has to hold a file: one that was synced, and whose deletion,
+/// or that of a folder above it, is queued on neither side. The rows of folders and of native Google Docs do not tell, as they stay when
 /// those are deleted while the daemon is stopped.
 pub async fn expects_local_files(
     db: &Db,
@@ -575,7 +576,10 @@ pub async fn expects_local_files(
     let conn = db.connection();
     let ignore = crate::watch::build_ignore_matcher(ignore_patterns)?;
     for item in items::list_for_mapping(conn, mapping_id).await? {
-        if item.remote_id.is_none() || !deletion_is_to_queue(conn, &item, &ignore).await? {
+        if item.remote_id.is_none()
+            || !deletion_is_to_queue(conn, &item, &ignore).await?
+            || clashes::is_leaving(conn, &item).await?
+        {
             continue;
         }
         let never_written =
@@ -903,7 +907,7 @@ mod tests {
     #[tokio::test]
     async fn a_file_is_expected_unless_it_left_or_never_came() {
         type Setup = (ItemState, Option<i64>, Option<Operation>);
-        let cases: [(&str, Setup, bool); 9] = [
+        let cases: [(&str, Setup, bool); 10] = [
             ("a.txt", (ItemState::Synced, None, None), true),
             (
                 "a.txt",
@@ -929,6 +933,11 @@ mod tests {
             ("a.txt", (ItemState::Synced, Some(1), None), false),
             ("a.gdoc", (ItemState::Skipped, None, None), false),
             ("a.swp", (ItemState::Synced, None, None), false),
+            (
+                "a.txt",
+                (ItemState::Synced, None, Some(Operation::DeleteLocal)),
+                false,
+            ),
         ];
         for (path, (state, trashed_at, op), expected) in cases {
             let tmp = tempfile::tempdir().unwrap();
@@ -962,6 +971,38 @@ mod tests {
                 ops::enqueue(conn, id, op, None, 1).await.unwrap();
             }
             assert_eq!(expects().await, expected, "{path} {state:?} {op:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_is_not_expected_once_its_folder_leaves() {
+        for (op, expected) in [
+            (Operation::DeleteRemote, false),
+            (Operation::DeleteLocal, false),
+            (Operation::RenameRemote, true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+            let conn = db.connection();
+            let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+            let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+                .await
+                .unwrap();
+            for dir in ["d", "d/sub", "other"] {
+                record_synced_dir(&db, mapping_id, dir, dir).await.unwrap();
+            }
+            let id = Some("id".to_owned());
+            record_synced_item(&db, mapping_id, "d/sub/a.txt", id, 1, "m".into())
+                .await
+                .unwrap();
+            for (dir, expected) in [("other", true), ("d", expected)] {
+                let item = items::get_by_relative_path(conn, mapping_id, dir).await;
+                ops::enqueue(conn, item.unwrap().unwrap().id, op, None, 1)
+                    .await
+                    .unwrap();
+                let expects = expects_local_files(&db, mapping_id, &[]).await.unwrap();
+                assert_eq!(expects, expected, "{op:?} on {dir}");
+            }
         }
     }
 

@@ -682,7 +682,8 @@ A disk that is not mounted leaves an empty folder at its mount point, where the 
 scan would take every file for deleted. So before the daemon asks Drive anything, `start`
 (`ensure_local_files`) checks whether the folder holds nothing, `.air-drive-partial/` and a
 desktop trash left out, although a file is expected there
-(`reconcile::expects_local_files`): one that was synced and whose deletion is not queued.
+(`reconcile::expects_local_files`): one that was synced, and
+whose deletion, or that of a folder above it, is queued on neither side.
 Rows of folders and of native Google Docs do not count, as the start-up scan keeps them when
 they are deleted while the daemon is stopped.
 
