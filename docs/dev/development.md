@@ -73,6 +73,9 @@ cargo test --test rclone_drive -- --ignored  # e2e (needs real credentials)
   harness. `tests/integration/desktop_trash.rs` covers deletions coming from Drive.
 - `tests/integration/empty_local_root.rs` covers a synced folder that holds none of its files at
   start-up. A mount is stood for by a folder renamed over the empty one: nothing is ever mounted.
+- `tests/integration/startup_scan.rs` covers what changes in the synced folder while the start-up
+  scan reads it. It runs `daemon::run` on the only thread of the test, which holds the scan by
+  not awaiting.
 - `tests/integration/sync_matrix.rs` exercises each sync scenario across the four
   cells `{local-origin, remote-origin} × {live, startup}` — *live* = the change
   happens while the daemon runs; *startup* = it happens while stopped and must be

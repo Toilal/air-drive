@@ -814,6 +814,8 @@ both sides:
   version may have been set aside for a [conflict](#conflicts). The scan looks for missing
   files only: a folder deleted while the daemon was stopped, or during the initial
   reconciliation, stays on Drive, empty.
+  The watcher is live before the scan starts. What changes meanwhile is applied from its events
+  once the scan is over, and a file that is gone when its turn comes is left to them.
 
 ## Safety net
 

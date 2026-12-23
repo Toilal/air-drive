@@ -494,7 +494,10 @@ pub async fn startup_local_scan(
             // Tracked file: replay only if its content actually drifted from the
             // last-synced fingerprint.
             Some(item) => {
-                let (size, md5) = fingerprint::compute_local(&abs).await?;
+                // Gone since it was listed: the watcher tells what became of it.
+                let Some((size, md5)) = fingerprint_if_there(&abs).await? else {
+                    continue;
+                };
                 let changed_locally =
                     item.md5.as_deref() != Some(md5.as_str()) || item.size != Some(size);
                 let is_queued = ops::is_queued(db.connection(), item.id, Operation::Upload).await?;
