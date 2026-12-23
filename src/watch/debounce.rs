@@ -230,6 +230,22 @@ mod tests {
         let _ = task.await;
     }
 
+    #[tokio::test]
+    async fn an_event_still_pending_when_another_comes_out_follows_after_its_own_window() {
+        let (raw_tx, raw_rx) = mpsc::channel::<WatchEvent>(32);
+        let (out_tx, mut out_rx) = mpsc::channel::<WatchEvent>(32);
+        let task = tokio::spawn(run(raw_rx, out_tx, Duration::from_millis(200)));
+        for path in ["a", "b"] {
+            raw_tx.send(WatchEvent::Created(path.into())).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for path in ["a", "b"] {
+            let ev = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await;
+            assert_eq!(ev, Ok(Some(WatchEvent::Created(path.into()))));
+        }
+        task.abort();
+    }
+
     /// What comes out for these events in a burst, in order.
     async fn debounced(events: &[WatchEvent]) -> Vec<WatchEvent> {
         let (raw_tx, raw_rx) = mpsc::channel::<WatchEvent>(32);
