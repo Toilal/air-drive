@@ -1341,8 +1341,8 @@ async fn is_folder_missing(
 /// A folder deleted locally comes back for what was moved into it on Drive. What is already
 /// at `new_rel` is kept (see [`moves`]).
 ///
-/// What is below a link that is not followed is not the item: it stays, and the item is
-/// downloaded where it goes, unless it goes below a link too.
+/// A link that is not followed at the path of the item, or above it, is not the item: it stays,
+/// and the item is downloaded where it goes.
 async fn rename_on_disk(
     db: &Db,
     local_root: &Path,
@@ -1355,6 +1355,9 @@ async fn rename_on_disk(
     let new_local = local_root.join(new_rel);
     let conn = db.connection();
 
+    if links::is_below(local_root, new_rel, symlinks) {
+        links::move_aside(db, item.mapping_id, local_root, new_rel, symlinks).await?;
+    }
     let clash = clashes::settle_clashes(
         conn,
         item,
@@ -1376,17 +1379,10 @@ async fn rename_on_disk(
             }
         }
     }
-    let is_below_link =
-        |path: &str| links::find(local_root, path, symlinks).is_some_and(|link| link != path);
-    if is_below_link(&item.relative_path) {
-        if !is_below_link(new_rel) {
-            links::download_below(db, item.mapping_id, &item.relative_path).await?;
-            links::download(db, item).await?;
-        }
-        return Ok(());
-    }
-    if is_below_link(new_rel) {
-        links::move_aside(db, item.mapping_id, local_root, new_rel, symlinks).await?;
+    if links::find(local_root, &item.relative_path, symlinks).is_some() {
+        let below = format!("{}/", item.relative_path);
+        let is_replaced = |path: &str| path == item.relative_path || path.starts_with(&below);
+        return links::download_again(db, item.mapping_id, is_replaced).await;
     }
     let rename = || {
         moves::rename(
@@ -2854,6 +2850,95 @@ mod tests {
                 (done, left),
                 (expected.0, expected.1.map(str::to_owned).to_vec())
             );
+        }
+    }
+
+    /// `d` was synced with `d/b.txt`, then moved out and linked. What the link leads to is not
+    /// in the way of a file that comes from elsewhere.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_is_not_moved_through_a_link() {
+        for name in ["a.txt", "b.txt"] {
+            let q = Queue::new().await;
+            for path in ["d/", "d/b.txt", "a.txt"] {
+                q.push(path, Operation::Upload, 1).await;
+            }
+            let (root, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (root, outside) = (root.path(), outside.path());
+            std::fs::write(outside.join("b.txt"), "private").unwrap();
+            std::fs::write(root.join("a.txt"), "mine").unwrap();
+            std::os::unix::fs::symlink(outside, root.join("d")).unwrap();
+            let conn = q.db.connection();
+            let row = async |path| items::get_by_relative_path(conn, q.mapping_id, path).await;
+            let synced = row("d/b.txt").await.unwrap().unwrap().id;
+            items::update_fingerprint(conn, synced, Some(7), Some("synced"), 1)
+                .await
+                .unwrap();
+            let item = row("a.txt").await.unwrap().unwrap();
+            let new_rel = format!("d/{name}");
+            rename_on_disk(&q.db, root, SymlinkPolicy::Skip, &item, &new_rel, true)
+                .await
+                .unwrap();
+            assert!(!root.join("d").is_symlink());
+            let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+            assert_eq!(read(&root.join(new_rel)), "mine");
+            assert_eq!(std::fs::read_dir(root.join("d")).unwrap().count(), 1);
+            assert_eq!(read(&outside.join("b.txt")), "private");
+            assert_eq!(std::fs::read_dir(outside).unwrap().count(), 1);
+        }
+    }
+
+    /// A link took the place of `d/a.txt`, renamed on Drive, or of `to/a.txt`, whose folder gets the
+    /// content of `d`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_is_neither_renamed_nor_replaced_as_the_item_it_replaced() {
+        for (link, renamed, new_rel, expected) in [
+            ("d/a.txt", "d/a.txt", "b.txt", "d/a.txt"),
+            ("to/a.txt", "d", "to", "to/a.conflict"),
+        ] {
+            let q = Queue::new().await;
+            let conn = q.db.connection();
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            for path in ["d", "to"] {
+                q.push(&format!("{path}/"), Operation::Upload, 1).await;
+                std::fs::create_dir(root.join(path)).unwrap();
+                let file = format!("{path}/a.txt");
+                q.push(&file, Operation::Upload, 1).await;
+                std::fs::write(root.join(&file), path).unwrap();
+                let row = items::get_by_relative_path(conn, q.mapping_id, &file).await;
+                let id = row.unwrap().unwrap().id;
+                items::update_fingerprint(conn, id, Some(1), Some(&md5_of(path)), 1)
+                    .await
+                    .unwrap();
+            }
+            let at = root.join(link);
+            std::fs::remove_file(&at).unwrap();
+            std::os::unix::fs::symlink("gone", &at).unwrap();
+            let item = items::get_by_relative_path(conn, q.mapping_id, renamed).await;
+            let item = item.unwrap().unwrap();
+            rename_on_disk(&q.db, root, SymlinkPolicy::Skip, &item, new_rel, true)
+                .await
+                .unwrap();
+
+            let mut links = Vec::new();
+            for folder in ["", "d", "to"] {
+                for entry in std::fs::read_dir(root.join(folder))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    if entry.path().is_symlink() {
+                        let path = entry.path();
+                        let path = path.strip_prefix(root).unwrap().to_str().unwrap();
+                        links.push(path.split("-20").next().unwrap().to_owned());
+                    }
+                }
+            }
+            assert_eq!(links, [expected]);
+            let queued = ops::all(conn).await.unwrap();
+            assert!(queued.iter().all(|op| op.op != Operation::RenameRemote));
         }
     }
 

@@ -193,13 +193,11 @@ pub async fn initial(
                 .is_none()
             {
                 let (mime, id) = (&remote.mime_type, &remote.id);
-                if links::find(local_root, &rel, symlinks).is_some() {
-                    let item = record_skipped_shortcut(db, mapping_id, &rel, id).await?;
-                    continuous::enqueue_write_shortcut(db, item, mime, id).await?;
-                } else {
+                if links::find(local_root, &rel, symlinks).is_none() {
                     shortcut::write(&local_root.join(&rel), &shortcut::content(mime, id)).await?;
-                    record_skipped_shortcut(db, mapping_id, &rel, id).await?;
                 }
+                // With a link there, the start-up scan queues the writing.
+                record_skipped_shortcut(db, mapping_id, &rel, id).await?;
             }
         } else {
             tracing::info!(
@@ -518,9 +516,16 @@ async fn compare(
         }
     }
 
+    // A link that is not followed is no deletion of what it took the place of.
+    let is_replaced = |path: &str| links::find(local_root, path, symlinks).is_some();
+    let is_compared = |path: &str| tops.is_none_or(|tops| is_at_or_below(path, tops));
+    let is_to_come =
+        |path: &str| is_compared(path) && is_replaced(path) && !is_ignored(ignore, path);
+    links::download_again(db, mapping_id, is_to_come).await?;
+
     // Files we had synced that vanished locally while down → Deleted events.
     for item in items::list_for_mapping(db.connection(), mapping_id).await? {
-        if tops.is_some_and(|tops| !is_at_or_below(&item.relative_path, tops)) {
+        if !is_compared(&item.relative_path) {
             continue;
         }
         let abs = local_root.join(&item.relative_path);
@@ -534,6 +539,7 @@ async fn compare(
         }
         let conn = db.connection();
         if local_file_paths.contains(item.relative_path.as_str())
+            || is_replaced(&item.relative_path)
             || !deletion_is_to_queue(conn, &item, ignore).await?
         {
             continue;
@@ -541,12 +547,6 @@ async fn compare(
         // With a download queued, it is about to be written: the daemon may have set the
         // local version aside itself, for a conflict that is still open.
         if ops::is_queued(conn, item.id, Operation::Download).await? {
-            continue;
-        }
-        // Not a deletion, but there is nothing to keep for what never reached Drive.
-        if links::find(local_root, &item.relative_path, symlinks).is_some()
-            && (item.remote_id.is_some() || ops::creation_of(conn, item.id).await?.is_some())
-        {
             continue;
         }
         continuous::apply_local(
@@ -1001,7 +1001,7 @@ async fn record_skipped_shortcut(
     mapping_id: MappingId,
     relative_path: &str,
     remote_id: &str,
-) -> Result<ItemId> {
+) -> Result<()> {
     items::insert(
         db.connection(),
         &NewSyncItem {
@@ -1016,7 +1016,8 @@ async fn record_skipped_shortcut(
             state: ItemState::Skipped,
         },
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 async fn record_synced_item(

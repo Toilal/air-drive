@@ -63,6 +63,12 @@ impl Synced {
         std::os::unix::fs::symlink(self.outside(target), self.local(rel)).unwrap();
     }
 
+    /// Move `rel` out of the synced folder, and link it from where it was.
+    fn replace_by_link(&self, rel: &str) {
+        std::fs::rename(self.local(rel), self.outside(rel)).unwrap();
+        self.link(rel, rel);
+    }
+
     fn add_folder(&self, name: &str) -> String {
         self.mock.insert_folder(Some(&self.root_id), name)
     }
@@ -340,64 +346,152 @@ async fn moved_out_and_linked(policy: &str) -> (Synced, [String; 5]) {
     s.settles(&all, &[]).await;
     s.stop().await;
     for path in ["a.txt", "d"] {
-        std::fs::rename(s.local(path), s.outside(path)).unwrap();
-        s.link(path, path);
+        s.replace_by_link(path);
     }
     std::fs::remove_file(s.local("gone.txt")).unwrap();
     (s, [a, d, b, sub, c])
 }
 
-const LINKED: [(&str, &str); 2] = [("a.txt", "a.txt"), ("d", "d")];
+const LINKS: [(&str, &str); 2] = [("a.conflict", "a.txt"), ("d.conflict", "d")];
 const V0: [(&str, &str); 3] = [("a.txt", "v0"), ("d/b.txt", "v0"), ("d/sub/c.txt", "v0")];
-
-/// Wait for the deletion of `gone.txt`, the last thing that the start-up scan finds.
-async fn deletes_only_what_is_gone(s: &Synced) {
-    let deleted = wait_until(T_SETTLED, || async { !s.trashed().is_empty() }).await;
-    assert!(deleted, "{:?}", s.on_drive());
-    tokio::time::sleep(SETTLE).await;
-    assert_eq!(s.trashed(), ["gone.txt"]);
-    assert_eq!(s.on_drive(), owned(&V0));
-    assert_eq!(s.queued(), 0);
-}
 
 #[tokio::test]
 async fn links_that_replaced_synced_items_while_stopped_delete_nothing_on_drive() {
     for policy in POLICIES {
         let (mut s, _) = moved_out_and_linked(policy).await;
         s.run().await;
-        deletes_only_what_is_gone(&s).await;
-        assert_eq!(s.here(), (Vec::new(), owned(&LINKED)));
+        s.settles(&V0, &LINKS).await;
+        s.restart().await;
+        s.settles(&V0, &LINKS).await;
+        assert_eq!(s.trashed(), ["gone.txt"]);
         s.stop().await;
+        for (path, content) in V0 {
+            assert_eq!(std::fs::read_to_string(s.outside(path)).unwrap(), content);
+        }
     }
 }
 
-/// The folder is a real one again, with all that Drive has in it.
+/// `d/sub` was moved out, and its deletion is still to be sent when the link takes the place of `d`.
 #[tokio::test]
-async fn a_folder_replaced_by_a_link_is_downloaded_again_when_something_goes_in_it() {
-    let (mut s, [_, d, ..]) = moved_out_and_linked("skip").await;
+async fn what_was_deleted_in_a_folder_replaced_by_a_link_does_not_come_back() {
+    let mut s = Synced::new("skip").await;
+    let d = s.add_folder("d");
+    s.add_file(&d, "b.txt", "v0");
+    let sub = s.mock.insert_folder(Some(&d), "sub");
+    s.add_file(&sub, "c.txt", "v0");
     s.run().await;
-    deletes_only_what_is_gone(&s).await;
-    s.add_file(&d, "new.txt", "v0");
-    let on_drive = [
-        ("a.txt", "v0"),
-        ("d/b.txt", "v0"),
-        ("d/new.txt", "v0"),
-        ("d/sub/c.txt", "v0"),
-    ];
-    let links = [("a.txt", "a.txt"), ("d.conflict", "d")];
-    for is_restarted in [false, true] {
-        if is_restarted {
-            s.restart().await;
-        }
-        let settled = wait_until(T_SETTLED, || async {
-            s.here() == (owned(&on_drive[1..]), owned(&links)) && s.queued() == 0
-        });
-        assert!(settled.await, "{:?} {} left", s.here(), s.queued());
-        assert_eq!(s.on_drive(), owned(&on_drive));
-    }
-    assert_eq!(s.trashed(), ["gone.txt"]);
+    s.settles(&[("d/b.txt", "v0"), ("d/sub/c.txt", "v0")], &[])
+        .await;
+    s.cli("pause");
+    std::fs::rename(s.local("d/sub"), s.outside("sub")).unwrap();
+    let queued = wait_until(T_SETTLED, || async { s.queued() > 0 }).await;
+    assert!(queued);
+    tokio::time::sleep(SETTLE).await;
     s.stop().await;
-    assert!(!s.outside("d/new.txt").exists());
+    s.replace_by_link("d");
+    s.run().await;
+    s.settles(&[("d/b.txt", "v0")], &[("d.conflict", "d")])
+        .await;
+    s.stop().await;
+    assert!(!s.local("d/sub").exists());
+}
+
+/// `new.txt` and `new` were still to be sent.
+#[tokio::test]
+async fn nothing_is_created_on_drive_for_links_that_replaced_new_items() {
+    let mut s = Synced::new("skip").await;
+    s.add_file(&s.root_id, "kept.txt", "v0");
+    s.run().await;
+    s.settles(&[("kept.txt", "v0")], &[]).await;
+    s.cli("pause");
+    std::fs::write(s.local("new.txt"), "mine").unwrap();
+    std::fs::create_dir(s.local("new")).unwrap();
+    std::fs::write(s.local("new/a.txt"), "mine").unwrap();
+    let queued = wait_until(T_SETTLED, || async { s.queued() >= 3 }).await;
+    assert!(queued, "{} queued", s.queued());
+    s.stop().await;
+    for path in ["new.txt", "new"] {
+        s.replace_by_link(path);
+    }
+    s.run().await;
+    let links = [("new", "new"), ("new.txt", "new.txt")];
+    s.settles(&[("kept.txt", "v0")], &links).await;
+    s.stop().await;
+    let folders = s.mock.state.lock().unwrap();
+    assert!(folders.files.values().all(|file| file.name != "new"));
+}
+
+/// The shortcut of a Google Doc is on this computer only.
+#[tokio::test]
+async fn the_shortcut_of_a_google_doc_replaced_by_a_link_is_written_again() {
+    let mut s = Synced::new("skip").await;
+    s.add_doc("doc");
+    s.run().await;
+    let is_written = async |s: &Synced| {
+        let path = s.local("doc.gdoc");
+        wait_until(T_SETTLED, || async {
+            path.is_file() && !path.is_symlink() && s.queued() == 0
+        })
+        .await
+    };
+    assert!(is_written(&s).await);
+    s.stop().await;
+    let shortcut = std::fs::read_to_string(s.local("doc.gdoc")).unwrap();
+    s.replace_by_link("doc.gdoc");
+    s.run().await;
+    assert!(is_written(&s).await, "{:?}", s.here());
+    s.stop().await;
+    let links = owned(&[("doc.conflict", "doc.gdoc")]);
+    assert_eq!(s.here(), (vec![("doc.gdoc".to_owned(), shortcut)], links));
+    assert!(s.trashed().is_empty(), "{:?}", s.trashed());
+}
+
+/// Another folder of Drive takes the name of the one replaced: neither is renamed there.
+#[tokio::test]
+async fn a_folder_renamed_as_one_replaced_by_a_link_leaves_it_on_drive() {
+    let mut s = Synced::new("skip").await;
+    let d = s.add_folder("d");
+    s.add_file(&d, "a.txt", "v0");
+    let other = s.add_folder("other");
+    s.add_file(&other, "b.txt", "v0");
+    s.run().await;
+    s.settles(&[("d/a.txt", "v0"), ("other/b.txt", "v0")], &[])
+        .await;
+    s.stop().await;
+    s.replace_by_link("d");
+    s.change(&other, |folder| folder.name = "d".to_owned());
+    s.run().await;
+    let is_moved = wait_until(T_SETTLED, || async {
+        s.queued() == 0 && !s.local("other").exists()
+    });
+    assert!(is_moved.await, "{:?} {} left", s.here(), s.queued());
+    tokio::time::sleep(SETTLE).await;
+    s.stop().await;
+    assert_eq!(s.on_drive(), owned(&[("d/a.txt", "v0"), ("d/b.txt", "v0")]));
+    assert_eq!(s.here().1, owned(&[("d.conflict", "d")]));
+}
+
+/// The new name is the one of a folder that is only here.
+#[tokio::test]
+async fn a_folder_replaced_by_a_link_is_renamed_on_drive_as_a_local_one() {
+    let mut s = Synced::new("skip").await;
+    let d = s.add_folder("d");
+    s.add_file(&d, "a.txt", "v0");
+    s.run().await;
+    s.settles(&[("d/a.txt", "v0")], &[]).await;
+    s.stop().await;
+    s.replace_by_link("d");
+    std::fs::create_dir(s.local("to")).unwrap();
+    s.change(&d, |folder| folder.name = "to".to_owned());
+    s.run().await;
+    let is_renamed = wait_until(T_SETTLED, || async {
+        s.here().0 == owned(&[("to/a.txt", "v0")]) && s.queued() == 0
+    });
+    assert!(is_renamed.await, "{:?} {} left", s.here(), s.queued());
+    s.stop().await;
+    assert!(s.trashed().is_empty(), "{:?}", s.trashed());
+    let kept = std::fs::read_to_string(s.outside("d/a.txt")).unwrap();
+    assert_eq!(kept, "v0");
 }
 
 /// No file is found, but none of them is expected either.
@@ -412,12 +506,10 @@ async fn the_start_does_not_wait_for_the_files_of_a_folder_replaced_by_a_link() 
     std::fs::remove_dir_all(s.local("d")).unwrap();
     s.link("d", "gone");
     s.run().await;
-    s.add_file(&s.root_id, "new.txt", "v0");
-    let is_running = wait_until(T_SETTLED, || async { s.local("new.txt").exists() });
-    assert!(is_running.await);
+    s.settles(&[("d/a.txt", "v0")], &[("d.conflict", "gone")])
+        .await;
     s.stop().await;
     assert!(s.trashed().is_empty(), "{:?}", s.trashed());
-    assert_eq!(s.here().1, owned(&[("d", "gone")]));
 }
 
 /// The row of the former file still has the path, for the file to come back there.
@@ -441,22 +533,23 @@ async fn a_link_gives_its_name_to_a_new_file_named_as_one_trashed_on_drive() {
 #[tokio::test]
 async fn changes_made_on_drive_stop_at_a_link() {
     let (mut s, [a, _, b, _, c]) = moved_out_and_linked("skip").await;
-    s.run().await;
-    deletes_only_what_is_gone(&s).await;
     s.change(&a, |file| file.trashed = true);
     s.change(&b, |file| file.trashed = true);
     let root_id = s.root_id.clone();
     s.change(&c, |file| file.parent_id = Some(root_id));
+    s.run().await;
     let files = owned(&[("c.txt", "v0")]);
     for is_restarted in [false, true] {
         if is_restarted {
             s.restart().await;
         }
         let settled = wait_until(T_SETTLED, || async {
-            s.here() == (files.clone(), owned(&LINKED)) && s.queued() == 0
+            s.here().0 == files && s.queued() == 0
         });
         assert!(settled.await, "{:?} {} left", s.here(), s.queued());
         assert_eq!(s.on_drive(), files);
+        let targets: Vec<_> = s.here().1.into_iter().map(|(_, target)| target).collect();
+        assert_eq!(targets, ["a.txt", "d"]);
     }
     s.stop().await;
     for path in ["a.txt", "d/b.txt", "d/sub/c.txt"] {
@@ -509,6 +602,9 @@ async fn what_a_link_leads_to_is_not_sent_once_the_file_it_replaced_is_deleted()
     assert!(queued);
     s.link("a.txt", "a.txt");
     s.cli("resume");
+    s.settles(&[], &[("a.txt", "a.txt")]).await;
+    std::fs::write(s.outside("a.txt"), "private again").unwrap();
+    tokio::time::sleep(SETTLE).await;
     s.settles(&[], &[("a.txt", "a.txt")]).await;
     s.stop().await;
     assert_eq!(s.trashed(), ["a.txt"]);

@@ -100,9 +100,13 @@ file or a folder at its path:
   whatever it leads to. Its target is not touched. `air-drive status` lists it as a
   conflict until you delete one of the two.
 - **It is not a deletion.** A synced file or folder that you replace by a link while
-  the daemon is stopped stays on Drive. The link stays too, until something new of
-  Drive goes in its place: a new version of the file, or anything put in the folder,
-  which is then downloaded again as a whole.
+  the daemon is stopped stays on Drive. At the next start it is downloaded again, a
+  folder with all that Drive has in it, and the link is kept beside it as above. A
+  local change that was not uploaded yet is not on Drive, and is not brought back.
+
+While the daemon runs, removing a file or a folder and then creating a link in its
+place deletes it on Drive, as removing it alone does. A link that replaces a file at
+once (`ln -sf`) is left as it is until the next start, or the next version of the file.
 
 Recording the link itself (a `preserve` mode) is not yet supported; Drive has no
 native symlink type ([issue #2](https://github.com/Toilal/air-drive/issues/2)).

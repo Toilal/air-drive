@@ -14,7 +14,7 @@ use crate::state::ops::{self, Operation};
 use crate::state::{Db, unix_now};
 use crate::watch::classify_local;
 
-use super::conflict;
+use super::{conflict, shortcut};
 
 /// The paths of the symlinks on the way to `path`, itself included, from the top.
 fn on_the_way<'a>(local_root: &'a Path, path: &'a str) -> impl Iterator<Item = &'a str> {
@@ -36,12 +36,16 @@ pub fn find<'a>(local_root: &'a Path, path: &'a str, symlinks: SymlinkPolicy) ->
         .find(|link| classify_local(&local_root.join(link), local_root, symlinks).is_none())
 }
 
+/// Whether a folder above `path` is a symlink that is not followed.
+pub fn is_below(local_root: &Path, path: &str, symlinks: SymlinkPolicy) -> bool {
+    find(local_root, path, symlinks).is_some_and(|link| link != path)
+}
+
 /// Rename the link that [`find`] tells of, for something of Drive to be put at `path`. The
 /// caller holds the rows still.
 ///
-/// The files synced in a folder that the link took the place of are not on disk: they are
-/// queued for download, or the next start-up scan would delete them on Drive. That folder is
-/// created again when it is the one `path` is in.
+/// When `path` is below the link, a folder takes the place of the link. What was synced there is
+/// [to be downloaded](download_again).
 pub async fn move_aside(
     db: &Db,
     mapping_id: MappingId,
@@ -52,8 +56,9 @@ pub async fn move_aside(
     let Some(link) = find(local_root, path, symlinks) else {
         return Ok(());
     };
+    let below = format!("{link}/");
+    download_again(db, mapping_id, |path| path.starts_with(&below)).await?;
     let row = items::get_by_relative_path(db.connection(), mapping_id, link).await?;
-    download_below(db, mapping_id, link).await?;
     let (at, keeper) = (local_root.join(link), row.map(|row| row.id));
     conflict::move_aside(db, mapping_id, local_root, &at, keeper).await?;
     if link != path {
@@ -62,42 +67,67 @@ pub async fn move_aside(
     Ok(())
 }
 
-/// Queue the download of what was synced below `folder`, as for items that are new on Drive.
-pub async fn download_below(db: &Db, mapping_id: MappingId, folder: &str) -> Result<()> {
+/// Take the items at the paths `is_replaced` tells of for what they are once a link has taken
+/// their place: not on disk. Those of Drive are queued to be written there again, as if they
+/// were new, and the others are forgotten.
+///
+/// Until then, no deletion found at their path is theirs. An item that is being deleted, or whose
+/// folder is, stays so.
+pub async fn download_again(
+    db: &Db,
+    mapping_id: MappingId,
+    is_replaced: impl Fn(&str) -> bool,
+) -> Result<()> {
     let conn = db.connection();
-    let below = format!("{folder}/");
-    for item in items::list_for_mapping(conn, mapping_id).await? {
-        let is_synced = item.relative_path.starts_with(&below)
-            && item.trashed_at.is_none()
-            && item.state != ItemState::Skipped
-            && !item.is_import_pending()
-            && !ops::is_queued(conn, item.id, Operation::DeleteRemote).await?;
-        if is_synced {
-            download(db, &item).await?;
+    let rows = items::list_for_mapping(conn, mapping_id).await?;
+    if !rows.iter().any(|row| is_replaced(&row.relative_path)) {
+        return Ok(());
+    }
+    let mut deleted: Vec<String> = Vec::new();
+    for item in rows {
+        let path = &item.relative_path;
+        if ops::is_queued(conn, item.id, Operation::DeleteRemote).await? {
+            deleted.push(format!("{path}/"));
+            continue;
+        }
+        if !is_replaced(path)
+            || item.trashed_at.is_some()
+            || deleted.iter().any(|folder| path.starts_with(folder))
+            || ops::is_local_delete_pending(conn, mapping_id, path).await?
+        {
+            continue;
+        }
+        let Some(remote_id) = &item.remote_id else {
+            items::delete(conn, item.id).await?;
+            continue;
+        };
+        let (op, payload) = match (item.kind, &item.md5) {
+            (ItemKind::Dir, _) => (Operation::CreateDirLocal, None),
+            (ItemKind::File, Some(md5)) if item.state != ItemState::Skipped => {
+                let payload = ops::DownloadPayload {
+                    remote_id: remote_id.clone(),
+                    size: item.size.unwrap_or(0),
+                    md5: md5.clone(),
+                };
+                (Operation::Download, Some(ops::encode_payload(&payload)))
+            }
+            (ItemKind::File, _) => {
+                let Some(mime) = shortcut::mime_of(path) else {
+                    continue;
+                };
+                let content = shortcut::content(mime, remote_id);
+                let payload = ops::encode_payload(&ops::ShortcutPayload { content });
+                (Operation::WriteShortcut, Some(payload))
+            }
+        };
+        if !ops::is_queued(conn, item.id, op).await? {
+            ops::enqueue(conn, item.id, op, payload.as_deref(), unix_now()).await?;
+        }
+        if item.state != ItemState::Skipped {
+            items::set_state(conn, item.id, ItemState::PendingLocal).await?;
         }
     }
     Ok(())
-}
-
-/// Queue the download of `item`, which is synced and not on disk.
-pub async fn download(db: &Db, item: &items::SyncItem) -> Result<()> {
-    let conn = db.connection();
-    let (op, payload) = match (item.kind, &item.remote_id, &item.md5) {
-        (ItemKind::Dir, Some(_), _) => (Operation::CreateDirLocal, None),
-        (ItemKind::File, Some(id), Some(md5)) => {
-            let payload = ops::encode_payload(&ops::DownloadPayload {
-                remote_id: id.clone(),
-                size: item.size.unwrap_or(0),
-                md5: md5.clone(),
-            });
-            (Operation::Download, Some(payload))
-        }
-        _ => return Ok(()),
-    };
-    if !ops::is_queued(conn, item.id, op).await? {
-        ops::enqueue(conn, item.id, op, payload.as_deref(), unix_now()).await?;
-    }
-    items::set_state(conn, item.id, ItemState::PendingLocal).await
 }
 
 #[cfg(all(test, unix))]

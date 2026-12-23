@@ -551,8 +551,10 @@ their files for deleted. The pass:
    warning in the log.
    A [link that is not followed](#links-in-the-place-of-synced-items) at the path of a
    folder of Drive is set aside too, and so is one above it.
-3. Writes a local shortcut + `skipped` row for each native Google Doc. The writing is
-   queued (`write_shortcut`) when a link is at its path.
+   A [link that is not followed](#links-in-the-place-of-synced-items) at the path of a
+   folder of Drive is set aside too, and so is one above it.
+3. Writes a local shortcut + `skipped` row for each native Google Doc. When a link is at its
+   path, only the row is recorded, and the start-up scan queues the writing (`write_shortcut`).
 4. Classifies every leaf as `local-only`, `remote-only`, or `both`, dropping any
    whose **name** matches a `[watch].ignore_patterns` glob — the same filter the
    continuous watcher applies, so a pattern means the same thing during bootstrap
@@ -688,20 +690,27 @@ the version of Drive, and nothing is read, written or deleted through the link.
 - **Something of Drive is to be put there**: the link is renamed as the local version of a
   [conflict](#conflicts) first (`links::move_aside`), and is not uploaded. This holds for
   `download`, `create_dir_local`, `write_shortcut`, and for the destination of a
-  `rename_local`. When the link was in the place of a synced folder, what was synced in it is
-  not on disk: the rows are set back to `pending_local` and their `download` or
-  `create_dir_local` is queued before the link is renamed, so that the next start-up scan does
-  not take them for deleted. The first sync queues the `download` of a file whose path has a
-  link.
+  `rename_local`, whose folder is created again when a link has replaced it.
 - **The start-up scan** queues no deletion for a row that has such a link at its path or above.
-  The row stays as it is, and so does the link.
-- **An `upload`** queued before the link took the place of the file sends nothing.
+  What the row stands for is not on disk any more, so it is written again
+  (`links::download_again`): its `download`, `create_dir_local` or `write_shortcut` is queued,
+  and the row set back to `pending_local`, which is that of an item still to be written. The
+  link can then be removed, or renamed, without it being a deletion. The same is done for what
+  was synced in a folder when the link in its place is set aside. Left out: an item in the
+  trash of Drive, one whose deletion, or that of a folder above it, is queued on either side,
+  and one with an ignored name. A row that Drive has nothing for is dropped. The type of a
+  Google Doc is told by the extension of its shortcut.
+- **An event of the watcher** below the link is about what the link leads to, and is dropped. A
+  move from there is a creation, and a move to there a deletion.
+- **An `upload`** queued before the link took the place of the file sends nothing, and neither
+  do the uploads of the first sync.
 - **A `delete_local`** leaves the link, and settles the rows.
-- **A `rename_local`** of the item itself renames the link. For an item below the link, only the
-  rows move, and the item is downloaded at its new path unless that one is below a link too.
+- **A `rename_local`** of an item that has a link at its path or above leaves the link: only the
+  rows move, and the item is downloaded at its new path.
 
-A link that replaces a synced item while the daemon runs is preceded by the deletion of that
-item, which is sent to Drive like any other.
+While the daemon runs, a link that comes after the deletion of an item changes nothing to that
+deletion, which is sent to Drive like any other. One that replaces a file at once (`ln -sf`) is no
+deletion: the row stays `synced`, up to the next version of the file or the next start.
 
 ## Failure handling and back-off
 

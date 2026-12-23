@@ -89,6 +89,12 @@ async fn make_way(
     if is_folder(to).await? || (is_folder(from).await? && !is_link(local_root, to, symlinks)?) {
         return Ok(());
     }
+    if is_link(local_root, to, symlinks)? {
+        let path = conflict::strip_root(to, local_root)?;
+        let below = format!("{path}/");
+        let is_replaced = |at: &str| at == path || at.starts_with(&below);
+        links::download_again(db, mapping_id, is_replaced).await?;
+    }
     let moved = row_at(db, mapping_id, local_root, from).await?;
     // A name that changes its case only, where the case does not tell two files apart.
     if is_same_file(from, to).await? && row_at(db, mapping_id, local_root, to).await?.is_none() {

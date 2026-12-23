@@ -43,6 +43,7 @@ pub async fn apply_local(
     match event {
         WatchEvent::Created(p) | WatchEvent::Modified(p) => {
             if links::find(local_root, &strip_root(&p, local_root)?, symlinks).is_some() {
+                // The watcher also reports what changes in the folder a link leads to.
                 return Ok(());
             }
             if p.is_dir() {
@@ -73,6 +74,9 @@ pub async fn apply_local(
 
         WatchEvent::Deleted(p) => {
             let rel = strip_root(&p, local_root)?;
+            if links::is_below(local_root, &rel, symlinks) {
+                return Ok(());
+            }
             let item = items::get_by_relative_path(db.connection(), mapping_id, &rel).await?;
             // A move out of the tree is reported about a second late: the path may
             // hold a new item by now, whose own event the debouncer may have merged
@@ -105,7 +109,9 @@ pub async fn apply_local(
                     // a folder above it: its rows are not settled yet.
                     return Ok(());
                 }
-                if item.is_import_pending() {
+                if item.is_import_pending()
+                    || ops::is_queued(db.connection(), item.id, Operation::WriteShortcut).await?
+                {
                     // What was removed is something else, which was at this path before.
                     return Ok(());
                 }
@@ -138,6 +144,17 @@ pub async fn apply_local(
         WatchEvent::Renamed { from, to } => {
             let from_rel = strip_root(&from, local_root)?;
             let to_rel = strip_root(&to, local_root)?;
+            let event = match (
+                links::is_below(local_root, &from_rel, symlinks),
+                links::is_below(local_root, &to_rel, symlinks),
+            ) {
+                (false, false) => None,
+                (true, _) => Some(WatchEvent::Created(to.clone())),
+                (false, true) => Some(WatchEvent::Deleted(from.clone())),
+            };
+            if let Some(event) = event {
+                return Box::pin(apply_local(event, db, mapping_id, local_root, symlinks)).await;
+            }
             let item = items::get_by_relative_path(db.connection(), mapping_id, &from_rel).await?;
             match item {
                 Some(item)
@@ -972,12 +989,7 @@ async fn enqueue_local_rename(
 
 /// Enqueue a [`Operation::WriteShortcut`] for a native Google Doc, rendering the
 /// pointer body into the op payload so the dispatcher only has to write bytes.
-pub(super) async fn enqueue_write_shortcut(
-    db: &Db,
-    item_id: ItemId,
-    mime: &str,
-    id: &str,
-) -> Result<()> {
+async fn enqueue_write_shortcut(db: &Db, item_id: ItemId, mime: &str, id: &str) -> Result<()> {
     ops::enqueue(
         db.connection(),
         item_id,
@@ -1162,6 +1174,77 @@ mod tests {
         .await;
         let counts = ops::count_by_op(db.connection()).await.unwrap();
         assert_eq!(counts.get(&Operation::DeleteRemote), Some(&1));
+    }
+
+    /// The daemon was stopped when the links took the place of `a.txt`, `doc.gdoc` and `d`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_event_about_a_link_or_what_it_leads_to_is_not_about_the_item_it_replaced() {
+        use std::os::unix::fs::symlink;
+        let (tmp, db, mapping_id) = setup().await;
+        let conn = db.connection();
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("private.txt"), "private").unwrap();
+        for path in ["a.txt", "d/b.txt", "d/private.txt"] {
+            insert_synced(&db, mapping_id, path, ItemKind::File).await;
+        }
+        insert_synced(&db, mapping_id, "d", ItemKind::Dir).await;
+        let doc = insert_synced(&db, mapping_id, "doc.gdoc", ItemKind::File).await;
+        items::set_state(conn, doc, ItemState::Skipped)
+            .await
+            .unwrap();
+        for link in ["a.txt", "doc.gdoc", "d"] {
+            symlink(&outside, root.join(link)).unwrap();
+        }
+        crate::reconcile::startup_local_scan(&db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+            .await
+            .unwrap();
+        let queued = ops::all(conn).await.unwrap();
+        assert_eq!(queued.len(), 5, "{queued:?}");
+
+        let (below, aside) = (root.join("d/b.txt"), root.join("aside.txt"));
+        std::fs::write(&aside, "mine").unwrap();
+        let through = root.join("d/private.txt");
+        for event in [
+            WatchEvent::Modified(through.clone()),
+            WatchEvent::Created(root.join("d/new.txt")),
+            WatchEvent::Deleted(below.clone()),
+            WatchEvent::Deleted(through),
+        ] {
+            local_event(event, &db, mapping_id, &root).await;
+        }
+        for link in ["a.txt", "doc.gdoc", "d"] {
+            std::fs::remove_file(root.join(link)).unwrap();
+            local_event(WatchEvent::Deleted(root.join(link)), &db, mapping_id, &root).await;
+        }
+        symlink(&outside, root.join("d")).unwrap();
+        insert_synced(&db, mapping_id, "d/synced.txt", ItemKind::File).await;
+        let event = WatchEvent::Deleted(root.join("d/synced.txt"));
+        local_event(event, &db, mapping_id, &root).await;
+        assert_eq!(ops::all(conn).await.unwrap(), queued);
+
+        let (from, to) = (below, aside);
+        local_event(WatchEvent::Renamed { from, to }, &db, mapping_id, &root).await;
+        let row = async |path| {
+            items::get_by_relative_path(conn, mapping_id, path)
+                .await
+                .unwrap()
+        };
+        assert!(row("d/b.txt").await.is_some());
+        let created = row("aside.txt").await.unwrap();
+        assert_eq!(created.remote_id, None);
+        assert!(
+            ops::is_queued(conn, created.id, Operation::Upload)
+                .await
+                .unwrap()
+        );
+        let (from, to) = (root.join("aside.txt"), root.join("d/aside.txt"));
+        std::fs::remove_file(&from).unwrap();
+        local_event(WatchEvent::Renamed { from, to }, &db, mapping_id, &root).await;
+        assert!(row("d/aside.txt").await.is_none());
+        assert!(row("aside.txt").await.is_none());
     }
 
     /// The debouncer may merge the creation into the late deletion, so the file
