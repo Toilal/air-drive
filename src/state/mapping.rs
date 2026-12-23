@@ -87,7 +87,7 @@ pub async fn replace(
 
 /// Forget how far the sync of `mapping_id` went, so that the next start makes a first
 /// sync: the change cursor, the rows with their operations and conflicts, and the block
-/// set when the Drive folder was removed.
+/// set when the Drive folder was removed or the synced files were missing.
 pub fn reset_sync_state(c: &rusqlite::Connection, mapping_id: MappingId) -> rusqlite::Result<()> {
     c.execute(
         "DELETE FROM drive_change_cursor WHERE mapping_id = ?1",
@@ -100,7 +100,7 @@ pub fn reset_sync_state(c: &rusqlite::Connection, mapping_id: MappingId) -> rusq
     )?;
     c.execute(
         "UPDATE state_meta SET blocked_kind = NULL, blocked_message = NULL, blocked_at = NULL
-         WHERE id = 1 AND blocked_kind = 'remote'",
+         WHERE id = 1 AND blocked_kind IN ('remote', 'mapping')",
         [],
     )?;
     Ok(())
@@ -321,6 +321,14 @@ mod tests {
             .unwrap();
         assert_eq!(left().await, 0);
         assert_eq!(get_single(conn).await.unwrap().unwrap().local_path, "/new");
+
+        meta::set_blocked(conn, BlockedKind::Mapping, "missing", 1)
+            .await
+            .unwrap();
+        replace(conn, account_id, "/other", "old-id", None, None, 3)
+            .await
+            .unwrap();
+        assert_eq!(left().await, 0);
 
         meta::set_blocked(conn, BlockedKind::Auth, "link again", 1)
             .await

@@ -684,12 +684,13 @@ would take every file for deleted. So before the daemon asks Drive anything, `st
 stops at the first one it finds. When there is none, the disk is taken for missing, whatever
 else the folder holds: a stray file at the mount point tells nothing.
 
-Not looked for: a file whose deletion, or that of a folder above it, is queued on either side,
-one from Drive that was never written here, and one with an ignored name. Folders and native
-Google Docs are not either, as the start-up scan keeps their rows when they are deleted while
-the daemon is stopped. The local version of a file in [conflict](#conflicts), set aside, stands
-for that file, and so does what is at the path of a rename queued by a version whose rows had
-not followed (see [Startup catch-up](#startup-catch-up)).
+A file whose creation on Drive was under way is looked for too, since the scan would delete it
+there. Not looked for: a file whose deletion, or that of a folder above it, is queued on
+either side, one from Drive that was never written here, and one with an ignored name. Folders
+and native Google Docs are not either, as the start-up scan keeps their rows when they are
+deleted while the daemon is stopped. The local version of a file in [conflict](#conflicts),
+set aside, stands for that file, and so does what is at the path of a rename queued by a
+version whose rows had not followed (see [Startup catch-up](#startup-catch-up)).
 
 - In a terminal, the user is asked. On yes, the start goes on and the scan queues the
   deletions.

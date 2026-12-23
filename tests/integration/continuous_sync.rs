@@ -3426,7 +3426,11 @@ impl Synced {
 
     /// A daemon that got no answer to the creation of `a.txt`, now paused.
     async fn paused_after_a_creation_without_an_answer() -> Self {
-        let s = Self::start(&[]).await;
+        Self::paused_after_a_creation_without_an_answer_beside(&[]).await
+    }
+
+    async fn paused_after_a_creation_without_an_answer_beside(synced: &[&str]) -> Self {
+        let s = Self::start(synced).await;
         s.wait_first_poll().await;
         s.creations(|c| c.answer_lost = true);
         s.write("a.txt", b"v0");
@@ -3591,14 +3595,14 @@ async fn us2_23_file_deleted_after_a_creation_without_an_answer_leaves_drive() {
 
 #[tokio::test]
 async fn us2_23_file_deleted_while_stopped_after_a_creation_without_an_answer_leaves_drive() {
-    let mut s = Synced::paused_after_a_creation_without_an_answer().await;
+    let mut s = Synced::paused_after_a_creation_without_an_answer_beside(&["kept.txt"]).await;
     s.stop().await;
     std::fs::remove_file(s.local("a.txt")).unwrap();
     s.uploads += 1;
     s.run().await;
     s.cli("resume");
     s.nothing_waits().await;
-    s.converges(&[]).await;
+    s.converges(&[("kept.txt", "kept.txt", V0)]).await;
 }
 
 #[tokio::test]

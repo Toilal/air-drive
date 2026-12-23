@@ -568,8 +568,8 @@ async fn deletion_is_to_queue(
 }
 
 /// The files the synced folder has to hold when it holds none of them: those that were
-/// synced, and whose deletion, or that of a folder above it, is queued on neither side. Empty
-/// as soon as one of them is found. The local version of a file in conflict, set aside, stands
+/// synced, or that Drive may have got, and whose deletion, or that of a folder above it, is
+/// queued on neither side. Empty as soon as one of them is found. The local version of a file in conflict, set aside, stands
 /// for it. The rows can still be at their former path when a rename was queued by an earlier
 /// version (see [`resume_local_renames`]): the new one is looked at too.
 ///
@@ -599,7 +599,9 @@ pub async fn missing_files(
     }
     let mut missing = Vec::new();
     for item in rows {
-        if item.kind != ItemKind::File || item.remote_id.is_none() {
+        if item.kind != ItemKind::File
+            || (item.remote_id.is_none() && ops::creation_of(conn, item.id).await?.is_none())
+        {
             continue;
         }
         let mut paths = set_aside.remove(&item.id.0).unwrap_or_default();
@@ -1095,6 +1097,38 @@ mod tests {
         assert!(!missing().await.is_empty());
         std::fs::write(root.join("d/b.txt"), "b").unwrap();
         assert!(missing().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_file_drive_may_have_got_is_expected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+            .await
+            .unwrap();
+        record_synced_item(&db, mapping_id, "a.txt", None, 1, "m".into())
+            .await
+            .unwrap();
+        let item = items::get_by_relative_path(conn, mapping_id, "a.txt").await;
+        let id = item.unwrap().unwrap().id;
+        let op = ops::enqueue(conn, id, Operation::Upload, None, 1)
+            .await
+            .unwrap();
+        let missing = async || {
+            missing_files(&db, mapping_id, tmp.path(), &[])
+                .await
+                .unwrap()
+        };
+        assert!(missing().await.is_empty(), "never sent");
+
+        let creation = ops::Creation {
+            id: "new".to_owned(),
+            path: "a.txt".to_owned(),
+        };
+        ops::record_creation(conn, op, &creation).await.unwrap();
+        assert_eq!(missing().await, ["a.txt"]);
     }
 
     /// The queue as an earlier version left it, see [`resume_local_renames`].

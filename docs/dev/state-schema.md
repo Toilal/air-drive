@@ -54,7 +54,7 @@ The linked Google Drive account.
 
 One local↔remote folder pair. When `air-drive map` changes the account or either folder, the
 transaction that writes the row also empties `drive_change_cursor`, `sync_item`,
-`pending_operation` and `conflict_record`, and lifts the `remote` block of `state_meta`.
+`pending_operation` and `conflict_record`, and lifts the `remote` or `mapping` block of `state_meta`.
 
 | Column               | Type    | Notes                                                |
 | -------------------- | ------- | ---------------------------------------------------- |
