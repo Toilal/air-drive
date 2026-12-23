@@ -328,6 +328,7 @@ pub async fn initial(
         db,
         mapping_id,
         local_root,
+        symlinks,
         folders: &remote_folder_ids,
     };
     first_uploads.run(uploads).await?;
