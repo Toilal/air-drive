@@ -52,7 +52,7 @@ struct Scan {
 
 impl Scan {
     /// A daemon that starts on the files `d/<n>.txt`, in sync but for the first one, edited
-    /// while it was stopped, and on a few new ones, one of them in `d`.
+    /// while it was stopped, and the second one, deleted, and on a few new ones, one of them in `d`.
     ///
     /// The new ones out of `d` are only there for [`Moment::Listed`]: without them, the scan ends
     /// at once, and what it queued by mistake runs before a late event is applied.
@@ -103,6 +103,7 @@ impl Scan {
         std::fs::write(fx.local_dir.join("d/created-offline.txt"), "offline").unwrap();
         if synced > 0 {
             std::fs::write(fx.local_dir.join("d/0.txt"), "edited offline").unwrap();
+            std::fs::remove_file(fx.local_dir.join("d/1.txt")).unwrap();
         }
         if moment == Moment::Listed {
             for name in [FIRST, LAST] {
@@ -296,13 +297,13 @@ impl Scan {
         }
     }
 
-    /// One synced file in five is renamed, the others are deleted.
+    /// One synced file in five is renamed, the others are deleted, but the one that already is.
     fn delete_and_rename(&self, count: usize) {
         for n in 0..count {
             let path = self.local(&format!("d/{n}.txt"));
             if n % 5 == 0 {
                 std::fs::rename(path, self.local(&format!("d/renamed-{n}.txt"))).unwrap();
-            } else {
+            } else if n != 1 {
                 std::fs::remove_file(path).unwrap();
             }
         }
@@ -370,6 +371,6 @@ async fn a_folder_renamed_during_the_scan_is_so_on_drive() {
     for moment in MOMENTS {
         let scan = Scan::held_at(moment, FEW, Sending::Live).await;
         std::fs::rename(scan.local("d"), scan.local("moved")).unwrap();
-        scan.sends_all(1 + FEW).await;
+        scan.sends_all(FEW).await;
     }
 }

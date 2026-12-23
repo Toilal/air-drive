@@ -823,8 +823,11 @@ both sides:
   to them. No operation runs before: the scan can take a renamed file for one deleted and
   another created, and the event, which tells that it is the same one, then cancels its
   deletion.
-  A file or a folder that left its path since it was listed cannot be compared: it is looked for
-  where the renames took it, and what a folder holds is then queued like that of a new one.
+  The scan may have missed any part of what was renamed meanwhile, and the event does not tell
+  what had changed in it before. Once the events are applied, all that was renamed is compared
+  with its rows, where it is now (`reconcile::compare_renamed`), which reads its files again.
+  What is renamed once more during that comparison is compared once more. Events that keep
+  coming are waited for up to 5 seconds in all.
 
 ## Safety net
 
