@@ -248,6 +248,25 @@ async fn the_alias_of_my_drive_is_the_same_folder_as_its_real_id() {
 }
 
 #[tokio::test]
+async fn another_account_starts_the_sync_over_with_the_same_folders() {
+    let s = Synced::new().await;
+    let before = s.state();
+    s.succeeds(&["link"]);
+    assert_eq!(s.map(&s.local(), &s.root_id), 0);
+    assert_eq!(s.state(), before, "the same account was linked again");
+
+    s.mock.set_user_email("bob@example.com");
+    s.succeeds(&["link"]);
+    assert_eq!(s.map(&s.local(), &s.root_id), 0);
+    assert_eq!(s.state(), (before.0, before.1, [0, 0, 0]));
+
+    s.succeeds(&["start"]);
+    let started = s.state();
+    assert_eq!(s.map(&s.local(), &s.root_id), 0);
+    assert_eq!(s.state(), started);
+}
+
+#[tokio::test]
 async fn a_change_is_refused_while_the_daemon_runs() {
     let mut s = Synced::new().await;
     let former = s.local();

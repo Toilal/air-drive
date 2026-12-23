@@ -489,8 +489,9 @@ The one-shot initial pass lives in `reconcile/mod.rs` and runs automatically on
 the first `start` of a mapping, i.e. when the Drive change cursor is empty (on an
 interactive terminal the daemon confirms first; see
 [CLI reference](../user/cli.md#start)). `air-drive map` empties the cursor when it changes
-either folder, with everything that describes the former ones (`mapping::reset_sync_state`):
-rows of another folder would have the start-up scan take their files for deleted. The pass:
+the account or either folder, with everything that describes the former ones
+(`mapping::reset_sync_state`): rows of another folder would have the start-up scan take
+their files for deleted. The pass:
 
 1. Walks the local tree and the remote tree once.
 2. Reconciles directories on both sides (so empty folders propagate and every

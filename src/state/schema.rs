@@ -13,7 +13,7 @@
 //! `specs/001-minimal-sync-daemon/data-model.md`.
 
 /// Latest schema version this binary knows how to apply.
-pub const LATEST_VERSION: i64 = 8;
+pub const LATEST_VERSION: i64 = 9;
 
 /// Unconditional bootstrap: ensures `schema_version` exists so the migration runner can
 /// always read it. Idempotent.
@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS schema_version (
 /// migrations only carry the **schema additions** of their version.
 pub const MIGRATIONS: &[&str] = &[
     V1_SCHEMA, V2_SCHEMA, V3_SCHEMA, V4_SCHEMA, V5_SCHEMA, V6_SCHEMA, V7_SCHEMA, V8_SCHEMA,
+    V9_SCHEMA,
 ];
 
 // `LATEST_VERSION` must equal the number of migrations: the runner derives each
@@ -223,6 +224,15 @@ WHERE kind = 'dir'
   AND state IN ('pending_local', 'pending_remote')
   AND remote_id IS NOT NULL
   AND id NOT IN (SELECT sync_item_id FROM pending_operation);
+"#;
+
+/// v9 — `folder_mapping.account_email`, the account the folders were mapped with. The
+/// `account` row is updated in place when another account is linked, so its id does not
+/// tell one from the other.
+const V9_SCHEMA: &str = r#"
+ALTER TABLE folder_mapping ADD COLUMN account_email TEXT;
+UPDATE folder_mapping
+SET account_email = (SELECT email FROM account WHERE account.id = folder_mapping.account_id);
 "#;
 
 /// v3 — persist the original `<remote-folder>` CLI spec on the mapping row.

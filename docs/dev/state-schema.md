@@ -16,7 +16,7 @@ sibling `src/state/*.rs` files.
 - `MIGRATIONS` is a **forward-only** ladder: `MIGRATIONS[i]` moves the DB from
   version `i` to `i + 1`. Each migration carries only the schema additions of
   its version.
-- The current `LATEST_VERSION` is **7**.
+- The current `LATEST_VERSION` is **9**.
 
 | Version | Adds                                                                                  |
 | ------- | ------------------------------------------------------------------------------------- |
@@ -28,6 +28,7 @@ sibling `src/state/*.rs` files.
 | v6      | Extends `state_meta.blocked_kind` with the recoverable `transient` kind (Drive briefly unreachable; cleared on the next successful Drive call, vs the terminal `auth`/`remote`/`mapping` kinds). SQLite can't alter a CHECK in place, so the singleton table is rebuilt with the widened set and its one row copied across. |
 | v7      | Data-only repair, no schema change. Promotes to `synced` every `pending_local` / `pending_remote` `sync_item` that is linked to Drive (`remote_id` set), has been transferred (`last_synced_at > 0`) and has no queued `pending_operation`. Rows created by continuous sync used to stay `pending_local` after a successful upload/download, so the shell overlay showed them as syncing forever. |
 | v8      | Data-only repair, no schema change. Promotes to `synced` every `pending_local` / `pending_remote` **folder** row (`kind = 'dir'`) linked to Drive with no queued `pending_operation`. Folders created locally stayed `pending_local` once created on Drive; v7 skipped them because folders keep `last_synced_at = 0`. |
+| v9      | `folder_mapping.account_email` — the account the folders were mapped with, filled with the linked one. The `account` row is updated in place when another account is linked, so `account_id` does not tell that it changed. |
 
 To add a schema change: append a new `Vn_SCHEMA` constant, push it onto
 `MIGRATIONS`, and bump `LATEST_VERSION`. Never edit a shipped migration in place.
@@ -64,6 +65,7 @@ transaction that writes the row also empties `drive_change_cursor`, `sync_item`,
 | `remote_folder_name` | TEXT    | Display name (nullable).                             |
 | `created_at`         | INTEGER | Unix epoch.                                          |
 | `remote_folder_spec` | TEXT    | (v3) Original CLI spec, for re-resolution/recreation. |
+| `account_email`      | TEXT    | (v9) Email of the account when the folders were mapped. |
 
 ### `sync_item`
 

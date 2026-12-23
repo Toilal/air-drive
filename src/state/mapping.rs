@@ -20,6 +20,8 @@ pub struct FolderMapping {
     pub id: MappingId,
     /// Owning account.
     pub account_id: AccountId,
+    /// Email the owning account had when the folders were mapped; `None` when not known.
+    pub account_email: Option<String>,
     /// Canonicalised absolute path of the watched local folder.
     pub local_path: String,
     /// Drive file ID of the watched remote folder (immune to renames).
@@ -123,11 +125,12 @@ async fn write(
         let tx = c.transaction()?;
         tx.execute(
             "INSERT INTO folder_mapping
-                (id, account_id, local_path, remote_folder_id, remote_folder_name,
-                 remote_folder_spec, created_at)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+                (id, account_id, account_email, local_path, remote_folder_id,
+                 remote_folder_name, remote_folder_spec, created_at)
+             VALUES (1, ?1, (SELECT email FROM account WHERE id = ?1), ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET
                  account_id         = excluded.account_id,
+                 account_email      = excluded.account_email,
                  local_path         = excluded.local_path,
                  remote_folder_id   = excluded.remote_folder_id,
                  remote_folder_name = excluded.remote_folder_name,
@@ -175,19 +178,20 @@ pub async fn update_remote_folder_id(conn: &Connection, old_id: &str, new_id: &s
 pub async fn get_single(conn: &Connection) -> Result<Option<FolderMapping>> {
     conn.call(|c| {
         let res = c.query_row(
-            "SELECT id, account_id, local_path, remote_folder_id, remote_folder_name,
-                    remote_folder_spec, created_at
+            "SELECT id, account_id, account_email, local_path, remote_folder_id,
+                    remote_folder_name, remote_folder_spec, created_at
              FROM folder_mapping WHERE id = 1",
             [],
             |row| {
                 Ok(FolderMapping {
                     id: MappingId(row.get(0)?),
                     account_id: AccountId(row.get(1)?),
-                    local_path: row.get(2)?,
-                    remote_folder_id: row.get(3)?,
-                    remote_folder_name: row.get(4)?,
-                    remote_folder_spec: row.get(5)?,
-                    created_at: row.get(6)?,
+                    account_email: row.get(2)?,
+                    local_path: row.get(3)?,
+                    remote_folder_id: row.get(4)?,
+                    remote_folder_name: row.get(5)?,
+                    remote_folder_spec: row.get(6)?,
+                    created_at: row.get(7)?,
                 })
             },
         );
@@ -234,6 +238,7 @@ mod tests {
         assert_eq!(id, MappingId(1));
 
         let m = get_single(db.connection()).await.unwrap().unwrap();
+        assert_eq!(m.account_email.as_deref(), Some("alice@gmail.com"));
         assert_eq!(m.local_path, "/home/alice/Drive");
         assert_eq!(m.remote_folder_id, "remote-folder-1");
         assert_eq!(m.remote_folder_name.as_deref(), Some("My Drive / Sync"));

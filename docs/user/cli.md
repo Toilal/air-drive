@@ -53,8 +53,9 @@ air-drive map <LOCAL_PATH> <REMOTE_FOLDER>
 
 Run it again to change either folder. What was known of the sync of the former ones is
 then dropped, with the changes still waiting to be sent or received, and the next `start`
-makes a first sync: what is missing on either side is copied, and nothing is deleted. With
-the same two folders, the sync goes on from where it was.
+makes a first sync: what is missing on either side is copied, and nothing is deleted. The
+same goes for the same folders once another account is [linked](#link). Otherwise, with the
+same two folders, the sync goes on from where it was.
 
 The folders cannot be changed while the daemon runs: `map` then exits `6` and the mapping
 stays as it was. Run [`air-drive stop`](#stop) first.

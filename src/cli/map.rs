@@ -94,7 +94,10 @@ pub async fn run(
     };
     let changed = match mapping::get_single(db.connection()).await? {
         Some(former) => {
-            former.account_id != account.id
+            former
+                .account_email
+                .as_ref()
+                .is_some_and(|email| *email != account.email)
                 || former.local_path != local
                 || !is_same_remote(&http, &former, &remote_id).await?
         }
