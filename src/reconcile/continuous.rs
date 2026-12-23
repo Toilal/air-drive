@@ -21,7 +21,7 @@ use crate::config::SymlinkPolicy;
 use crate::daemon::in_flight::InFlightOps;
 use crate::drive::changes::{FileSnapshot, FolderRef, RemoteBatch, RemoteChange};
 use crate::error::{Error, Result};
-use crate::reconcile::{conflict, shortcut};
+use crate::reconcile::{conflict, links, shortcut};
 use crate::state::Db;
 use crate::state::cursor;
 use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem, SyncItem};
@@ -42,6 +42,9 @@ pub async fn apply_local(
 ) -> Result<()> {
     match event {
         WatchEvent::Created(p) | WatchEvent::Modified(p) => {
+            if links::find(local_root, &strip_root(&p, local_root)?, symlinks).is_some() {
+                return Ok(());
+            }
             if p.is_dir() {
                 let rel = strip_root(&p, local_root)?;
                 enqueue_local_dir(db, mapping_id, &rel).await?;
@@ -422,7 +425,7 @@ async fn waits_for_its_path(
         return Ok(true);
     };
     Ok(row.remote_id.is_some()
-        && (row.trashed_at.is_some() && !exists(&local_root.join(&path))
+        && (row.trashed_at.is_some() && !is_created_again(db, local_root, &row).await?
             || ops::is_queued(conn, row.id, Operation::DeleteLocal).await?
             || ops::is_queued(conn, row.id, Operation::RenameLocal).await?))
 }
@@ -462,7 +465,7 @@ pub async fn apply_remote(
         if let Some(item) = items::get_by_remote_id(db.connection(), &change.file_id).await? {
             if item.trashed_at.is_none() {
                 enqueue_local_delete(db, item.id, false).await?;
-            } else if !exists(&local_root.join(&item.relative_path)) {
+            } else if !is_created_again(db, local_root, &item).await? {
                 // The local copy went when the file was trashed. A file recreated
                 // there since keeps the row, on which it is uploaded.
                 items::delete(db.connection(), item.id).await?;
@@ -703,8 +706,11 @@ pub async fn apply_remote(
             //     through to the Download so the remote keeps the canonical name
             //     (Q2: remote keeps canonical).
             //   - otherwise → local untouched, a pure remote update → Download.
+            // What a symlink leads to is only looked at by the Download, which knows whether
+            // links are followed.
             let canonical_local = local_root.join(&item.relative_path);
             if canonical_local.is_file()
+                && !links::is_linked(local_root, &item.relative_path)
                 && let Some(last_synced_md5) = item.md5.as_deref()
             {
                 match crate::reconcile::fingerprint::compute_local(&canonical_local).await {
@@ -864,7 +870,7 @@ async fn release_tombstoned_path(
 ) -> Result<()> {
     if let Some(item) = items::get_by_relative_path(db.connection(), mapping_id, rel).await?
         && item.trashed_at.is_some()
-        && !exists(&local_root.join(rel))
+        && !is_created_again(db, local_root, &item).await?
     {
         items::delete(db.connection(), item.id).await?;
     }
@@ -907,6 +913,15 @@ async fn revive_tombstone(
         _ => ItemState::PendingLocal,
     };
     items::revive(conn, item.id, state).await
+}
+
+/// Whether a file that is to be uploaded was created where the one of a tombstone was. A symlink
+/// is one only when it is followed: its upload is then queued.
+async fn is_created_again(db: &Db, local_root: &Path, tombstone: &SyncItem) -> Result<bool> {
+    let path = &tombstone.relative_path;
+    Ok(exists(&local_root.join(path))
+        && (!links::is_linked(local_root, path)
+            || ops::is_queued(db.connection(), tombstone.id, Operation::Upload).await?))
 }
 
 /// Whether something is at `path`, a dangling symlink included.
@@ -957,7 +972,12 @@ async fn enqueue_local_rename(
 
 /// Enqueue a [`Operation::WriteShortcut`] for a native Google Doc, rendering the
 /// pointer body into the op payload so the dispatcher only has to write bytes.
-async fn enqueue_write_shortcut(db: &Db, item_id: ItemId, mime: &str, id: &str) -> Result<()> {
+pub(super) async fn enqueue_write_shortcut(
+    db: &Db,
+    item_id: ItemId,
+    mime: &str,
+    id: &str,
+) -> Result<()> {
     ops::enqueue(
         db.connection(),
         item_id,

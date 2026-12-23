@@ -36,7 +36,7 @@ use crate::drive::root::RemoteRoot;
 use crate::engine::staging::{FileState, Staged, is_there};
 use crate::engine::{Deleted, RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
-use crate::reconcile::{conflict, continuous, fingerprint};
+use crate::reconcile::{conflict, continuous, fingerprint, links};
 use crate::state::Db;
 use crate::state::clashes::{self, Settled};
 use crate::state::items;
@@ -521,7 +521,12 @@ async fn execute(
     match op.op {
         Operation::Upload => {
             let local = local_root.join(&item.relative_path);
-            if !local.is_file() {
+            let is_linked = links::find(local_root, &item.relative_path, symlinks).is_some();
+            if is_linked && item.remote_id.is_some() {
+                // The file is gone, and Drive keeps the version it has.
+                return Ok(());
+            }
+            if is_linked || !local.is_file() {
                 if item.trashed_at.is_some() {
                     return Ok(());
                 }
@@ -644,7 +649,16 @@ async fn execute(
         Operation::Download => {
             let dl: ops::DownloadPayload = ops::decode_payload(&op.payload)?;
             let version = engine.download(&dl.remote_id, local_root).await?;
-            place(db, batch_gate, local_root, op, &dl.remote_id, &version).await?;
+            place(
+                db,
+                batch_gate,
+                local_root,
+                symlinks,
+                op,
+                &dl.remote_id,
+                &version,
+            )
+            .await?;
         }
 
         Operation::DeleteRemote => {
@@ -740,7 +754,8 @@ async fn execute(
             // never a tombstone.
             let tombstone = ops::decode_payload::<ops::DeleteLocalPayload>(&op.payload)?.tombstone;
             let local = local_root.join(&item.relative_path);
-            if let Err(e) = remove_local(local, item.kind, local_deletes).await {
+            let is_linked = links::find(local_root, &item.relative_path, symlinks).is_some();
+            if !is_linked && let Err(e) = remove_local(local, item.kind, local_deletes).await {
                 if item.kind == items::ItemKind::Dir && local_deletes == LocalDeleteMode::Permanent
                 {
                     settle_erased_below(db, local_root, &item, tombstone).await?;
@@ -782,7 +797,7 @@ async fn execute(
         }
 
         Operation::CreateDirLocal => {
-            create_dir_local(db, batch_gate, local_root, op).await?;
+            create_dir_local(db, batch_gate, local_root, symlinks, op).await?;
         }
 
         Operation::WriteShortcut => {
@@ -791,6 +806,7 @@ async fn execute(
             // shortcut lives. The item keeps `state = skipped` so the local watcher
             // never tries to upload the pointer, and `status` surfaces it.
             let body = ops::decode_payload::<ops::ShortcutPayload>(&op.payload)?.content;
+            make_way(db, batch_gate, local_root, symlinks, op, &item).await?;
             let local = local_root.join(&item.relative_path);
             crate::reconcile::shortcut::write(&local, &body).await?;
         }
@@ -846,7 +862,7 @@ async fn execute(
                 return Ok(());
             }
             let is_settling = op.attempts < SETTLING_ATTEMPTS;
-            rename_on_disk(db, local_root, &item, &new_rel, is_settling).await?;
+            rename_on_disk(db, local_root, symlinks, &item, &new_rel, is_settling).await?;
             items::rename_subtree(
                 db.connection(),
                 item.mapping_id,
@@ -1121,6 +1137,7 @@ async fn create_dir_local(
     db: &Db,
     batch_gate: &Mutex<()>,
     local_root: &Path,
+    symlinks: SymlinkPolicy,
     op: &PendingOperation,
 ) -> Result<()> {
     once_rename_is_seen(db, local_root, item_of(db, op).await?).await?;
@@ -1129,8 +1146,10 @@ async fn create_dir_local(
     if item.trashed_at.is_some() {
         return Ok(());
     }
-    bring_back(db, local_root, item.mapping_id, &item.relative_path).await?;
-    let local = local_root.join(&item.relative_path);
+    let (mapping_id, path) = (item.mapping_id, &item.relative_path);
+    bring_back(db, local_root, mapping_id, path).await?;
+    links::move_aside(db, mapping_id, local_root, path, symlinks).await?;
+    let local = local_root.join(path);
     tokio::fs::create_dir_all(&local).await.map_err(Error::Io)?;
     items::set_state(db.connection(), item.id, items::ItemState::Synced).await
 }
@@ -1146,6 +1165,7 @@ async fn place(
     db: &Db,
     batch_gate: &Mutex<()>,
     local_root: &Path,
+    symlinks: SymlinkPolicy,
     op: &PendingOperation,
     remote_id: &str,
     version: &Staged,
@@ -1157,6 +1177,7 @@ async fn place(
         if item.trashed_at.is_some() {
             return Ok(());
         }
+        make_way(db, batch_gate, local_root, symlinks, op, &item).await?;
         let local = local_root.join(&item.relative_path);
         let is_gone = is_missing(db, local_root, &item).await?;
         let state = FileState::read(&local);
@@ -1214,6 +1235,28 @@ async fn place(
         "the file of sync_item {} keeps changing",
         op.sync_item_id.0
     )))
+}
+
+/// Have a link that is not followed give its name to `item`, about to be written: what it leads
+/// to is not compared with the version of Drive.
+async fn make_way(
+    db: &Db,
+    batch_gate: &Mutex<()>,
+    local_root: &Path,
+    symlinks: SymlinkPolicy,
+    op: &PendingOperation,
+    item: &items::SyncItem,
+) -> Result<()> {
+    let (mapping_id, path) = (item.mapping_id, &item.relative_path);
+    if links::find(local_root, path, symlinks).is_none() {
+        return Ok(());
+    }
+    let _moving = batch_gate.lock().await;
+    if item_of(db, op).await? != *item {
+        return Ok(());
+    }
+    bring_back(db, local_root, mapping_id, path).await?;
+    links::move_aside(db, mapping_id, local_root, path, symlinks).await
 }
 
 async fn item_of(db: &Db, op: &PendingOperation) -> Result<items::SyncItem> {
@@ -1297,9 +1340,13 @@ async fn is_folder_missing(
 ///
 /// A folder deleted locally comes back for what was moved into it on Drive. What is already
 /// at `new_rel` is kept (see [`moves`]).
+///
+/// What is below a link that is not followed is not the item: it stays, and the item is
+/// downloaded where it goes, unless it goes below a link too.
 async fn rename_on_disk(
     db: &Db,
     local_root: &Path,
+    symlinks: SymlinkPolicy,
     item: &items::SyncItem,
     new_rel: &str,
     is_settling: bool,
@@ -1329,7 +1376,29 @@ async fn rename_on_disk(
             }
         }
     }
-    let mut renamed = moves::rename(db, item.mapping_id, local_root, &old_local, &new_local).await;
+    let is_below_link =
+        |path: &str| links::find(local_root, path, symlinks).is_some_and(|link| link != path);
+    if is_below_link(&item.relative_path) {
+        if !is_below_link(new_rel) {
+            links::download_below(db, item.mapping_id, &item.relative_path).await?;
+            links::download(db, item).await?;
+        }
+        return Ok(());
+    }
+    if is_below_link(new_rel) {
+        links::move_aside(db, item.mapping_id, local_root, new_rel, symlinks).await?;
+    }
+    let rename = || {
+        moves::rename(
+            db,
+            item.mapping_id,
+            local_root,
+            &old_local,
+            &new_local,
+            symlinks,
+        )
+    };
+    let mut renamed = rename().await;
     if is_not_found(&renamed) && is_there(&old_local) {
         let was_deleted = bring_back(db, local_root, item.mapping_id, new_rel).await?;
         if is_settling
@@ -1344,7 +1413,7 @@ async fn rename_on_disk(
         if let Some(folder) = new_local.parent() {
             tokio::fs::create_dir_all(folder).await.map_err(Error::Io)?;
         }
-        renamed = moves::rename(db, item.mapping_id, local_root, &old_local, &new_local).await;
+        renamed = rename().await;
     }
     if !is_not_found(&renamed) {
         return renamed;
@@ -2372,6 +2441,7 @@ mod tests {
                 &self.q.db,
                 &self.gate,
                 self.root.path(),
+                SymlinkPolicy::Skip,
                 &op,
                 "a.txt",
                 &version,
@@ -2627,7 +2697,7 @@ mod tests {
         let new = new_folder(&r, "d/more").await;
         tokio::join!(
             async {
-                create_dir_local(&r.q.db, &r.gate, r.root.path(), &new)
+                create_dir_local(&r.q.db, &r.gate, r.root.path(), SymlinkPolicy::Skip, &new)
                     .await
                     .unwrap();
             },
@@ -2659,7 +2729,7 @@ mod tests {
             drop(held);
         };
         let (created, kept, ()) = tokio::join!(
-            create_dir_local(db, &r.gate, root, &new),
+            create_dir_local(db, &r.gate, root, SymlinkPolicy::Skip, &new),
             keep_for_downloads(db, &r.gate, root, &deletion),
             rename
         );
@@ -2744,7 +2814,15 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let renamed = rename_on_disk(&q.db, root.path(), &item, "f/b.txt", is_settling).await;
+        let renamed = rename_on_disk(
+            &q.db,
+            root.path(),
+            SymlinkPolicy::Skip,
+            &item,
+            "f/b.txt",
+            is_settling,
+        )
+        .await;
         let mut left = Vec::new();
         for folder in std::fs::read_dir(root.path()).unwrap() {
             for file in std::fs::read_dir(folder.unwrap().path()).unwrap() {
@@ -2803,7 +2881,7 @@ mod tests {
 
             let folder = items::get_by_relative_path(conn, q.mapping_id, "d").await;
             let folder = folder.unwrap().unwrap();
-            rename_on_disk(&q.db, root, &folder, "e", true)
+            rename_on_disk(&q.db, root, SymlinkPolicy::Skip, &folder, "e", true)
                 .await
                 .unwrap();
             items::rename_subtree(conn, q.mapping_id, "d", "e")

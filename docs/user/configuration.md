@@ -91,6 +91,19 @@ Note that following a **directory** symlink syncs its contents, but live edits
 *inside* a symlinked directory are picked up on the next start / safety-net pass
 rather than instantly — the inotify watcher does not descend through symlinks.
 
+A link that is **not followed** (any link with `skip`; with `follow`, one that is
+dangling or leads outside the watched root) is never synced, but Drive can have a
+file or a folder at its path:
+
+- **It gives its name to Drive.** When something of Drive is to be put where the
+  link is, the link is renamed to `<name>.conflict-<date>.<ext>` in the same folder,
+  whatever it leads to. Its target is not touched. `air-drive status` lists it as a
+  conflict until you delete one of the two.
+- **It is not a deletion.** A synced file or folder that you replace by a link while
+  the daemon is stopped stays on Drive. The link stays too, until something new of
+  Drive goes in its place: a new version of the file, or anything put in the folder,
+  which is then downloaded again as a whole.
+
 Recording the link itself (a `preserve` mode) is not yet supported; Drive has no
 native symlink type ([issue #2](https://github.com/Toilal/air-drive/issues/2)).
 

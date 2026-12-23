@@ -18,6 +18,7 @@ pub mod continuous;
 mod downloads;
 pub mod fingerprint;
 mod first_uploads;
+pub mod links;
 pub mod shortcut;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -169,9 +170,11 @@ pub async fn initial(
                 created.id
             }
         };
+        // The conflict of a link that is set aside is held by the row.
+        record_synced_dir(db, mapping_id, dir, &remote_id).await?;
+        links::move_aside(db, mapping_id, local_root, dir, symlinks).await?;
         // Remote-only dir: materialise it locally (idempotent if already present).
         tokio::fs::create_dir_all(local_root.join(dir)).await?;
-        record_synced_dir(db, mapping_id, dir, &remote_id).await?;
     }
 
     // 1. Native Google Docs (no md5, `vnd.google-apps.*`) → write a local
@@ -189,9 +192,14 @@ pub async fn initial(
                 .await?
                 .is_none()
             {
-                let body = shortcut::content(&remote.mime_type, &remote.id);
-                shortcut::write(&local_root.join(&rel), &body).await?;
-                record_skipped_shortcut(db, mapping_id, &rel, &remote.id).await?;
+                let (mime, id) = (&remote.mime_type, &remote.id);
+                if links::find(local_root, &rel, symlinks).is_some() {
+                    let item = record_skipped_shortcut(db, mapping_id, &rel, id).await?;
+                    continuous::enqueue_write_shortcut(db, item, mime, id).await?;
+                } else {
+                    shortcut::write(&local_root.join(&rel), &shortcut::content(mime, id)).await?;
+                    record_skipped_shortcut(db, mapping_id, &rel, id).await?;
+                }
             }
         } else {
             tracing::info!(
@@ -210,6 +218,7 @@ pub async fn initial(
         mapping_id,
         local_root,
         folder,
+        symlinks,
     };
     let mut to_download: Vec<&RemoteEntry> = Vec::new();
     let mut uploads: Vec<String> = Vec::new();
@@ -534,6 +543,12 @@ async fn compare(
         if ops::is_queued(conn, item.id, Operation::Download).await? {
             continue;
         }
+        // Not a deletion, but there is nothing to keep for what never reached Drive.
+        if links::find(local_root, &item.relative_path, symlinks).is_some()
+            && (item.remote_id.is_some() || ops::creation_of(conn, item.id).await?.is_some())
+        {
+            continue;
+        }
         continuous::apply_local(
             WatchEvent::Deleted(abs),
             db,
@@ -614,7 +629,8 @@ async fn deletion_is_to_queue(
 
 /// The files the synced folder has to hold when it holds none of them: those that were
 /// synced, or that Drive may have got, and whose deletion, or that of a folder above it, is
-/// queued on neither side. Empty as soon as one of them is found. The local version of a file in conflict, set aside, stands
+/// queued on neither side. Empty as soon as one of them is found. One below a symlink, which
+/// took the place of its folder, is not expected. The local version of a file in conflict, set aside, stands
 /// for it. The rows can still be at their former path when a rename was queued by an earlier
 /// version (see [`resume_local_renames`]): the new one is looked at too.
 ///
@@ -653,10 +669,11 @@ pub async fn missing_files(
         if !is_expected {
             continue;
         }
-        if matches!(look_for(local_root, &paths), Look::Found) {
-            return Ok(Vec::new());
+        match look_for(local_root, &paths) {
+            Look::Found => return Ok(Vec::new()),
+            Look::Absent if links::is_linked(local_root, &item.relative_path) => {}
+            _ => missing.append(&mut paths),
         }
-        missing.append(&mut paths);
     }
     Ok(missing)
 }
@@ -984,7 +1001,7 @@ async fn record_skipped_shortcut(
     mapping_id: MappingId,
     relative_path: &str,
     remote_id: &str,
-) -> Result<()> {
+) -> Result<ItemId> {
     items::insert(
         db.connection(),
         &NewSyncItem {
@@ -999,8 +1016,7 @@ async fn record_skipped_shortcut(
             state: ItemState::Skipped,
         },
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 async fn record_synced_item(

@@ -5,13 +5,14 @@
 
 use std::path::Path;
 
+use crate::config::SymlinkPolicy;
 use crate::engine::staging::{self, Staged};
 use crate::engine::{BulkDownload, SyncEngine};
 use crate::error::{Error, Result};
 use crate::state::items;
 use crate::state::mapping::MappingId;
 
-use super::{Db, RemoteEntry, continuous, ensure_same_folder, record_synced_item};
+use super::{Db, RemoteEntry, continuous, ensure_same_folder, links, record_synced_item};
 
 /// A batch is over at that many files or bytes, whichever comes first.
 const BATCH_FILES: usize = 1000;
@@ -24,6 +25,7 @@ pub(super) struct Downloads<'a> {
     pub local_root: &'a Path,
     /// The identity of `local_root` when the first sync started.
     pub folder: (u64, u64),
+    pub symlinks: SymlinkPolicy,
 }
 
 impl Downloads<'_> {
@@ -99,13 +101,24 @@ impl Downloads<'_> {
         if !self.forget_former(file).await? {
             return Ok(());
         }
-        let local = self.local_root.join(path);
-        if let Err(error) = place(&received, &local).await {
+        if let Err(error) = self.place(&received, path).await {
             tracing::warn!(relative_path = %path, %error, "not put in place, queued");
             return self.queue(file).await;
         }
         let (id, md5) = (Some(file.id.clone()), received.md5.clone());
         record_synced_item(self.db, self.mapping_id, path, id, received.size, md5).await
+    }
+
+    /// Its folder can have been deleted, or replaced by a link, meanwhile.
+    async fn place(&self, received: &Staged, path: &str) -> Result<()> {
+        if let Some(link) = links::find(self.local_root, path, self.symlinks) {
+            return Err(Error::Mapping(format!("{link} is a link")));
+        }
+        let local = self.local_root.join(path);
+        if let Some(folder) = local.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        received.promote(&local, None).await
     }
 
     /// Queue the download of a file, as for one that is new on Drive.
@@ -143,14 +156,6 @@ impl Downloads<'_> {
 fn is_about_files(error: &Error) -> bool {
     use Error::{Drive, DriveHttp, Rclone};
     matches!(error, Drive(_) | DriveHttp { .. } | Rclone { .. }) && !error.is_access_failure()
-}
-
-/// Its folder can have been deleted meanwhile.
-async fn place(received: &Staged, local: &Path) -> Result<()> {
-    if let Some(folder) = local.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    received.promote(local, None).await
 }
 
 fn batches<'a, 'f>(files: &'a [&'f RemoteEntry]) -> Vec<&'a [&'f RemoteEntry]> {
@@ -221,6 +226,7 @@ mod tests {
                 mapping_id: self.mapping_id,
                 local_root: &self.root,
                 folder: super::super::identity_of(&self.root).unwrap(),
+                symlinks: SymlinkPolicy::Skip,
             }
         }
 
@@ -327,11 +333,15 @@ mod tests {
         fx.write("mine.txt", "mine");
         fx.synced("again.txt", "again.txt").await;
         fx.write("again.txt", "mine");
+        let outside = fx.tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
         std::os::unix::fs::symlink(fx.tmp.path().join("gone"), fx.root.join("a_link.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, fx.root.join("a_link")).unwrap();
         let paths = [
             "a_folder.txt",
             "a_file/a.txt",
             "a_link.txt",
+            "a_link/a.txt",
             "mine.txt",
             "again.txt",
         ];
@@ -344,6 +354,7 @@ mod tests {
             assert_eq!(fx.read(path), "mine");
         }
         assert!(fx.root.join("a_link.txt").is_symlink());
+        assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0);
         for path in paths {
             assert!(fx.row(path).await.is_import_pending());
         }
