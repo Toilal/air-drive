@@ -805,7 +805,7 @@ else the folder holds: a stray file at the mount point tells nothing.
 A file whose creation on Drive was under way is looked for too, since the scan would delete it
 there. Not looked for: a file whose deletion, or that of a folder above it, is queued on
 either side, one from Drive that was never written here, one with an ignored name, and one
-below a symlink that took the place of its folder. Folders
+below a symlink that is not followed, in the place of its folder. Folders
 and native Google Docs are not either, as the start-up scan keeps their rows when they are
 deleted while the daemon is stopped. The local version of a file in [conflict](#conflicts),
 set aside, stands for that file, and so does what is at the path of a rename queued by a

@@ -631,10 +631,11 @@ async fn deletion_is_to_queue(
 
 /// The files the synced folder has to hold when it holds none of them: those that were
 /// synced, or that Drive may have got, and whose deletion, or that of a folder above it, is
-/// queued on neither side. Empty as soon as one of them is found. One below a symlink, which
-/// took the place of its folder, is not expected. The local version of a file in conflict, set aside, stands
-/// for it. The rows can still be at their former path when a rename was queued by an earlier
-/// version (see [`resume_local_renames`]): the new one is looked at too.
+/// queued on neither side. Empty as soon as one of them is found. One below a symlink that is
+/// not followed, which took the place of its folder, is not expected. The local version of a
+/// file in conflict, set aside, stands for it. The rows can still be at their former path when a
+/// rename was queued by an earlier version (see [`resume_local_renames`]): the new one is looked
+/// at too.
 ///
 /// The rows of folders and of native Google Docs do not tell, as they stay when those are
 /// deleted while the daemon is stopped.
@@ -643,6 +644,7 @@ pub async fn missing_files(
     mapping_id: MappingId,
     local_root: &Path,
     ignore_patterns: &[String],
+    symlinks: SymlinkPolicy,
 ) -> Result<Vec<String>> {
     let conn = db.connection();
     let ignore = crate::watch::build_ignore_matcher(ignore_patterns)?;
@@ -673,7 +675,7 @@ pub async fn missing_files(
         }
         match look_for(local_root, &paths) {
             Look::Found => return Ok(Vec::new()),
-            Look::Absent if links::is_linked(local_root, &item.relative_path) => {}
+            Look::Absent if links::is_below(local_root, &item.relative_path, symlinks) => {}
             _ => missing.append(&mut paths),
         }
     }
@@ -1490,7 +1492,8 @@ mod tests {
                 .unwrap();
             let expects = async || {
                 let ignored = ["*.swp".to_owned()];
-                let missing = missing_files(&db, mapping_id, tmp.path(), &ignored).await;
+                let missing =
+                    missing_files(&db, mapping_id, tmp.path(), &ignored, SymlinkPolicy::Skip).await;
                 !missing.unwrap().is_empty()
             };
             record_synced_dir(&db, mapping_id, "d", "d").await.unwrap();
@@ -1541,7 +1544,8 @@ mod tests {
                 ops::enqueue(conn, item.unwrap().unwrap().id, op, None, 1)
                     .await
                     .unwrap();
-                let missing = missing_files(&db, mapping_id, tmp.path(), &[]).await;
+                let missing =
+                    missing_files(&db, mapping_id, tmp.path(), &[], SymlinkPolicy::Skip).await;
                 assert_eq!(!missing.unwrap().is_empty(), expected, "{op:?} on {dir}");
             }
         }
@@ -1569,7 +1573,11 @@ mod tests {
         record_synced_item(&db, mapping_id, "stray.txt", None, 1, "m".into())
             .await
             .unwrap();
-        let missing = async || missing_files(&db, mapping_id, &root, &[]).await.unwrap();
+        let missing = async || {
+            missing_files(&db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+                .await
+                .unwrap()
+        };
         assert_eq!(missing().await, ["a.txt", "d/b.txt"]);
 
         let item = items::get_by_relative_path(conn, mapping_id, "a.txt").await;
@@ -1611,7 +1619,7 @@ mod tests {
             .await
             .unwrap();
         let missing = async || {
-            missing_files(&db, mapping_id, tmp.path(), &[])
+            missing_files(&db, mapping_id, tmp.path(), &[], SymlinkPolicy::Skip)
                 .await
                 .unwrap()
         };
@@ -1674,7 +1682,9 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let missing = missing_files(&db, mapping_id, &root, &[]).await.unwrap();
+            let missing = missing_files(&db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+                .await
+                .unwrap();
             assert_eq!(missing.is_empty(), found, "{}", on_disk.display());
         }
     }

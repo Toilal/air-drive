@@ -166,6 +166,13 @@ impl Synced {
         })
     }
 
+    fn blocked(&self) -> Option<String> {
+        with_state_db(&self.fx, |c| {
+            c.query_row("SELECT blocked_kind FROM state_meta", [], |r| r.get(0))
+                .unwrap()
+        })
+    }
+
     fn conflicts(&self) -> i64 {
         with_state_db(&self.fx, |c| {
             c.query_row("SELECT COUNT(*) FROM conflict_record", [], |r| r.get(0))
@@ -517,6 +524,27 @@ async fn the_start_does_not_wait_for_the_files_of_a_folder_replaced_by_a_link() 
     s.settles(&[("d/a.txt", "v0")], &[("d.conflict", "gone")])
         .await;
     s.stop().await;
+    assert!(s.trashed().is_empty(), "{:?}", s.trashed());
+}
+
+/// The files of a folder replaced by a link that is followed are expected, as any other.
+#[tokio::test]
+async fn the_start_stops_when_no_file_is_found_through_a_link_that_is_followed() {
+    let mut s = Synced::new("follow").await;
+    let d = s.add_folder("d");
+    s.add_file(&d, "a.txt", "v0");
+    s.run().await;
+    s.settles(&[("d/a.txt", "v0")], &[]).await;
+    s.stop().await;
+    std::fs::remove_dir_all(s.local("d")).unwrap();
+    std::fs::create_dir(s.local("empty")).unwrap();
+    std::os::unix::fs::symlink(s.local("empty"), s.local("d")).unwrap();
+    let daemon = DaemonProcess::launch(&s.fx, &s.mock, &[]);
+    let is_blocked = wait_until(T_SETTLED, || async {
+        s.blocked().as_deref() == Some("mapping")
+    });
+    assert!(is_blocked.await, "{:?}", s.here());
+    daemon.shutdown().await;
     assert!(s.trashed().is_empty(), "{:?}", s.trashed());
 }
 
