@@ -17,7 +17,8 @@
 //! - **upload**: via `DriveHttp`, a resumable upload that creates the file with an id made
 //!   beforehand. Not rclone: `rclone copyto` replaces a file that has the name already, and
 //!   leaves no way to tell whether a creation whose answer was lost went through.
-//! - **download**: stages via [`super::staging`] then `rclone copyto airdrive:<id> <stage>`
+//! - **download**: stages via [`super::staging`] then `rclone backend copyid airdrive: <id>
+//!   <stage>`. By the id, as rclone has other names for some files than Drive.
 //! - **update**: by id via `DriveHttp`, a resumable upload. Not rclone: when the local
 //!   file changes mid-transfer, `rclone copyto` sees a checksum mismatch, removes the
 //!   destination and retries as a new file — trashing the Drive id we track.
@@ -85,11 +86,7 @@ const REMOTE_NAME: &str = "airdrive";
 ///
 /// Downloads and bulk transfers go through the rclone binary so we get its chunked /
 /// parallel / resumable machinery. A file is created or updated through the Drive API, by its
-/// id. For downloads we have
-/// to do a one-shot `files.get` against DriveHttp first because rclone's
-/// Drive backend addresses by path, not by id, and we want to fetch by id;
-/// the lookup gives us the file's name + parent id, which we then plug into
-/// `rclone copyto airdrive:<name> <staging> --drive-root-folder-id <parent>`.
+/// id, and so is a single file downloaded.
 #[derive(Clone)]
 pub struct RcloneEngine {
     binary: RcloneBinary,
@@ -101,9 +98,8 @@ pub struct RcloneEngine {
     client_secret: Option<String>,
     /// Watched local root, used as the base for [`staging::stage_path`] on downloads.
     local_root: PathBuf,
-    /// Shared Drive REST client. Used for the metadata lookup that precedes
-    /// every `download` (rclone Drive addresses by path; we have the id), and
-    /// for the id-addressed delete/trash that rclone cannot express.
+    /// Shared Drive REST client, for what is about a given id and transfers no content, and
+    /// for the uploads of single files.
     http: DriveHttp,
     /// How a propagated deletion removes the remote object: trash (recoverable)
     /// or permanent. From `[sync].remote_deletes`.
@@ -254,28 +250,35 @@ impl RcloneEngine {
         Ok(())
     }
 
-    /// Write a newline-delimited `--files-from` list under the local staging dir
+    /// Write a `--files-from-raw` list, one path per line, under the local staging dir
     /// and return its path. The caller is responsible for discarding it.
-    fn write_files_from(local_root: &Path, rel_paths: &[&str]) -> Result<PathBuf> {
+    ///
+    /// A path that rclone knows by another name ([`is_same_for_rclone`]) is left out. `None`
+    /// when no path is left.
+    fn write_files_from(local_root: &Path, rel_paths: &[&str]) -> Result<Option<PathBuf>> {
+        let mut listed = rel_paths.to_vec();
+        listed.retain(|path| is_same_for_rclone(path));
+        if listed.is_empty() {
+            return Ok(None);
+        }
         let path = staging::stage_path(local_root, "bulk-files-from.txt")?;
-        let body = rel_paths.join("\n");
-        std::fs::write(&path, body)?;
-        Ok(path)
+        std::fs::write(&path, listed.join("\n"))?;
+        Ok(Some(path))
     }
 
     /// Append the bootstrap-bulk flags shared by both directions: the
-    /// `--files-from` set, bounded parallelism, and streamed one-line progress
+    /// `--files-from-raw` set, bounded parallelism, and streamed one-line progress
     /// stats. The `copy` subcommand and the src/dst operands are added by the
     /// caller *before* this — rclone parses the first positional as the
     /// subcommand, so `copy` MUST come first. Empty directories are propagated by
     /// the reconciler's directory pass, not here, so `--create-empty-src-dirs`
     /// is intentionally omitted (it would risk duplicate Drive folders).
     fn add_bulk_flags(cmd: &mut Command, files_from: &Path) {
-        cmd.arg("--files-from")
+        cmd.arg("--files-from-raw")
             .arg(files_from)
             // Follow symlinks so a `[watch].symlinks = follow` tree uploads link
             // targets' bytes during the initial bulk copy. Harmless when the
-            // `--files-from` set contains no links (the `skip` default).
+            // `--files-from-raw` set contains no links (the `skip` default).
             .arg("--copy-links")
             .arg("--transfers")
             .arg("8")
@@ -286,6 +289,16 @@ impl RcloneEngine {
             .arg("--stats-one-line")
             .arg("-v");
     }
+}
+
+/// Whether rclone takes `path` as it is written on both sides. It has a sign for each control
+/// character, `／` for a slash and `．` for a dot in a name, and `‛` before those signs when
+/// they are meant: a path that holds one is not found, or is copied under another name. A line
+/// break cannot be in a list at all.
+fn is_same_for_rclone(path: &str) -> bool {
+    !path
+        .chars()
+        .any(|c| c.is_ascii_control() || matches!(c, '␀'..='␡' | '／' | '．' | '‛'))
 }
 
 /// Placeholder expiry used when the provider can't supply a real one (e.g.
@@ -379,41 +392,11 @@ impl SyncEngine for RcloneEngine {
         };
         let staging_path = staging::stage_path(staging_root, remote_id)?;
 
-        // Look up name + parent so we can address the file the way rclone wants
-        // it (`<remote>:<path>` with `--drive-root-folder-id <folder>`). One
-        // cheap GET against `files.get?fields=name,parents` — much cheaper than
-        // streaming the bytes through this process when the file is large
-        // (rclone's chunked + parallel download takes over for the actual
-        // transfer).
-        let meta =
-            match crate::drive::metadata::get_file_raw(&self.http, remote_id, "id,name,parents")
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    staging::discard(&staging_path)?;
-                    return Err(e);
-                }
-            };
-        let name = meta
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::Drive(format!("file {remote_id} has no `name`")))?
-            .to_owned();
-        let parent_id = meta
-            .get("parents")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|p| p.as_str())
-            .ok_or_else(|| Error::Drive(format!("file {remote_id} has no `parents`")))?
-            .to_owned();
-
         let mut cmd = self.base_command().await?;
-        cmd.arg("copyto")
-            .arg(format!("{REMOTE_NAME}:{name}"))
-            .arg(&staging_path)
-            .arg("--drive-root-folder-id")
-            .arg(&parent_id);
+        cmd.args(["backend", "copyid"])
+            .arg(format!("{REMOTE_NAME}:"))
+            .arg(remote_id)
+            .arg(&staging_path);
         if let Err(e) = self.run(cmd).await {
             staging::discard(&staging_path)?;
             return Err(e);
@@ -513,7 +496,9 @@ impl SyncEngine for RcloneEngine {
         // rclone addresses Drive by path, so it needs only the relative paths;
         // the Drive ids carried by `items` are for the id-addressed HTTP engine.
         let rel_paths: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
-        let files_from = Self::write_files_from(local_root, &rel_paths)?;
+        let Some(files_from) = Self::write_files_from(local_root, &rel_paths)? else {
+            return Ok(());
+        };
         let mut cmd = self.base_command().await?;
         // `copy` MUST be the first positional (rclone reads it as the
         // subcommand), then source → destination.
@@ -545,7 +530,9 @@ impl SyncEngine for RcloneEngine {
         // paths, so the per-file `remote_parent_id` is unused here (it serves
         // the id-addressed HTTP engine).
         let rel_paths: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
-        let files_from = Self::write_files_from(local_root, &rel_paths)?;
+        let Some(files_from) = Self::write_files_from(local_root, &rel_paths)? else {
+            return Ok(());
+        };
         let mut cmd = self.base_command().await?;
         // `copy` MUST be the first positional (rclone reads it as the
         // subcommand), then source → destination.
@@ -895,6 +882,131 @@ mod tests {
         assert_eq!(rf.id, "file-abc");
         assert_eq!(rf.size, 11);
         assert_eq!(rf.md5.as_deref(), Some("cafe"));
+    }
+
+    /// An engine whose rclone keeps its list of files in `<dir>/list`, then runs the real one,
+    /// if there is one, with `<dir>/drive` in the place of Drive, whose files are named like
+    /// their ids for a download by the id.
+    fn engine_on_disk(dir: &Path) -> RcloneEngine {
+        let script = r#"#!/bin/sh
+            dir=${0%/*}
+            for arg; do
+                [ "$prev" = --files-from-raw ] && cp "$arg" "$dir/list"
+                prev=$arg
+            done
+            if [ "$4" = copyid ]; then
+                cp "$dir/drive/$6" "$7"
+                exit
+            fi
+            command -v rclone >/dev/null || exit 0
+            export RCLONE_CONFIG_AIRDRIVE_TYPE=alias
+            export RCLONE_CONFIG_AIRDRIVE_REMOTE=":local,encoding=InvalidUtf8:$dir/drive"
+            exec rclone "$@"
+        "#;
+        let path = dir.join("rclone.sh");
+        // Written by another process: a file this one has open for writing, or a child it is
+        // forking meanwhile, cannot be run.
+        let written = std::process::Command::new("sh")
+            .args(["-c", r#"printf %s "$1" > "$2" && chmod +x "$2""#, "sh"])
+            .arg(script)
+            .arg(&path)
+            .status();
+        assert!(written.unwrap().success());
+        let binary = RcloneBinary {
+            path,
+            ..dummy_binary()
+        };
+        let (token, mode) = (Arc::new(StaticToken::new("t")), RemoteDeleteMode::Trash);
+        let root = dir.join("local");
+        RcloneEngine::new(binary, token, None, None, root, test_http(), mode)
+    }
+
+    #[tokio::test]
+    async fn a_bulk_transfer_takes_each_name_as_it_is() {
+        let listed = [
+            "#todo.txt",
+            ";a.txt",
+            " before",
+            "after ",
+            "[a]*{b}?.txt",
+            "docs/#b.txt",
+            "docs/ c ",
+        ];
+        let left_out = [
+            "line\nbreak.txt",
+            "docs/return\r",
+            "tab\t.txt",
+            "a／b.txt",
+            "a‛b.txt",
+            "a␊b.txt",
+        ];
+        let has_rclone = std::process::Command::new("rclone")
+            .arg("version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !has_rclone {
+            eprintln!("rclone is not installed: only the list it gets is checked");
+        }
+        for is_upload in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (local, drive) = (tmp.path().join("local"), tmp.path().join("drive"));
+            let (from, to) = match is_upload {
+                true => (&local, &drive),
+                false => (&drive, &local),
+            };
+            for side in [from, to] {
+                std::fs::create_dir_all(side.join("docs")).unwrap();
+            }
+            let engine = engine_on_disk(tmp.path());
+            let transfer = async |paths: &[&str]| {
+                if is_upload {
+                    let items = paths.iter().map(|path| BulkUpload {
+                        rel_path: (*path).to_owned(),
+                        remote_parent_id: String::new(),
+                        name: String::new(),
+                    });
+                    let items: Vec<_> = items.collect();
+                    engine.bulk_upload(&items, &local, "root").await.unwrap();
+                } else {
+                    let items = paths.iter().map(|path| BulkDownload {
+                        remote_id: String::new(),
+                        rel_path: (*path).to_owned(),
+                    });
+                    let items: Vec<_> = items.collect();
+                    engine.bulk_download(&items, "root", &local).await.unwrap();
+                }
+            };
+            for path in listed.iter().chain(&left_out) {
+                std::fs::write(from.join(path), path).unwrap();
+            }
+
+            transfer(&left_out).await;
+            assert!(!tmp.path().join("list").exists());
+            transfer(&[&listed[..], &left_out].concat()).await;
+            let list = std::fs::read_to_string(tmp.path().join("list")).unwrap();
+            assert_eq!(list.split('\n').collect::<Vec<_>>(), listed);
+            if has_rclone {
+                for path in listed {
+                    assert_eq!(std::fs::read_to_string(to.join(path)).unwrap(), path);
+                }
+                assert!(left_out.iter().all(|path| !to.join(path).exists()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_goes_by_the_id_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("drive")).unwrap();
+        std::fs::write(tmp.path().join("drive/the-id"), b"content").unwrap();
+        let engine = engine_on_disk(tmp.path());
+        let root = tmp.path().join("local");
+        let staged = engine.download("the-id", &root).await.unwrap();
+        assert_eq!(
+            (staged.size, staged.md5.as_str()),
+            (7, "9a0364b9e99bb480dd25e1f0284c8555")
+        );
+        engine.download("gone", &root).await.unwrap_err();
     }
 
     #[tokio::test]

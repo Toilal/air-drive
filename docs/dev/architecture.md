@@ -101,7 +101,7 @@ loop is built on, and the continuous loop uses nothing else. The one exception i
 in a single batched transfer, used only by the [initial
 reconciliation](sync-model.md#initial-reconciliation) where O(files) process
 spawns would dominate. `RcloneEngine` realises them as one `rclone copy
---files-from` per direction (with `--transfers`/`--checkers` parallelism and
+--files-from-raw` per direction (with `--transfers`/`--checkers` parallelism and
 `--stats` progress streamed line-by-line to the `rclone` tracing target, visible
 at `info`); `HttpEngine` as a per-file loop. The reconciler still owns all policy
 — the engine only moves the exact paths it is handed.

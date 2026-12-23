@@ -33,6 +33,8 @@
 //!   `.gdoc` shortcut file (JSON pointer) and is never uploaded back (#3).
 //! - **rapid saves** — a file replaced several times while it uploads keeps its Drive
 //!   id and its local copy.
+//! - **unusual names** — names with a `#`, a `;`, a space at an end, a line break or a
+//!   character that rclone writes otherwise are synced both ways by the first sync and what it queues.
 //!
 //! See `tests/e2e/README.md` for the setup procedure (GCP project, OAuth Desktop
 //! credentials, token acquisition).
@@ -1168,6 +1170,71 @@ async fn e16_generated_id_is_taken_once_by_a_resumable_upload() {
     );
     deleted.expect("the file is deleted");
     assert!(left.expect_err("nothing is left").is_not_accessible());
+}
+
+// ---------------------------------------------------------------------------
+// E17 — names that the list given to rclone could alter, or cannot hold
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires real Drive credentials — run via `cargo test -- --ignored`"]
+async fn e17_unusual_names_reach_the_other_side() {
+    use std::time::Duration;
+    skip_unless_configured!(cfg);
+    let fx = common::E2eFixture::new(cfg).await;
+
+    let names = [
+        "#SIDE",
+        ";SIDE",
+        " SIDE",
+        "SIDE ",
+        "line\nSIDE",
+        "tab\tSIDE",
+        "／SIDE",
+        "‛SIDE",
+    ];
+    let mut expected = Vec::new();
+    for name in names {
+        let [theirs, mine] = ["theirs", "mine"].map(|side| name.replace("SIDE", side));
+        let file = serde_json::json!({ "name": theirs, "parents": [fx.run_folder_id] });
+        fx.drive
+            .upload_multipart(&file, "text/plain", theirs.as_bytes())
+            .await
+            .expect("seed a file on Drive");
+        fx.populate_local(&mine, mine.as_bytes());
+        expected.extend([theirs, mine]);
+    }
+    expected.sort();
+    seed_account_and_mapping(&fx);
+
+    let mut daemon = common::DaemonProcess::spawn(&fx, &["--remote-poll-interval", "15"]).await;
+    let on_drive = || async {
+        let children = metadata::list_children(&fx.drive, &fx.run_folder_id).await;
+        let mut names: Vec<_> = children
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        names.sort();
+        names
+    };
+    let is_here = |name: &String| {
+        std::fs::read(fx.local_dir.join(name)).is_ok_and(|content| content == name.as_bytes())
+    };
+    let settled = common::wait_until(Duration::from_secs(120), || async {
+        expected.iter().all(is_here) && on_drive().await == expected
+    });
+    let settled = settled.await;
+    let there = on_drive().await;
+    let missing: Vec<_> = expected.iter().filter(|name| !is_here(name)).collect();
+    assert!(
+        settled,
+        "not here: {missing:?}; on Drive: {there:?}; alive? {:?}",
+        daemon.poll_alive()
+    );
+
+    daemon.shutdown().await;
+    fx.cleanup().await;
 }
 
 /// Hex-encoded lowercase MD5 — mirrors what Drive returns in `md5Checksum`.

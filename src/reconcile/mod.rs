@@ -92,6 +92,7 @@ pub async fn initial(
 
     let local_entries = walk_local(local_root, symlinks)?;
     let remote_entries = walk_remote(http, remote_root_id).await?;
+    forget_what_moved(db, mapping_id, &remote_entries).await?;
 
     let local_files: Vec<&LocalEntry> = local_entries.iter().filter(|e| !e.is_dir).collect();
     let remote_files: Vec<&RemoteEntry> = remote_entries.iter().filter(|e| !e.is_dir).collect();
@@ -182,7 +183,7 @@ pub async fn initial(
     //    native Docs, conflicts) is resolved *here*, by inclusion/exclusion.
     let mut downloads: Vec<BulkDownload> = Vec::new();
     let mut uploads: Vec<BulkUpload> = Vec::new();
-    // remote-only files we'll record as synced once the download succeeds.
+    // remote-only files we'll record as synced once they are on the disk.
     let mut remote_only: Vec<(&str, &str, i64, String)> = Vec::new();
 
     // Remote-only → download (skip ignored, skip md5-less which §1 handled).
@@ -275,7 +276,7 @@ pub async fn initial(
     }
 
     // 3. Bulk transfer. One batched call per direction (see `SyncEngine`):
-    //    `RcloneEngine` runs a single `rclone copy --files-from` with live
+    //    `RcloneEngine` runs a single `rclone copy --files-from-raw` with live
     //    progress; `HttpEngine` loops per file. The list contents already
     //    encode every policy decision from §1–§2.
     tracing::info!(
@@ -287,18 +288,21 @@ pub async fn initial(
     engine
         .bulk_download(&downloads, remote_root_id, local_root)
         .await?;
+    // Before the uploads: a file deleted here while they run is then known, and its deletion
+    // is not taken for a missing download. One that was not downloaded must not be taken for
+    // synced: the start-up scan would delete it on Drive.
+    for (rel, id, size, md5) in remote_only {
+        if look_for(local_root, &[rel.to_owned()]) == Look::Found {
+            record_synced_item(db, mapping_id, rel, Some(id.to_owned()), size, md5).await?;
+        } else {
+            queue_missing_download(db, mapping_id, rel, id, size, &md5).await?;
+        }
+    }
     engine
         .bulk_upload(&uploads, local_root, remote_root_id)
         .await?;
 
-    // 4. Record state for the transferred files. Remote-only files take the
-    //    md5/size/id from the pre-transfer remote walk (the download reproduced
-    //    that content locally).
-    for (rel, id, size, md5) in remote_only {
-        record_synced_item(db, mapping_id, rel, Some(id.to_owned()), size, md5).await?;
-    }
-
-    // Local-only files only get their Drive id after the upload, so re-walk the
+    // 4. Local-only files only get their Drive id after the upload, so re-walk the
     // remote once (O(dirs) `files.list`, not O(files) spawns) and match by path.
     //
     // A just-uploaded file can be briefly invisible to `files.list` (Drive
@@ -357,8 +361,10 @@ pub async fn initial(
         for up in pending {
             tracing::warn!(
                 relative_path = %up.rel_path,
-                "uploaded file still not visible after retries — leaving for continuous sync"
+                "not on Drive after the bulk transfer, queued"
             );
+            let event = WatchEvent::Created(local_root.join(&up.rel_path));
+            continuous::apply_local(event, db, mapping_id, local_root, symlinks).await?;
         }
     }
 
@@ -910,6 +916,57 @@ async fn record_synced_item(
     Ok(())
 }
 
+/// Drop the rows that an interrupted pass left, with their operations, unless Drive still has
+/// the same item at the same path. Such a row would tie what is at its path now to an item
+/// that was moved or deleted on Drive since.
+async fn forget_what_moved(
+    db: &Db,
+    mapping_id: MappingId,
+    remote_entries: &[RemoteEntry],
+) -> Result<()> {
+    let on_drive: HashSet<(String, &str)> = remote_entries
+        .iter()
+        .map(|entry| {
+            let path = &entry.relative_path;
+            let is_shortcut = !entry.is_dir && shortcut::is_native(&entry.mime_type);
+            let path = match is_shortcut {
+                true => shortcut::relative_path(path, &entry.mime_type),
+                false => path.clone(),
+            };
+            (path, entry.id.as_str())
+        })
+        .collect();
+    for row in items::list_for_mapping(db.connection(), mapping_id).await? {
+        let id = row.remote_id.as_deref().unwrap_or_default();
+        if !on_drive.contains(&(row.relative_path.clone(), id)) {
+            items::delete(db.connection(), row.id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Queue the download of a file that is not at `rel` once the bulk transfer is over, as for
+/// one that is new on Drive. The row that an interrupted pass left for it is replaced; that of
+/// another file of the same name on Drive keeps the path.
+async fn queue_missing_download(
+    db: &Db,
+    mapping_id: MappingId,
+    rel: &str,
+    remote_id: &str,
+    size: i64,
+    md5: &str,
+) -> Result<()> {
+    let conn = db.connection();
+    if let Some(row) = items::get_by_relative_path(conn, mapping_id, rel).await? {
+        if row.remote_id.as_deref() != Some(remote_id) {
+            return Ok(());
+        }
+        items::delete(conn, row.id).await?;
+    }
+    tracing::warn!(relative_path = %rel, "not downloaded by the bulk transfer, queued");
+    continuous::import_file(db, mapping_id, rel, remote_id, size, md5).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -920,6 +977,103 @@ mod tests {
         assert_eq!(split_parent("a.txt"), ("", "a.txt"));
         assert_eq!(split_parent("dir/a.txt"), ("dir", "a.txt"));
         assert_eq!(split_parent("a/b/c.txt"), ("a/b", "c.txt"));
+    }
+
+    #[tokio::test]
+    async fn a_row_of_an_interrupted_pass_stays_only_for_the_same_item_at_the_same_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+            .await
+            .unwrap();
+        for (path, id) in [
+            ("same.txt", Some("same")),
+            ("moved.txt", Some("moved")),
+            ("replaced.txt", Some("old")),
+            ("deleted.txt", Some("deleted")),
+            ("unsent.txt", None),
+        ] {
+            let (id, md5) = (id.map(str::to_owned), "v0".to_owned());
+            record_synced_item(&db, mapping_id, path, id, 2, md5)
+                .await
+                .unwrap();
+        }
+        for (path, id) in [("d", "d"), ("replaced", "old-d")] {
+            record_synced_dir(&db, mapping_id, path, id).await.unwrap();
+        }
+        for (path, id) in [("doc.gdoc", "doc"), ("old.gdoc", "moved-doc")] {
+            let recorded = record_skipped_shortcut(&db, mapping_id, path, id).await;
+            recorded.unwrap();
+        }
+
+        let entry = |path: &str, id: &str, mime: &str, md5: Option<&str>| RemoteEntry {
+            relative_path: path.to_owned(),
+            id: id.to_owned(),
+            is_dir: mime.ends_with("folder"),
+            size: 2,
+            md5: md5.map(str::to_owned),
+            mime_type: mime.to_owned(),
+        };
+        let file = |path, id| entry(path, id, "text/plain", Some("v1"));
+        let folder = |path, id| entry(path, id, "application/vnd.google-apps.folder", None);
+        let doc = |path, id| entry(path, id, "application/vnd.google-apps.document", None);
+        let on_drive = [
+            file("same.txt", "same"),
+            file("elsewhere.txt", "moved"),
+            file("replaced.txt", "new"),
+            file("unsent.txt", "theirs"),
+            folder("d", "d"),
+            folder("replaced", "new-d"),
+            doc("doc", "doc"),
+            doc("new", "moved-doc"),
+        ];
+        forget_what_moved(&db, mapping_id, &on_drive).await.unwrap();
+
+        let rows = items::list_for_mapping(conn, mapping_id).await.unwrap();
+        let left: Vec<_> = rows.iter().map(|row| row.relative_path.as_str()).collect();
+        assert_eq!(left, ["d", "doc.gdoc", "same.txt"]);
+    }
+
+    /// A pass that runs again finds the rows of the one that was interrupted.
+    #[tokio::test]
+    async fn a_missing_download_is_queued_once_whatever_row_it_had() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+            .await
+            .unwrap();
+        for (path, id) in [("synced.txt", "f"), ("namesake.txt", "other")] {
+            let (id, md5) = (Some(id.to_owned()), "v0".to_owned());
+            record_synced_item(&db, mapping_id, path, id, 2, md5)
+                .await
+                .unwrap();
+        }
+
+        for (path, id) in [("synced.txt", "f"), ("new.txt", "n"), ("namesake.txt", "s")] {
+            for _ in 0..2 {
+                queue_missing_download(&db, mapping_id, path, id, 3, "v1")
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let mut queued = Vec::new();
+        for op in ops::all(conn).await.unwrap() {
+            let row = items::get_by_id(conn, op.sync_item_id).await.unwrap();
+            let row = row.unwrap();
+            assert!(row.is_import_pending() && row.md5.as_deref() == Some("v1"));
+            queued.push((row.relative_path, op.op));
+        }
+        let expected = ["synced.txt", "new.txt"].map(|p| (p.to_owned(), Operation::Download));
+        assert_eq!(queued, expected);
+        let namesake = items::get_by_relative_path(conn, mapping_id, "namesake.txt").await;
+        let namesake = namesake.unwrap().unwrap();
+        assert_eq!(namesake.remote_id.as_deref(), Some("other"));
+        assert_eq!(namesake.state, ItemState::Synced);
     }
 
     /// As when the daemon is started several times without network.

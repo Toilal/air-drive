@@ -703,36 +703,44 @@ pub async fn apply_remote(
                 );
                 return Ok(());
             }
-            let new_id = items::insert(
-                db.connection(),
-                &NewSyncItem {
-                    mapping_id,
-                    relative_path: rel.clone(),
-                    kind: ItemKind::File,
-                    remote_id: Some(file.id.clone()),
-                    size: Some(remote_size),
-                    md5: Some(remote_md5.clone()),
-                    local_inode: None,
-                    last_synced_at: 0,
-                    state: ItemState::PendingLocal,
-                },
-            )
-            .await?;
-            let payload = ops::encode_payload(&ops::DownloadPayload {
-                remote_id: file.id.clone(),
-                size: remote_size,
-                md5: remote_md5.clone(),
-            });
-            ops::enqueue(
-                db.connection(),
-                new_id,
-                Operation::Download,
-                Some(&payload),
-                unix_now(),
-            )
-            .await?;
+            import_file(db, mapping_id, &rel, &file.id, remote_size, &remote_md5).await?;
         }
     }
+    Ok(())
+}
+
+/// Record a file of Drive that is new here, and queue its download to `rel`, which no row
+/// may have.
+pub(super) async fn import_file(
+    db: &Db,
+    mapping_id: MappingId,
+    rel: &str,
+    remote_id: &str,
+    size: i64,
+    md5: &str,
+) -> Result<()> {
+    let new_id = items::insert(
+        db.connection(),
+        &NewSyncItem {
+            mapping_id,
+            relative_path: rel.to_owned(),
+            kind: ItemKind::File,
+            remote_id: Some(remote_id.to_owned()),
+            size: Some(size),
+            md5: Some(md5.to_owned()),
+            local_inode: None,
+            last_synced_at: 0,
+            state: ItemState::PendingLocal,
+        },
+    )
+    .await?;
+    let payload = ops::encode_payload(&ops::DownloadPayload {
+        remote_id: remote_id.to_owned(),
+        size,
+        md5: md5.to_owned(),
+    });
+    let op = Operation::Download;
+    ops::enqueue(db.connection(), new_id, op, Some(&payload), unix_now()).await?;
     Ok(())
 }
 
