@@ -106,15 +106,9 @@ pub async fn apply_local(
                     // What was removed is something else, which was at this path before.
                     return Ok(());
                 }
-                if item.remote_id.is_some() {
-                    ops::enqueue(
-                        db.connection(),
-                        item.id,
-                        Operation::DeleteRemote,
-                        None,
-                        unix_now(),
-                    )
-                    .await?;
+                let conn = db.connection();
+                if item.remote_id.is_some() || ops::creation_of(conn, item.id).await?.is_some() {
+                    ops::enqueue(conn, item.id, Operation::DeleteRemote, None, unix_now()).await?;
                 } else {
                     renames::drop_never_sent(db.connection(), item.id, unix_now()).await?;
                 }
@@ -388,6 +382,16 @@ pub async fn apply_remote(
     if in_flight.skips(&change) {
         tracing::debug!(file_id = %change.file_id, "skipping in-flight echo");
         return Ok(());
+    }
+    // Drive tells that the creation of a file went through before its upload does. If it is
+    // gone again, the upload creates another one.
+    if let Some((item, creation)) = ops::created_by(db.connection(), &change.file_id).await? {
+        let Some(file) = change.file.as_ref().filter(|file| !file.trashed) else {
+            tracing::debug!(file_id = %change.file_id, "skipping a file being created");
+            return Ok(());
+        };
+        let (size, md5) = (file.size, file.md5.as_deref());
+        renames::link_creation(db.connection(), item, &creation, size, md5, unix_now()).await?;
     }
 
     if change.removed {
@@ -1500,7 +1504,7 @@ mod tests {
                 .await
                 .unwrap();
             let upload = ops::next_due(conn, 1).await.unwrap().unwrap();
-            ops::record_sending(conn, &upload, "m").await.unwrap();
+            ops::record_sending(conn, upload.id, "m").await.unwrap();
             let change = restored("a.txt", rel, "text/plain");
             apply_remote(change, &db, mapping_id, tmp.path(), &InFlightOps::new())
                 .await

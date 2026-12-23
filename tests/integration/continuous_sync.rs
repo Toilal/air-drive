@@ -3402,6 +3402,303 @@ async fn us2_20_edit_of_a_file_changed_and_trashed_on_drive_goes_to_the_desktop_
 }
 
 // ---------------------------------------------------------------------------
+// a new file, and what Drive may already have for it
+// ---------------------------------------------------------------------------
+
+impl Synced {
+    fn creations(&self, set: impl FnOnce(&mut common::Creations)) {
+        set(&mut self.mock.state.lock().unwrap().creations);
+    }
+
+    /// Create a file on Drive that the daemon has not read yet.
+    fn create_on_drive_unread(&mut self, path: &str, content: &[u8]) {
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let folder = self.ids.get(folder).unwrap_or(&self.root_id);
+        let id = self.mock.insert_file(Some(folder), name, content);
+        self.mock.state.lock().unwrap().change_log.pop();
+        self.ids.insert(path.to_owned(), id);
+    }
+
+    /// A daemon that got no answer to the creation of `a.txt`, now paused.
+    async fn paused_after_a_creation_without_an_answer() -> Self {
+        let s = Self::start(&[]).await;
+        s.wait_first_poll().await;
+        s.creations(|c| c.answer_lost = true);
+        s.write("a.txt", b"v0");
+        s.wait_failed("upload", "HTTP 400").await;
+        s.cli("pause");
+        s.creations(|c| c.answer_lost = false);
+        s
+    }
+}
+
+#[tokio::test]
+async fn us2_23_new_file_whose_name_was_just_taken_on_drive_is_a_conflict_copy() {
+    let mut s = Synced::start(&[]).await;
+    s.wait_first_poll().await;
+    s.create_on_drive_unread("a.txt", b"theirs");
+    s.write("a.txt", b"mine");
+    let opened = wait_until(T_LOCAL_TO_REMOTE, || async { !s.conflicts().is_empty() });
+    assert!(opened.await, "a conflict should be open: {:?}", s.live());
+    s.report_again().await;
+    s.keeps_both_edits("a.txt").await;
+}
+
+#[tokio::test]
+async fn us2_23_new_file_with_the_name_and_the_content_of_one_just_created_on_drive_is_it() {
+    let mut s = Synced::start(&["d/"]).await;
+    s.wait_first_poll().await;
+    s.create_on_drive_unread("d/it's.txt", b"v0");
+    s.write("d/it's.txt", b"v0");
+    s.wait_remote(&[("d", "d", false), ("d/it's.txt", "d/it's.txt", false)])
+        .await;
+    s.report_again().await;
+    s.nothing_waits().await;
+    assert_eq!(s.conflicts(), []);
+    s.converges(&[("d", "d", FOLDER), ("d/it's.txt", "d/it's.txt", V0)])
+        .await;
+}
+
+impl Synced {
+    /// `a.txt` is a file of Drive that cannot be downloaded, and the new local one of that name
+    /// a conflict copy, whose path is returned.
+    async fn start_with_a_name_taken() -> (Self, String) {
+        let mut s = Self::start(&[]).await;
+        s.wait_first_poll().await;
+        s.downloads(|d| d.failing = true);
+        s.create_on_drive_unread("a.txt", b"theirs");
+        s.write("a.txt", b"mine");
+        s.wait_downloads(1, 1).await;
+        let copy = s.conflicts().remove(0).1;
+        // For the rename made by the daemon to be reported before any other one.
+        tokio::time::sleep(SETTLE).await;
+        (s, copy)
+    }
+
+    /// Know the file created on Drive for `a.txt` by that name.
+    fn know_the_created_file(&mut self) {
+        let id = self.remote().remove(0).0;
+        self.ids.insert("a.txt".to_owned(), id);
+        self.uploads += 1;
+    }
+}
+
+#[tokio::test]
+async fn us2_23_file_whose_name_was_taken_stays_when_the_other_one_leaves_drive() {
+    let (s, copy) = Synced::start_with_a_name_taken().await;
+    {
+        let mut st = s.mock.state.lock().unwrap();
+        st.files.get_mut(&s.ids["a.txt"]).unwrap().trashed = true;
+        s.report(&mut st, &s.ids["a.txt"]);
+    }
+    s.wait_queued("delete_local", 0).await;
+    s.converges(&[(&copy, "new", Some(b"mine"))]).await;
+}
+
+#[tokio::test]
+async fn us2_23_file_whose_name_was_taken_is_renamed_without_the_other_one() {
+    let (s, copy) = Synced::start_with_a_name_taken().await;
+    s.rename_seen(&copy, "b.txt").await;
+    s.downloads(|d| d.failing = false);
+    s.converges(&[
+        ("a.txt", "a.txt", Some(b"theirs")),
+        ("b.txt", "new", Some(b"mine")),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn us2_23_file_put_back_while_drive_still_lists_the_deleted_one_is_a_new_one() {
+    for content in [V0, V1] {
+        let s = Synced::start(&["a.txt"]).await;
+        s.mock.state.lock().unwrap().listed_late = vec![s.ids["a.txt"].clone()];
+        std::fs::remove_file(s.local("a.txt")).unwrap();
+        let deleted = wait_until(T_LOCAL_TO_REMOTE, || async {
+            s.live().is_empty() && item_state(&s.fx, "a.txt").is_none()
+        });
+        assert!(deleted.await);
+        s.write("a.txt", content.unwrap());
+        s.converges(&[("a.txt", "new", content)]).await;
+    }
+}
+
+/// Reported before the upload is tried again, or after.
+#[tokio::test]
+async fn us2_23_change_made_on_drive_to_a_file_whose_creation_got_no_answer_is_applied() {
+    for is_read_first in [true, false] {
+        for (name, content) in [("report.txt", V0), ("a.txt", V1), ("report.txt", V1)] {
+            let mut s = Synced::paused_after_a_creation_without_an_answer().await;
+            s.know_the_created_file();
+            s.move_on_drive("a.txt", "", name);
+            s.edit_on_drive("a.txt", content.unwrap());
+            if is_read_first {
+                s.report_again().await;
+            }
+            s.cli("resume");
+            s.converges(&[(name, "a.txt", content)]).await;
+        }
+    }
+}
+
+/// Drive tells the content from before the change when the upload is tried again.
+#[tokio::test]
+async fn us2_23_change_read_while_a_created_file_is_looked_for_is_applied() {
+    let mut s = Synced::paused_after_a_creation_without_an_answer().await;
+    s.know_the_created_file();
+    let delay = |delay: Duration| {
+        let mut st = s.mock.state.lock().unwrap();
+        st.metadata_delays.insert(s.ids["a.txt"].clone(), delay);
+    };
+    delay(Duration::from_secs(15));
+    let asked = s.requests_about(&["a.txt"]).await.len();
+    s.cli("resume");
+    let is_asked = wait_until(T_LOCAL_TO_REMOTE, || async {
+        s.requests_about(&["a.txt"]).await.len() > asked
+    });
+    assert!(is_asked.await);
+    s.edit_on_drive("a.txt", b"v1");
+    s.report_again().await;
+    delay(Duration::ZERO);
+    s.converges(&[("a.txt", "a.txt", V1)]).await;
+}
+
+/// The change that tells of the creation is read before the deletion, after it, or never as
+/// nothing was created.
+#[tokio::test]
+async fn us2_23_file_deleted_after_a_creation_without_an_answer_leaves_drive() {
+    for (is_created, is_read_first) in [(true, true), (true, false), (false, false)] {
+        let mut s = Synced::paused_after_a_creation_without_an_answer().await;
+        s.know_the_created_file();
+        if is_read_first {
+            s.report_again().await;
+        }
+        std::fs::remove_file(s.local("a.txt")).unwrap();
+        s.wait_queued("delete_remote", 1).await;
+        if !is_created {
+            let mut st = s.mock.state.lock().unwrap();
+            st.files.remove(&s.ids["a.txt"]);
+        }
+        s.cli("resume");
+        s.nothing_waits().await;
+        s.converges(&[]).await;
+    }
+}
+
+#[tokio::test]
+async fn us2_23_file_deleted_while_stopped_after_a_creation_without_an_answer_leaves_drive() {
+    let mut s = Synced::paused_after_a_creation_without_an_answer().await;
+    s.stop().await;
+    std::fs::remove_file(s.local("a.txt")).unwrap();
+    s.uploads += 1;
+    s.run().await;
+    s.cli("resume");
+    s.nothing_waits().await;
+    s.converges(&[]).await;
+}
+
+#[tokio::test]
+async fn us2_23_save_by_a_rename_over_a_file_whose_creation_got_no_answer_updates_it() {
+    let s = Synced::paused_after_a_creation_without_an_answer().await;
+    s.write("draft", b"v1");
+    s.wait_row("draft").await;
+    s.rename("draft", "a.txt");
+    let saved = wait_until(T_LOCAL_TO_REMOTE, || async {
+        item_state(&s.fx, "draft").is_none()
+    });
+    assert!(saved.await);
+    s.cli("resume");
+    s.nothing_waits().await;
+    assert_eq!(s.conflicts(), []);
+    s.converges(&[("a.txt", "new", V1)]).await;
+}
+
+/// The poller reports the file before the upload is tried again.
+#[tokio::test]
+async fn us2_23_creation_whose_answer_was_lost_leaves_a_single_file() {
+    for (path, content) in [("a.txt", V0), ("a.txt", V1), ("b.txt", V0), ("b.txt", V1)] {
+        let s = Synced::paused_after_a_creation_without_an_answer().await;
+        if path != "a.txt" {
+            s.rename_seen("a.txt", path).await;
+        }
+        s.write(path, content.unwrap());
+        s.report_again().await;
+        s.cli("resume");
+        s.nothing_waits().await;
+        assert_eq!(s.conflicts(), []);
+        s.converges(&[(path, "new", content)]).await;
+    }
+}
+
+#[tokio::test]
+async fn us2_23_daemon_killed_during_a_creation_leaves_a_single_file() {
+    let mut s = Synced::start(&[]).await;
+    s.wait_first_poll().await;
+    s.creations(|c| c.delay = Duration::from_secs(60));
+    s.write("a.txt", b"v0");
+    let created = wait_until(T_LOCAL_TO_REMOTE, || async { !s.live().is_empty() });
+    assert!(created.await);
+    s.daemon.take().unwrap().kill().await;
+    s.creations(|c| c.delay = Duration::ZERO);
+    s.run().await;
+    s.nothing_waits().await;
+    assert_eq!(s.conflicts(), []);
+    s.converges(&[("a.txt", "new", V0)]).await;
+}
+
+/// The Drive file is still named after the first one when the second one is sent.
+#[tokio::test]
+async fn us2_23_new_file_under_the_former_name_of_one_whose_creation_got_no_answer() {
+    let s = Synced::paused_after_a_creation_without_an_answer().await;
+    s.rename_seen("a.txt", "b.txt").await;
+    s.retry_later("upload");
+    s.write("a.txt", b"v1");
+    s.wait_row("a.txt").await;
+    s.cli("resume");
+    s.nothing_waits().await;
+    assert_eq!(s.conflicts(), []);
+    s.converges(&[("a.txt", "new", V1), ("b.txt", "new", V0)])
+        .await;
+}
+
+#[tokio::test]
+async fn us2_23_file_trashed_on_drive_before_its_creation_is_known_is_created_again() {
+    let mut s = Synced::paused_after_a_creation_without_an_answer().await;
+    let trashed = s.live().remove(0);
+    let id = {
+        let mut st = s.mock.state.lock().unwrap();
+        let file = st.files.values_mut().find(|f| f.name == trashed.0).unwrap();
+        file.trashed = true;
+        file.id.clone()
+    };
+    s.ids.insert("trashed".to_owned(), id);
+    s.report_again().await;
+    s.cli("resume");
+    s.nothing_waits().await;
+    assert_eq!(
+        s.live(),
+        [("a.txt".to_owned(), "new".to_owned(), Some(b"v0".to_vec()))]
+    );
+    assert_eq!(s.fx.walk_local(), [("a.txt".to_owned(), b"v0".to_vec())]);
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn us2_23_new_file_under_the_former_name_of_one_waiting_to_be_renamed_is_another_one() {
+    for held in HELD {
+        let s = Synced::start_held(&["a.txt"], held).await;
+        s.rename_seen("a.txt", "b.txt").await;
+        s.write("a.txt", b"v1");
+        s.wait_row("a.txt").await;
+        s.release(held);
+        s.nothing_waits().await;
+        assert_eq!(s.updates_received(), 0);
+        assert_eq!(s.conflicts(), []);
+        s.converges(&[("a.txt", "new", V1), ("b.txt", "a.txt", V0)])
+            .await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // a folder that Drive does not answer for
 // ---------------------------------------------------------------------------
 

@@ -28,6 +28,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::engine::RemoteFile;
 use crate::engine::staging::is_there;
 use crate::error::{Error, Result};
 use crate::state::Db;
@@ -159,6 +160,36 @@ pub async fn move_aside(
     Ok(())
 }
 
+/// Keep the new local file at `path`, that of `item`, as the local version of a conflict with
+/// `file`, which was just created on Drive under that name and is downloaded there.
+///
+/// Nothing is changed when it fails.
+pub async fn give_name_to(
+    db: &Db,
+    local_root: &Path,
+    item: ItemId,
+    path: &str,
+    file: &RemoteFile,
+) -> Result<()> {
+    let now = unix_now();
+    let local = local_root.join(path);
+    let aside = free_conflict_path(&local, now);
+    let to = strip_root(&aside, local_root)?;
+    tokio::fs::rename(&local, &aside).await?;
+    let given = clashes::give_name_to(db.connection(), item, (path, &to), file, now).await;
+    if !matches!(given, Ok(true)) {
+        tokio::fs::rename(&aside, &local).await?;
+        given?;
+        return Err(Error::Mapping(format!("{path} has just changed")));
+    }
+    tracing::warn!(
+        canonical = %path,
+        conflict = %to,
+        "a file just created on Drive has the name of a new local one, which is kept as a conflict"
+    );
+    Ok(())
+}
+
 /// [`conflict_path_for`], later by as many seconds as it takes for nothing to be there: a file
 /// can have two conflicts within a second.
 fn free_conflict_path(canonical: &Path, mut unix_now: i64) -> PathBuf {
@@ -172,7 +203,7 @@ fn free_conflict_path(canonical: &Path, mut unix_now: i64) -> PathBuf {
 }
 
 /// Whether the rename of `from`, the path of `item`, to `to` is the one [`open_conflict`]
-/// or [`move_aside`] made. The user can make the same one later: `from` then holds nothing any more, while
+/// [`move_aside`] or [`give_name_to`] made. The user can make the same one later: `from` then holds nothing any more, while
 /// the version from Drive is there, or on its way, after the daemon's.
 pub async fn set_aside(
     db: &Db,

@@ -9,10 +9,9 @@
 //! `changes.getStartPageToken` baseline so the continuous-sync loop only sees
 //! events that happened *after* the initial pass.
 //!
-//! Conflict handling on `both` files is intentionally minimal at this stage: if the
-//! md5 matches we just record the pair in `sync_item`; if it doesn't, we log and
-//! defer the divergence to the continuous-sync conflict path. The integration suite
-//! covers the md5-match shortcut.
+//! A file that is on both sides with the same md5 is only recorded in `sync_item`. With
+//! another content it is queued like a new local file, whose upload opens a conflict: the one
+//! from Drive keeps the name.
 
 pub mod conflict;
 pub mod continuous;
@@ -93,10 +92,12 @@ pub async fn initial(
     let local_files: Vec<&LocalEntry> = local_entries.iter().filter(|e| !e.is_dir).collect();
     let remote_files: Vec<&RemoteEntry> = remote_entries.iter().filter(|e| !e.is_dir).collect();
 
-    let remote_by_path: HashMap<&str, &RemoteEntry> = remote_files
-        .iter()
-        .map(|r| (r.relative_path.as_str(), *r))
-        .collect();
+    // Drive can have several files of the same name in a folder.
+    let mut remote_by_path: HashMap<&str, Vec<&RemoteEntry>> = HashMap::new();
+    for remote in &remote_files {
+        let same_path = remote_by_path.entry(&remote.relative_path).or_default();
+        same_path.push(remote);
+    }
     let local_paths: HashSet<&str> = local_files
         .iter()
         .map(|e| e.relative_path.as_str())
@@ -228,34 +229,44 @@ pub async fn initial(
         });
     }
 
-    // Both-sides files: md5-equal → record synced (no transfer); md5-differ →
-    // defer to the continuous-sync conflict handler (unchanged semantics).
+    // Both-sides files: the same content is recorded as synced, without any transfer. One
+    // that differs is only queued: the operations look at both sides just before they change
+    // anything. A new version from Drive of a file that an interrupted pass had synced is
+    // downloaded, anything else is a local change.
     for local in &local_files {
-        let Some(remote) = remote_by_path.get(local.relative_path.as_str()) else {
+        let path = local.relative_path.as_str();
+        let Some(on_drive) = remote_by_path.get(path) else {
             continue;
         };
-        if is_ignored(&ignore, &local.relative_path) {
+        if is_ignored(&ignore, path) {
             continue;
         }
-        let local_path = local_root.join(&local.relative_path);
+        let local_path = local_root.join(path);
         let (size, md5) = fingerprint::compute_local(&local_path).await?;
-        if remote.md5.as_deref() == Some(&md5) && remote.size == size {
-            record_synced_item(
-                db,
-                mapping_id,
-                &local.relative_path,
-                Some(remote.id.clone()),
-                size,
-                md5,
-            )
-            .await?;
+        let is_same = |r: &&&RemoteEntry| r.md5.as_deref() == Some(md5.as_str()) && r.size == size;
+        if let Some(same) = on_drive.iter().find(is_same) {
+            let id = Some(same.id.clone());
+            record_synced_item(db, mapping_id, path, id, size, md5).await?;
+            continue;
+        }
+        let row = items::get_by_relative_path(db.connection(), mapping_id, path).await?;
+        if let Some(row) = row.filter(|row| row.trashed_at.is_none())
+            && let Some(linked) = on_drive
+                .iter()
+                .find(|r| Some(&r.id) == row.remote_id.as_ref())
+            && let Some(remote_md5) = linked.md5.as_deref()
+            && row.synced_md5() != Some(remote_md5)
+        {
+            let payload = ops::encode_payload(&ops::DownloadPayload {
+                remote_id: linked.id.clone(),
+                size: linked.size,
+                md5: remote_md5.to_owned(),
+            });
+            let op = Operation::Download;
+            ops::enqueue(db.connection(), row.id, op, Some(&payload), unix_now()).await?;
         } else {
-            tracing::warn!(
-                relative_path = %local.relative_path,
-                local_md5 = %md5,
-                remote_md5 = ?remote.md5,
-                "fingerprint mismatch on both-sides file — deferring to continuous-sync conflict handler"
-            );
+            let event = WatchEvent::Modified(local_path);
+            continuous::apply_local(event, db, mapping_id, local_root, symlinks).await?;
         }
     }
 
@@ -506,7 +517,10 @@ pub async fn startup_local_scan(
     // Files we had synced that vanished locally while down → Deleted events.
     for item in items::list_for_mapping(db.connection(), mapping_id).await? {
         let abs = local_root.join(&item.relative_path);
-        if item.remote_id.is_none() && std::fs::symlink_metadata(&abs).is_err() {
+        if item.remote_id.is_none()
+            && std::fs::symlink_metadata(&abs).is_err()
+            && ops::creation_of(db.connection(), item.id).await?.is_none()
+        {
             // Never sent, and there is nothing left to send.
             items::delete(db.connection(), item.id).await?;
             continue;

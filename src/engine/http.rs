@@ -158,9 +158,16 @@ pub(crate) async fn version_to_keep(
 
 #[async_trait::async_trait]
 impl SyncEngine for HttpEngine {
-    async fn upload(&self, local: &Path, remote_parent_id: &str, name: &str) -> Result<RemoteFile> {
+    async fn upload(
+        &self,
+        local: &Path,
+        remote_parent_id: &str,
+        name: &str,
+        id: &str,
+    ) -> Result<RemoteFile> {
         let content = tokio::fs::read(local).await?;
         let metadata = json!({
+            "id": id,
             "name": name,
             "parents": [remote_parent_id],
             "mimeType": Self::content_type_for(name),
@@ -282,7 +289,8 @@ impl SyncEngine for HttpEngine {
     ) -> Result<()> {
         for item in items {
             let src = local_root.join(&item.rel_path);
-            self.upload(&src, &item.remote_parent_id, &item.name)
+            let id = crate::drive::metadata::generate_id(&self.http).await?;
+            self.upload(&src, &item.remote_parent_id, &item.name, &id)
                 .await?;
         }
         Ok(())

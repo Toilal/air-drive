@@ -88,9 +88,9 @@ event-driven loops above are.
 <a id="sync-engine"></a>
 Application code never touches `rclone`'s CLI directly; it depends on the
 `SyncEngine` trait in `engine/mod.rs`. `RcloneEngine` drives the `rclone` binary
-via `tokio::process::Command` for creations, downloads and bulk transfers;
-operations on an existing Drive id (`update`, `move_remote`, `delete_remote`) go
-through the Drive API, since rclone addresses by path. A native Rust engine (`NativeEngine`) is the
+via `tokio::process::Command` for downloads and bulk transfers. What is about a given Drive
+id (`upload`, `update`, `move_remote`, `delete_remote`) goes through the Drive API, since
+rclone addresses by path. A native Rust engine (`NativeEngine`) is the
 long-term goal and must be substitutable without touching the rest of the
 daemon. See [`../../CLAUDE.md`](../../CLAUDE.md) §IV.
 
@@ -105,6 +105,11 @@ spawns would dominate. `RcloneEngine` realises them as one `rclone copy
 `--stats` progress streamed line-by-line to the `rclone` tracing target, visible
 at `info`); `HttpEngine` as a per-file loop. The reconciler still owns all policy
 — the engine only moves the exact paths it is handed.
+
+`upload` creates a file with the Drive id it is given, and never replaces anything. An id that
+Drive has already is an error of its own (`Error::is_id_taken`), so that a creation whose
+answer was lost can be repeated. See
+[Creating a file](sync-model.md#from-events-to-operations).
 
 `update` is told which versions it may replace. Every engine compares them with the one Drive
 has just before it sends anything, and sends nothing over another one. See

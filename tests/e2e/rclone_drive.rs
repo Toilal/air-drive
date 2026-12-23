@@ -45,6 +45,7 @@ mod common;
 use std::process::Command;
 
 use air_drive::drive::metadata;
+use air_drive::error::Error;
 
 /// Run a `Command`, return `(exit_code, stdout, stderr)`.
 fn run(mut cmd: Command) -> (i32, String, String) {
@@ -1119,6 +1120,54 @@ async fn e15_rapid_saves_keep_the_drive_id_and_the_local_file() {
 
     daemon.shutdown().await;
     fx.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// E16 — a new file sent twice with the same generated id is a single file
+// ---------------------------------------------------------------------------
+
+/// Creates a single file, right in the parent folder, and touches nothing else on Drive.
+#[tokio::test]
+#[ignore = "requires real Drive credentials — run via `cargo test -- --ignored`"]
+async fn e16_generated_id_is_taken_once_by_a_resumable_upload() {
+    skip_unless_configured!(cfg);
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let drive = common::real_drive(&cfg, tmp.path()).await;
+    let name = format!("air-drive-e2e-generated-id-{}.txt", common::mint_run_id());
+    let local = tmp.path().join(&name);
+    std::fs::write(&local, b"generated id").expect("write the local file");
+
+    let id = metadata::generate_id(&drive).await.expect("generate an id");
+    let file = serde_json::json!({ "id": id, "name": name, "parents": [cfg.parent_folder_id] });
+    let send = async || {
+        let mut source = tokio::fs::File::open(&local).await?;
+        drive
+            .post_upload_resumable(&file, "id,name,size,md5Checksum", &mut source)
+            .await
+    };
+    let first = send().await;
+    let second = send().await;
+    let found = metadata::get_file_raw(&drive, &id, "id,name,size,md5Checksum,trashed").await;
+
+    let path = format!("files/{id}");
+    let deleted = drive.delete(&path).await;
+    let left = metadata::get_file_raw(&drive, &id, "id").await;
+    eprintln!("[e2e] first: {first:?}\n[e2e] second: {second:?}\n[e2e] found: {found:?}");
+    eprintln!("[e2e] deleted: {deleted:?}\n[e2e] left: {left:?}");
+
+    let first = first.expect("Drive takes a generated id for a resumable upload");
+    assert_eq!(first["id"], id.as_str());
+    let conflict = second.expect_err("the id is taken");
+    assert!(
+        matches!(conflict, Error::DriveHttp { status: 409, .. }),
+        "{conflict:?}"
+    );
+    assert_eq!(
+        found.expect("the file")["md5Checksum"],
+        first["md5Checksum"]
+    );
+    deleted.expect("the file is deleted");
+    assert!(left.expect_err("nothing is left").is_not_accessible());
 }
 
 /// Hex-encoded lowercase MD5 — mirrors what Drive returns in `md5Checksum`.

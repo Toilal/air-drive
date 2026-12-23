@@ -99,8 +99,13 @@ pub struct DriveState {
     /// The folder Drive's alias `root` stands for.
     pub my_drive: Option<String>,
     pub updates: Updates,
+    pub creations: Creations,
     /// The status answered to a request for the metadata of these items.
     pub metadata_errors: HashMap<String, u16>,
+    /// How long the metadata of these items takes to arrive.
+    pub metadata_delays: HashMap<String, Duration>,
+    /// Trashed items that `files.list` still gives.
+    pub listed_late: Vec<String>,
     /// How many times `changes.list` was asked for.
     pub polls: usize,
 }
@@ -110,6 +115,15 @@ pub struct DriveState {
 pub struct Updates {
     /// How many it got so far.
     pub received: usize,
+    /// The answer is an error, that the HTTP layer does not retry.
+    pub answer_lost: bool,
+    /// How long the answer takes to arrive.
+    pub delay: Duration,
+}
+
+/// How the mock answers the creations of files, all of which it carries out.
+#[derive(Debug, Default)]
+pub struct Creations {
     /// The answer is an error, that the HTTP layer does not retry.
     pub answer_lost: bool,
     /// How long the answer takes to arrive.
@@ -143,8 +157,11 @@ impl DriveState {
             change_log: Vec::new(),
             downloads: Downloads::default(),
             updates: Updates::default(),
+            creations: Creations::default(),
             my_drive: None,
             metadata_errors: HashMap::new(),
+            metadata_delays: HashMap::new(),
+            listed_late: Vec::new(),
             polls: 0,
         }
     }
@@ -238,16 +255,18 @@ impl DriveState {
         }
     }
 
-    /// Tracks an upload that arrived via `files.create`. Returns the new ID.
+    /// Tracks an upload that arrived via `files.create`, with the ID it asks for if any.
+    /// Returns the new ID.
     pub fn record_upload(
         &mut self,
+        id: Option<String>,
         parent_id: Option<String>,
         name: String,
         mime_type: String,
         content: Vec<u8>,
     ) -> String {
         let md5 = hex_md5(&content);
-        let id = self.mint_id("file");
+        let id = id.unwrap_or_else(|| self.mint_id("file"));
         self.files.insert(
             id.clone(),
             DriveFile {
@@ -379,6 +398,13 @@ impl DriveMock {
         Mock::given(method("GET"))
             .and(wm_path("/drive/v3/files"))
             .respond_with(FilesListResponder(state.clone()))
+            .mount(&server)
+            .await;
+
+        // GET /drive/v3/files/generateIds — ids for files to be created with.
+        Mock::given(method("GET"))
+            .and(wm_path("/drive/v3/files/generateIds"))
+            .respond_with(GenerateIdsResponder(state.clone()))
             .mount(&server)
             .await;
 
@@ -631,7 +657,8 @@ impl Respond for AboutResponder {
 struct FilesListResponder(Arc<Mutex<DriveState>>);
 impl Respond for FilesListResponder {
     fn respond(&self, req: &Request) -> ResponseTemplate {
-        // Honour `q="'PARENT_ID' in parents and trashed = false"` if present.
+        // Honour `q="'PARENT_ID' in parents and trashed = false"` if present, and
+        // `name = 'NAME'` after it.
         let q = req
             .url
             .query_pairs()
@@ -640,16 +667,29 @@ impl Respond for FilesListResponder {
             .unwrap_or_default();
         let st = self.0.lock().unwrap();
         let parent = parse_parent_clause(&q).map(|id| st.real_id(id));
+        let name = q
+            .split_once("name = '")
+            .and_then(|(_, rest)| rest.strip_suffix('\''))
+            .map(|name| name.replace(r"\'", "'").replace(r"\\", r"\"));
         let files: Vec<Value> = match parent {
             Some(pid) => st
                 .children_of(&pid)
                 .into_iter()
-                .filter(|f| !f.trashed)
+                .filter(|f| !f.trashed || st.listed_late.contains(&f.id))
+                .filter(|f| name.as_ref().is_none_or(|name| f.name == *name))
                 .map(file_to_value)
                 .collect(),
             None => st.files.values().map(file_to_value).collect(),
         };
         ResponseTemplate::new(200).set_body_json(json!({ "files": files }))
+    }
+}
+
+struct GenerateIdsResponder(Arc<Mutex<DriveState>>);
+impl Respond for GenerateIdsResponder {
+    fn respond(&self, _req: &Request) -> ResponseTemplate {
+        let id = self.0.lock().unwrap().mint_id("file");
+        ResponseTemplate::new(200).set_body_json(json!({ "ids": [id] }))
     }
 }
 
@@ -662,7 +702,9 @@ impl Respond for FileMetadataResponder {
             return ResponseTemplate::new(*status);
         }
         match st.files.get(&id) {
-            Some(f) => ResponseTemplate::new(200).set_body_json(file_to_value(f)),
+            Some(f) => ResponseTemplate::new(200)
+                .set_delay(st.metadata_delays.get(&id).copied().unwrap_or_default())
+                .set_body_json(file_to_value(f)),
             None => ResponseTemplate::new(404).set_body_json(json!({
                 "error": { "code": 404, "message": "File not found" }
             })),
@@ -720,9 +762,18 @@ impl Respond for MultipartUploadResponder {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let parent = parent.map(|id| st.real_id(id));
-        let id = st.record_upload(parent, name, mime, content);
+        let id = metadata["id"].as_str().map(str::to_owned);
+        if id.as_ref().is_some_and(|id| st.files.contains_key(id)) {
+            return ResponseTemplate::new(409);
+        }
+        let id = st.record_upload(id, parent, name, mime, content);
+        if st.creations.answer_lost {
+            return ResponseTemplate::new(400);
+        }
         let f = st.files.get(&id).cloned().expect("just inserted");
-        ResponseTemplate::new(200).set_body_json(file_to_value(&f))
+        ResponseTemplate::new(200)
+            .set_delay(st.creations.delay)
+            .set_body_json(file_to_value(&f))
     }
 }
 
@@ -754,7 +805,7 @@ impl Respond for FilesCreateResponder {
         let id = if mime == "application/vnd.google-apps.folder" {
             st.insert_folder(parent.as_deref(), &name)
         } else {
-            st.record_upload(parent, name, mime, Vec::new())
+            st.record_upload(None, parent, name, mime, Vec::new())
         };
         let f = st.files.get(&id).cloned().expect("just inserted");
         ResponseTemplate::new(200).set_body_json(file_to_value(&f))

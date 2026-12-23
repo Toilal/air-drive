@@ -31,7 +31,9 @@ use crate::daemon::moves;
 use crate::daemon::pause::PauseState;
 use crate::drive::changes::RemoteChange;
 use crate::drive::http::DriveHttp;
+use crate::drive::metadata::{self, DriveFileMeta};
 use crate::drive::root::RemoteRoot;
+use crate::engine::http::parse_remote_file;
 use crate::engine::staging::{FileState, Staged, is_there};
 use crate::engine::{Deleted, RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
@@ -41,7 +43,9 @@ use crate::state::clashes::{self, Settled};
 use crate::state::items;
 use crate::state::mapping::MappingId;
 use crate::state::meta::{self, BlockedKind};
-use crate::state::ops::{self, MAX_ATTEMPTS, OpId, Operation, PARKED_FOREVER, PendingOperation};
+use crate::state::ops::{
+    self, Creation, MAX_ATTEMPTS, OpId, Operation, PARKED_FOREVER, PendingOperation,
+};
 use crate::state::renames;
 use crate::state::unix_now;
 use crate::watch::{RENAME_CORRELATION_TTL, WatchEvent, debounce};
@@ -564,84 +568,71 @@ async fn execute(
                 return Ok(());
             }
 
-            ops::record_sending(conn, op, &md5).await?;
-            match item.remote_id.as_deref() {
-                Some(rid) => {
-                    // A retry sends nothing when Drive has the content already, so that is
-                    // not a version to replace.
-                    let mut replaces = maybe_sent;
-                    replaces.extend(item.synced_md5().map(str::to_owned));
-                    replaces.retain(|version| *version != md5);
-                    // Mark the existing remote ID as in-flight so the poller's
-                    // `apply_remote` skips the change event Drive will emit for
-                    // this update. Guard drops at function return → set cleared
-                    // automatically, even on the error path.
-                    let guard = in_flight.mark(rid);
-                    let updated = engine.update(rid, &local, &replaces).await;
-                    if !matches!(updated, Ok(Updated::Sent(_))) {
-                        let _applying = batch_gate.lock().await;
-                        if let Some(change) = guard.into_skipped() {
-                            apply_skipped(db, &item, local_root, in_flight, change).await;
-                        }
-                    }
-                    let on_drive = match updated? {
-                        Updated::OtherVersion(version) if version.md5.as_ref() != Some(&md5) => {
-                            fetch_version(db, item.id, version).await?;
-                            return ops::settle_uploads(conn, op).await;
-                        }
-                        Updated::Sent(file) | Updated::OtherVersion(file) => file,
-                    };
-                    let (size, md5) = uploaded_fingerprint(on_drive, size, md5);
-                    items::update_fingerprint(
-                        db.connection(),
-                        item.id,
-                        Some(size),
-                        Some(&md5),
-                        unix_now(),
-                    )
-                    .await?;
-                }
-                None => {
-                    let (parent_rel, name) = split_parent(&item.relative_path);
-                    let parent_id = ensure_remote_folder(
-                        engine,
-                        http,
-                        db,
-                        item.mapping_id,
-                        local_root,
-                        remote_root,
-                        parent_rel,
-                    )
-                    .await?;
-                    let rf = engine.upload(&local, &parent_id, name).await?;
-                    // Now we know the brand-new remote id — register it as
-                    // in-flight before any other state mutation. The poller may
-                    // already have noticed the create between `engine.upload`
-                    // returning and this `mark` call (a few µs at most); for
-                    // that microscopic window the sync_item's UNIQUE
-                    // constraint on (mapping_id, relative_path) blocks a
-                    // duplicate insert. The mark guarantees subsequent ticks
-                    // skip the echo cleanly.
-                    let _guard = in_flight.mark(&rf.id);
-                    renames::link_remote(
-                        db.connection(),
-                        item.id,
-                        &rf.id,
-                        &item.relative_path,
-                        unix_now(),
-                    )
-                    .await?;
-                    let (size, md5) = uploaded_fingerprint(rf, size, md5);
-                    items::update_fingerprint(
-                        db.connection(),
-                        item.id,
-                        Some(size),
-                        Some(&md5),
-                        unix_now(),
-                    )
-                    .await?;
+            if item.remote_id.is_none() {
+                let (parent_rel, _) = split_parent(&item.relative_path);
+                let parent_id = ensure_remote_folder(
+                    engine,
+                    http,
+                    db,
+                    item.mapping_id,
+                    local_root,
+                    remote_root,
+                    parent_rel,
+                )
+                .await?;
+                let new = NewFile {
+                    db,
+                    engine,
+                    http,
+                    local_root,
+                    in_flight,
+                    batch_gate,
+                    item: &item,
+                    parent_id: &parent_id,
+                    size,
+                    md5: &md5,
+                    sent: &maybe_sent,
+                };
+                match new.upload(op).await? {
+                    FirstUpload::Settled => return ops::settle_uploads(conn, op).await,
+                    FirstUpload::Linked => item = item_of(db, op).await?,
                 }
             }
+            let Some(rid) = item.remote_id.as_deref() else {
+                return Err(Error::Mapping(format!(
+                    "{} is not on Drive",
+                    item.relative_path
+                )));
+            };
+
+            ops::record_sending(conn, op.id, &md5).await?;
+            // A retry sends nothing when Drive has the content already, so that is
+            // not a version to replace.
+            let mut replaces = maybe_sent;
+            replaces.extend(item.synced_md5().map(str::to_owned));
+            replaces.retain(|version| *version != md5);
+            // Mark the existing remote ID as in-flight so the poller's
+            // `apply_remote` skips the change event Drive will emit for
+            // this update. Guard drops at function return → set cleared
+            // automatically, even on the error path.
+            let guard = in_flight.mark(rid);
+            let updated = engine.update(rid, &local, &replaces).await;
+            if !matches!(updated, Ok(Updated::Sent(_))) {
+                let _applying = batch_gate.lock().await;
+                if let Some(change) = guard.into_skipped() {
+                    apply_skipped(db, &item, local_root, in_flight, change).await;
+                }
+            }
+            let on_drive = match updated? {
+                Updated::OtherVersion(version) if version.md5.as_ref() != Some(&md5) => {
+                    fetch_version(db, item.id, version).await?;
+                    return ops::settle_uploads(conn, op).await;
+                }
+                Updated::Sent(file) | Updated::OtherVersion(file) => file,
+            };
+            let (size, md5) = uploaded_fingerprint(on_drive, size, md5);
+            items::update_fingerprint(db.connection(), item.id, Some(size), Some(&md5), unix_now())
+                .await?;
             items::mark_synced_if_pending(db.connection(), item.id).await?;
             ops::settle_uploads(conn, op).await?;
         }
@@ -662,6 +653,12 @@ async fn execute(
                 && keep_for_downloads(db, batch_gate, local_root, op).await?
             {
                 return Ok(());
+            }
+            // An upload without an answer may have created it.
+            if let Some(creation) = ops::creation_of(db.connection(), item.id).await?
+                && link_creation(db, http, item.id, &creation).await?
+            {
+                item = item_of(db, op).await?;
             }
             if let Some(rid) = &item.remote_id {
                 // Mark in-flight so the poller's `removed`/`trashed` echo doesn't
@@ -700,7 +697,7 @@ async fn execute(
                     // neither side re-syncs it. Either branch finishes the op (no
                     // retry on a permanent permission error).
                     Err(e) if e.is_insufficient_permissions() => {
-                        match crate::drive::metadata::remove_from_my_drive(http, rid).await {
+                        match metadata::remove_from_my_drive(http, rid).await {
                             Ok(()) => {
                                 tracing::info!(
                                     relative_path = %item.relative_path,
@@ -731,7 +728,7 @@ async fn execute(
                     Err(e) => return Err(e),
                 }
             } else {
-                // Never reached Drive — just drop the row.
+                // Not on Drive — just drop the row.
                 items::delete(db.connection(), item.id).await?;
             }
         }
@@ -812,7 +809,7 @@ async fn execute(
             let stays = op.payload.is_some()
                 && ops::decode_payload::<ops::RenameRemotePayload>(&op.payload)?.in_place;
             let current = match stays {
-                true => crate::drive::metadata::parents_of(http, rid).await?,
+                true => metadata::parents_of(http, rid).await?,
                 false => Vec::new(),
             };
             let new_parent_id = match current.into_iter().next() {
@@ -868,6 +865,204 @@ async fn execute(
         }
     }
     Ok(())
+}
+
+/// A local file that is not linked to a Drive one yet, about to be uploaded.
+struct NewFile<'a> {
+    db: &'a Db,
+    engine: &'a Arc<dyn SyncEngine>,
+    http: &'a DriveHttp,
+    local_root: &'a Path,
+    in_flight: &'a InFlightOps,
+    batch_gate: &'a Mutex<()>,
+    item: &'a items::SyncItem,
+    /// The Drive folder it goes to.
+    parent_id: &'a str,
+    size: i64,
+    md5: &'a str,
+    /// The md5 of what earlier attempts tried to send.
+    sent: &'a [String],
+}
+
+/// What the first upload of a file came to.
+enum FirstUpload {
+    /// It was created, or set aside for another file to keep its name.
+    Settled,
+    /// It is linked to a file that Drive had already, to be updated like any other.
+    Linked,
+}
+
+impl NewFile<'_> {
+    /// Create the file on Drive, unless an earlier attempt did, or its name was just taken
+    /// there.
+    ///
+    /// What is created is recorded first, for it to be created once whatever happens to the
+    /// answers.
+    async fn upload(&self, op: &PendingOperation) -> Result<FirstUpload> {
+        let conn = self.db.connection();
+        let path = &self.item.relative_path;
+        let earlier = ops::creation_of(conn, self.item.id).await?;
+        if let Some(creation) = &earlier {
+            let linking = link_creation(self.db, self.http, self.item.id, creation);
+            if self.while_marked(&creation.id, linking).await? {
+                return Ok(FirstUpload::Linked);
+            }
+        }
+        for file in self.namesakes().await? {
+            let taking = self.take(&file.id);
+            if let Some(taken) = self.while_marked(&file.id, taking).await? {
+                return Ok(taken);
+            }
+        }
+
+        let id = match earlier {
+            Some(creation) => creation.id,
+            None => metadata::generate_id(self.http).await?,
+        };
+        let path = path.clone();
+        let creation = Creation { id, path };
+        ops::record_creation(conn, op.id, &creation).await?;
+        ops::record_sending(conn, op.id, self.md5).await?;
+        self.while_marked(&creation.id, self.create(&creation))
+            .await
+    }
+
+    /// Run `work` about a Drive file, then apply the change of it that was read meanwhile.
+    async fn while_marked<T>(
+        &self,
+        remote_id: &str,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let guard = self.in_flight.mark(remote_id);
+        let done = work.await;
+        let _applying = self.batch_gate.lock().await;
+        if let Some(change) = guard.into_skipped() {
+            apply_skipped(self.db, self.item, self.local_root, self.in_flight, change).await;
+        }
+        done
+    }
+
+    async fn create(&self, creation: &Creation) -> Result<FirstUpload> {
+        let (conn, item) = (self.db.connection(), self.item.id);
+        let (_, name) = split_parent(&creation.path);
+        let local = self.local_root.join(&creation.path);
+        let uploading = self
+            .engine
+            .upload(&local, self.parent_id, name, &creation.id);
+        let file = match uploading.await {
+            Err(e) if e.is_id_taken() => {
+                if link_creation(self.db, self.http, item, creation).await? {
+                    return Ok(FirstUpload::Linked);
+                }
+                ops::forget_creation(conn, item).await?;
+                return Err(e);
+            }
+            uploaded => uploaded?,
+        };
+        renames::link_remote(conn, item, &file.id, &creation.path, unix_now()).await?;
+        let (size, md5) = uploaded_fingerprint(file, self.size, self.md5.to_owned());
+        self.record(size, &md5).await?;
+        Ok(FirstUpload::Settled)
+    }
+
+    /// The Drive files of this name that no item is about, those with a content of ours first.
+    /// The others are waiting to be renamed or deleted there.
+    async fn namesakes(&self) -> Result<Vec<DriveFileMeta>> {
+        let conn = self.db.connection();
+        let (_, name) = split_parent(&self.item.relative_path);
+        let mut found = Vec::new();
+        for file in metadata::children_named(self.http, self.parent_id, name).await? {
+            if file.md5.is_some()
+                && items::get_by_remote_id(conn, &file.id).await?.is_none()
+                && ops::created_by(conn, &file.id).await?.is_none()
+            {
+                found.push(file);
+            }
+        }
+        found.sort_by_key(|file| !self.is_ours(file.md5.as_deref()));
+        Ok(found)
+    }
+
+    /// Settle the item with a file that has its name on Drive: they are the same one when the
+    /// content is ours, else that file keeps the name. `None` when it is not there any more,
+    /// which a listing can be late to tell.
+    async fn take(&self, remote_id: &str) -> Result<Option<FirstUpload>> {
+        let path = &self.item.relative_path;
+        let there = OnDrive::find(self.http, remote_id).await?;
+        let Some(there) = there.filter(|f| f.is_at(self.parent_id, split_parent(path).1)) else {
+            return Ok(None);
+        };
+        let (file, id) = (there.file, self.item.id);
+        let _taking = self.batch_gate.lock().await;
+        let Some(md5) = file.md5.as_deref().filter(|md5| self.is_ours(Some(md5))) else {
+            conflict::give_name_to(self.db, self.local_root, id, path, &file).await?;
+            return Ok(Some(FirstUpload::Settled));
+        };
+        if !renames::link_found(self.db.connection(), id, &file.id, path).await? {
+            return Err(Error::Mapping(format!("{path} has just changed")));
+        }
+        self.record(file.size, md5).await?;
+        Ok(Some(FirstUpload::Linked))
+    }
+
+    fn is_ours(&self, md5: Option<&str>) -> bool {
+        md5.is_some_and(|md5| md5 == self.md5 || self.sent.iter().any(|sent| sent == md5))
+    }
+
+    async fn record(&self, size: i64, md5: &str) -> Result<()> {
+        let (conn, id) = (self.db.connection(), self.item.id);
+        items::update_fingerprint(conn, id, Some(size), Some(md5), unix_now()).await?;
+        items::mark_synced_if_pending(conn, id).await
+    }
+}
+
+/// Link an item to the file that an upload without an answer created. `false` when none did, or
+/// when it was deleted since.
+async fn link_creation(
+    db: &Db,
+    http: &DriveHttp,
+    item: items::ItemId,
+    creation: &Creation,
+) -> Result<bool> {
+    let Some(OnDrive { file, .. }) = OnDrive::find(http, &creation.id).await? else {
+        return Ok(false);
+    };
+    let (size, md5) = (Some(file.size), file.md5.as_deref());
+    renames::link_creation(db.connection(), item, creation, size, md5, unix_now()).await?;
+    Ok(true)
+}
+
+/// A file as Drive has it now, out of the trash.
+struct OnDrive {
+    file: RemoteFile,
+    name: String,
+    parents: Vec<String>,
+}
+
+impl OnDrive {
+    async fn find(http: &DriveHttp, remote_id: &str) -> Result<Option<Self>> {
+        let fields = "id,name,mimeType,size,md5Checksum,parents,trashed";
+        let found = match metadata::get_file_raw(http, remote_id, fields).await {
+            Ok(found) => found,
+            Err(e) if e.is_not_accessible() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if found["trashed"].as_bool() == Some(true) {
+            return Ok(None);
+        }
+        let parents = found["parents"].as_array().into_iter().flatten();
+        Ok(Some(Self {
+            file: parse_remote_file(&found)?,
+            name: found["name"].as_str().unwrap_or_default().to_owned(),
+            parents: parents
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect(),
+        }))
+    }
+
+    fn is_at(&self, parent_id: &str, name: &str) -> bool {
+        self.name == name && self.parents.iter().any(|id| id == parent_id)
+    }
 }
 
 /// The md5 of the versions of a file that its deletion is about. `None` stands for any: the
@@ -1228,7 +1423,7 @@ async fn ensure_remote_folder(
             format!("{cumulative}/{seg}")
         };
         let row = items::get_by_relative_path(db.connection(), mapping_id, &cumulative).await?;
-        let children = crate::drive::metadata::list_children(http, &current).await?;
+        let children = metadata::list_children(http, &current).await?;
         let misnamed = renames::misnamed_on_drive(db.connection(), mapping_id).await?;
         if let Some(id) = row.as_ref().and_then(|r| r.remote_id.as_ref())
             && misnamed.contains(id)
@@ -1433,7 +1628,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl<F: Fn(&str) -> Result<()> + Send + Sync + 'static> SyncEngine for StubEngine<F> {
-        async fn upload(&self, _: &Path, _: &str, name: &str) -> Result<RemoteFile> {
+        async fn upload(&self, _: &Path, _: &str, name: &str, _: &str) -> Result<RemoteFile> {
             self.answer(name)
         }
         async fn update(&self, id: &str, _: &Path, _: &[String]) -> Result<Updated> {
@@ -1506,7 +1701,7 @@ mod tests {
             wiremock::Mock::given(wiremock::matchers::any())
                 .respond_with(
                     wiremock::ResponseTemplate::new(status)
-                        .set_body_json(serde_json::json!({ "files": [] })),
+                        .set_body_json(serde_json::json!({ "files": [], "ids": ["new"] })),
                 )
                 .mount(&self.drive)
                 .await;

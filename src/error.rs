@@ -149,6 +149,11 @@ impl Error {
         }
     }
 
+    /// Whether Drive refuses to create an item because it has one with that id already.
+    pub fn is_id_taken(&self) -> bool {
+        matches!(self, Error::DriveHttp { status: 409, .. })
+    }
+
     /// True for a Drive `403` whose body carries the `insufficientFilePermissions`
     /// reason: the authenticated user may not mutate this file (typically because
     /// they are not its owner — e.g. trying to trash a file merely shared with

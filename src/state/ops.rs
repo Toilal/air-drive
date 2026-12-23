@@ -134,12 +134,25 @@ pub struct RenamePayload {
     pub folder_id: Option<String>,
 }
 
+/// A Drive file about to be created. Whether it was is only known once Drive answers.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Creation {
+    /// Its id, made beforehand.
+    pub id: String,
+    /// The relative path of the local file when it was sent.
+    pub path: String,
+}
+
 /// Payload for `Upload`, from its first attempt on.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct UploadPayload {
     /// The md5 of each content it tried to send, for Drive may have got one although no
     /// answer came.
+    #[serde(default)]
     pub sent: Vec<String>,
+    /// The Drive file it creates, when the item has none (see [`record_creation`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creates: Option<Creation>,
 }
 
 /// Payload for `RenameRemote`. Without one, the Drive item is moved to where its row is when
@@ -416,20 +429,108 @@ pub async fn drop_older(conn: &Connection, op: &PendingOperation) -> Result<()> 
 }
 
 /// Record in an `Upload` the md5 of what it is about to send (see [`UploadPayload`]).
-pub async fn record_sending(conn: &Connection, op: &PendingOperation, md5: &str) -> Result<()> {
-    let mut payload = match op.payload {
-        Some(_) => decode_payload::<UploadPayload>(&op.payload)?,
-        None => UploadPayload::default(),
-    };
-    if payload.sent.iter().any(|sent| sent == md5) {
-        return Ok(());
-    }
-    payload.sent.push(md5.to_owned());
-    let (id, payload) = (op.id, encode_payload(&payload));
+pub async fn record_sending(conn: &Connection, op: OpId, md5: &str) -> Result<()> {
+    let md5 = md5.to_owned();
+    edit_upload(conn, op, move |payload| {
+        if !payload.sent.contains(&md5) {
+            payload.sent.push(md5);
+        }
+    })
+    .await
+}
+
+/// Keep in an `Upload` the Drive file it is about to create: whatever happens to the answer,
+/// that file is known by its id ([`creation_of`], [`created_by`]).
+pub async fn record_creation(conn: &Connection, op: OpId, creation: &Creation) -> Result<()> {
+    let creation = creation.clone();
+    edit_upload(conn, op, move |payload| payload.creates = Some(creation)).await
+}
+
+async fn edit_upload(
+    conn: &Connection,
+    op: OpId,
+    edit: impl FnOnce(&mut UploadPayload) + Send + 'static,
+) -> Result<()> {
     conn.call(move |c| {
+        let stored: Option<Option<String>> = c
+            .query_row(
+                "SELECT payload FROM pending_operation WHERE id = ?1",
+                [op.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut payload = match stored {
+            None => return Ok(Ok(())),
+            Some(None) => UploadPayload::default(),
+            Some(stored) => match decode_payload(&stored) {
+                Ok(payload) => payload,
+                Err(e) => return Ok(Err(e)),
+            },
+        };
+        edit(&mut payload);
         c.execute(
             "UPDATE pending_operation SET payload = ?1 WHERE id = ?2",
-            params![payload, id.0],
+            params![encode_payload(&payload), op.0],
+        )?;
+        Ok(Ok(()))
+    })
+    .await?
+}
+
+/// The Drive file that may have been created for an item which is not linked to it.
+pub async fn creation_of(conn: &Connection, item: ItemId) -> Result<Option<Creation>> {
+    conn.call(move |c| Ok(creation_in(c, item)?))
+        .await
+        .map_err(Into::into)
+}
+
+/// [`creation_of`], within a transaction.
+pub(super) fn creation_in(
+    conn: &rusqlite::Connection,
+    item: ItemId,
+) -> rusqlite::Result<Option<Creation>> {
+    conn.query_row(
+        "SELECT o.payload ->> '$.creates.id', o.payload ->> '$.creates.path'
+         FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+         WHERE i.id = ?1 AND i.remote_id IS NULL AND o.payload ->> '$.creates.id' IS NOT NULL
+         ORDER BY o.id LIMIT 1",
+        [item.0],
+        |r| {
+            Ok(Creation {
+                id: r.get(0)?,
+                path: r.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// The item a Drive file was created for, when it is not linked to it yet.
+pub async fn created_by(conn: &Connection, remote_id: &str) -> Result<Option<(ItemId, Creation)>> {
+    let id = remote_id.to_owned();
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT i.id, o.payload ->> '$.creates.path'
+             FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+             WHERE i.remote_id IS NULL AND o.payload ->> '$.creates.id' = ?1
+             ORDER BY o.id LIMIT 1",
+            [&id],
+            |r| Ok((ItemId(r.get(0)?), r.get(1)?)),
+        )
+        .optional()?
+        .map(|(item, path)| (item, Creation { id, path })))
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Forget the Drive file to create for an item, for the next attempt to make another one.
+pub async fn forget_creation(conn: &Connection, item: ItemId) -> Result<()> {
+    conn.call(move |c| {
+        c.execute(
+            "UPDATE pending_operation SET payload = json_remove(payload, '$.creates')
+             WHERE sync_item_id = ?1 AND payload IS NOT NULL",
+            [item.0],
         )?;
         Ok(())
     })
@@ -1152,9 +1253,7 @@ mod tests {
             (done, "v3"),
             (later, "v4"),
         ] {
-            record_sending(conn, &get(&db, op).await, md5)
-                .await
-                .unwrap();
+            record_sending(conn, op, md5).await.unwrap();
         }
         let mut sent = maybe_sent(conn, item).await.unwrap();
         sent.sort();
@@ -1166,6 +1265,40 @@ mod tests {
         assert!(maybe_sent(conn, item).await.unwrap().is_empty());
         let left: Vec<_> = all(conn).await.unwrap().iter().map(|op| op.id).collect();
         assert_eq!(left, [later]);
+    }
+
+    #[tokio::test]
+    async fn the_file_being_created_is_kept_until_its_item_is_linked_to_it() {
+        let (_tmp, db, item) = open_temp_with_item().await;
+        let conn = db.connection();
+        items::detach_remote(conn, item).await.unwrap();
+        let first = queue(&db, item, Operation::Upload, 1, 9).await;
+        queue(&db, item, Operation::Upload, 0, 1).await;
+        assert_eq!(creation_of(conn, item).await.unwrap(), None);
+
+        let creation = Creation {
+            id: "new".to_owned(),
+            path: "a.txt".to_owned(),
+        };
+        record_creation(conn, first, &creation).await.unwrap();
+        record_sending(conn, first, "v1").await.unwrap();
+        assert_eq!(
+            creation_of(conn, item).await.unwrap().as_ref(),
+            Some(&creation)
+        );
+        assert_eq!(maybe_sent(conn, item).await.unwrap(), ["v1"]);
+        let by = created_by(conn, "new").await.unwrap();
+        assert_eq!(by, Some((item, creation)));
+        assert_eq!(created_by(conn, "other").await.unwrap(), None);
+
+        items::set_remote_id(conn, item, "new").await.unwrap();
+        assert_eq!(creation_of(conn, item).await.unwrap(), None);
+        assert_eq!(created_by(conn, "new").await.unwrap(), None);
+
+        items::detach_remote(conn, item).await.unwrap();
+        forget_creation(conn, item).await.unwrap();
+        assert_eq!(creation_of(conn, item).await.unwrap(), None);
+        assert_eq!(maybe_sent(conn, item).await.unwrap(), ["v1"]);
     }
 
     #[tokio::test]

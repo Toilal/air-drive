@@ -14,7 +14,9 @@
 //!
 //! Subcommands:
 //!
-//! - **upload**: `rclone copyto <local> airdrive:<parent_id>/<name> --drive-root-folder-id <parent_id>`
+//! - **upload**: via `DriveHttp`, a resumable upload that creates the file with an id made
+//!   beforehand. Not rclone: `rclone copyto` replaces a file that has the name already, and
+//!   leaves no way to tell whether a creation whose answer was lost went through.
 //! - **download**: stages via [`super::staging`] then `rclone copyto airdrive:<id> <stage>`
 //! - **update**: by id via `DriveHttp`, a resumable upload. Not rclone: when the local
 //!   file changes mid-transfer, `rclone copyto` sees a checksum mismatch, removes the
@@ -81,8 +83,9 @@ const REMOTE_NAME: &str = "airdrive";
 
 /// rclone-backed sync engine.
 ///
-/// Every transfer goes through the rclone binary so we get its chunked /
-/// parallel / resumable machinery for both directions. For downloads we have
+/// Downloads and bulk transfers go through the rclone binary so we get its chunked /
+/// parallel / resumable machinery. A file is created or updated through the Drive API, by its
+/// id. For downloads we have
 /// to do a one-shot `files.get` against DriveHttp first because rclone's
 /// Drive backend addresses by path, not by id, and we want to fetch by id;
 /// the lookup gives us the file's name + parent id, which we then plug into
@@ -325,32 +328,29 @@ fn format_token_json(creds: &RcloneToken) -> String {
 
 #[async_trait::async_trait]
 impl SyncEngine for RcloneEngine {
-    async fn upload(&self, local: &Path, remote_parent_id: &str, name: &str) -> Result<RemoteFile> {
-        let mut cmd = self.base_command().await?;
-        cmd.arg("copyto")
-            .arg(local)
-            // Follow symlinks so a `[watch].symlinks = follow` source uploads the
-            // target's bytes. A no-op for regular files, and the watcher / walker
-            // only ever hand us paths it already decided to sync, so this never
-            // pulls in a link we meant to skip.
-            .arg("--copy-links")
-            .arg(format!("{REMOTE_NAME}:{name}"))
-            .arg("--drive-root-folder-id")
-            .arg(remote_parent_id);
-        self.run(cmd).await?;
-
-        // rclone's `copyto` doesn't print the created file's metadata. Re-fetch via
-        // `rclone lsjson` to get id+size+md5. Done in a second invocation — chatty
-        // but correct, and only on the first sync (subsequent updates reuse the id).
-        let mut probe = self.base_command().await?;
-        probe
-            .arg("lsjson")
-            .arg("--hash")
-            .arg(format!("{REMOTE_NAME}:{name}"))
-            .arg("--drive-root-folder-id")
-            .arg(remote_parent_id);
-        let raw = self.run(probe).await?;
-        parse_lsjson_single(&raw)
+    async fn upload(
+        &self,
+        local: &Path,
+        remote_parent_id: &str,
+        name: &str,
+        id: &str,
+    ) -> Result<RemoteFile> {
+        let mut source = tokio::fs::File::open(local).await?;
+        // Drive finds the type by itself when the name does not tell it. A `.gdoc` is a
+        // file like any other: with the type its name tells, Drive would make a document of it.
+        let mime = mime_guess::from_path(name)
+            .first_raw()
+            .filter(|mime| !crate::reconcile::shortcut::is_native(mime))
+            .map(str::to_owned);
+        let mut metadata = content_metadata(&source, mime).await?;
+        metadata.insert("id".to_owned(), id.into());
+        metadata.insert("name".to_owned(), name.into());
+        metadata.insert("parents".to_owned(), vec![remote_parent_id].into());
+        let file = self
+            .http
+            .post_upload_resumable(&metadata.into(), FILE_FIELDS, &mut source)
+            .await?;
+        parse_remote_file(&file)
     }
 
     async fn update(&self, remote_id: &str, local: &Path, replaces: &[String]) -> Result<Updated> {
@@ -360,25 +360,11 @@ impl SyncEngine for RcloneEngine {
             OnDrive::Other(version) => return Ok(Updated::OtherVersion(version)),
             OnDrive::InTrash => return Err(in_trash(remote_id)),
         };
-        let mut metadata = serde_json::Map::new();
-        // Pin the current MIME type: without one, Drive re-detects it from the bytes.
-        if let Some(mime) = mime {
-            metadata.insert("mimeType".to_owned(), mime.into());
-        }
-        let modified = source.metadata().await?.modified()?;
-        if let Ok(ts) = time::OffsetDateTime::from(modified)
-            .format(&time::format_description::well_known::Rfc3339)
-        {
-            metadata.insert("modifiedTime".to_owned(), ts.into());
-        }
+        // Without the current MIME type, Drive finds one again from the bytes.
+        let metadata = content_metadata(&source, mime).await?;
         let file = self
             .http
-            .patch_upload_resumable(
-                remote_id,
-                &serde_json::Value::Object(metadata),
-                "id,mimeType,size,md5Checksum",
-                &mut source,
-            )
+            .patch_upload_resumable(remote_id, &metadata.into(), FILE_FIELDS, &mut source)
             .await?;
         parse_remote_file(&file).map(Updated::Sent)
     }
@@ -575,39 +561,25 @@ impl SyncEngine for RcloneEngine {
     }
 }
 
-/// Parse a single entry from `rclone lsjson --hash` output. The command outputs a JSON
-/// array; we expect exactly one element here (we list a single named target).
-fn parse_lsjson_single(raw: &[u8]) -> Result<RemoteFile> {
-    let v: serde_json::Value = serde_json::from_slice(raw).map_err(|e| Error::Rclone {
-        stderr: format!("lsjson parse: {e}"),
-    })?;
-    let entry = v.get(0).ok_or_else(|| Error::Rclone {
-        stderr: "lsjson returned empty array after upload".into(),
-    })?;
-    let id = entry
-        .get("ID")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| Error::Rclone {
-            stderr: "lsjson entry missing `ID`".into(),
-        })?
-        .to_owned();
-    let mime = entry
-        .get("MimeType")
-        .and_then(|x| x.as_str())
-        .unwrap_or("application/octet-stream")
-        .to_owned();
-    let size = entry.get("Size").and_then(|x| x.as_i64()).unwrap_or(0);
-    let md5 = entry
-        .get("Hashes")
-        .and_then(|h| h.get("md5").or_else(|| h.get("MD5")))
-        .and_then(|x| x.as_str())
-        .map(str::to_owned);
-    Ok(RemoteFile {
-        id,
-        mime,
-        size,
-        md5,
-    })
+/// What Drive is asked to tell of a file it just got.
+const FILE_FIELDS: &str = "id,mimeType,size,md5Checksum";
+
+/// What is told to Drive along with the content of `source`.
+async fn content_metadata(
+    source: &tokio::fs::File,
+    mime: Option<String>,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let mut metadata = serde_json::Map::new();
+    if let Some(mime) = mime {
+        metadata.insert("mimeType".to_owned(), mime.into());
+    }
+    let modified = source.metadata().await?.modified()?;
+    if let Ok(ts) =
+        time::OffsetDateTime::from(modified).format(&time::format_description::well_known::Rfc3339)
+    {
+        metadata.insert("modifiedTime".to_owned(), ts.into());
+    }
+    Ok(metadata)
 }
 
 #[cfg(test)]
@@ -668,29 +640,6 @@ mod tests {
         assert!(s.contains(r#""expiry":"2030-06-01T12:00:00Z""#));
         assert!(s.contains(r#""refresh_token":"rt-123""#));
         assert!(!s.contains("2099-01-01"));
-    }
-
-    #[test]
-    fn parse_lsjson_single_extracts_id_size_md5() {
-        let raw =
-            br#"[{"ID":"abc","MimeType":"text/plain","Size":12,"Hashes":{"MD5":"deadbeef"}}]"#;
-        let f = parse_lsjson_single(raw).unwrap();
-        assert_eq!(f.id, "abc");
-        assert_eq!(f.size, 12);
-        assert_eq!(f.md5.as_deref(), Some("deadbeef"));
-    }
-
-    #[test]
-    fn parse_lsjson_single_reads_lowercase_hash_key() {
-        let raw = br#"[{"ID":"abc","Size":12,"Hashes":{"md5":"deadbeef"}}]"#;
-        let f = parse_lsjson_single(raw).unwrap();
-        assert_eq!(f.md5.as_deref(), Some("deadbeef"));
-    }
-
-    #[test]
-    fn parse_lsjson_single_rejects_empty_array() {
-        let raw = b"[]";
-        assert!(parse_lsjson_single(raw).is_err());
     }
 
     /// Token provider that returns a full credential bundle (refresh token + real
@@ -841,6 +790,35 @@ mod tests {
         engine.delete_remote("file-abc", None).await.unwrap();
     }
 
+    /// Drive would make a Google document of a file sent with such a type.
+    #[tokio::test]
+    async fn upload_leaves_out_the_type_of_a_google_document() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let refused = ResponseTemplate::new(400);
+        let mock = Mock::given(method("POST")).respond_with(refused);
+        mock.mount(&server).await;
+        let token = Arc::new(StaticToken::new("t"));
+        let http = DriveHttp::with_bases(token.clone(), server.uri(), server.uri()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (root, mode) = (dir.path().to_owned(), RemoteDeleteMode::Trash);
+        let engine = RcloneEngine::new(dummy_binary(), token, None, None, root, http, mode);
+        let local = dir.path().join("local");
+        std::fs::write(&local, b"{}").unwrap();
+        for name in ["a.gdoc", "a.gsheet", "a.gslides"] {
+            engine
+                .upload(&local, "folder", name, "new")
+                .await
+                .unwrap_err();
+        }
+        for request in server.received_requests().await.unwrap() {
+            let body = String::from_utf8_lossy(&request.body).into_owned();
+            assert!(!body.contains("mimeType"), "{body}");
+        }
+    }
+
     #[tokio::test]
     async fn update_overwrites_by_id_without_rclone() {
         use wiremock::matchers::{body_partial_json, body_string, method, path, query_param};
@@ -929,11 +907,17 @@ mod tests {
             let http = DriveHttp::with_bases(token.clone(), base.clone(), base).unwrap();
             let mut binary = dummy_binary();
             binary.path = PathBuf::from("false");
-            let root = PathBuf::from("/tmp/root");
+            let root = tempfile::tempdir().unwrap();
             let mode = RemoteDeleteMode::Trash;
-            let engine = RcloneEngine::new(binary, token, None, None, root, http, mode);
-            let local = Path::new("/tmp/root/a.txt");
-            engine.upload(local, "parent", "a.txt").await.unwrap_err()
+            let local = root.path().to_owned();
+            let engine = RcloneEngine::new(binary, token, None, None, local, http, mode);
+            let new = BulkUpload {
+                rel_path: "a.txt".to_owned(),
+                remote_parent_id: "parent".to_owned(),
+                name: "a.txt".to_owned(),
+            };
+            let uploaded = engine.bulk_upload(&[new], root.path(), "parent").await;
+            uploaded.unwrap_err()
         };
         let server = MockServer::start().await;
         for (status, expected) in [

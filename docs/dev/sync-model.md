@@ -155,6 +155,41 @@ parent chain), the row moves to `synced`; this is
 the state the shell overlay reads for its per-file emblem. Only `pending_*` rows
 are promoted — a `conflict` or `skipped` row keeps its state.
 
+**Creating a file.** A name is not unique in a Drive folder, and the file may have been
+created there since the last poll. Before a first upload (`runtime::NewFile`), the dispatcher
+therefore lists what the Drive folder has under that name, with one `files.list`. Files that
+have a row are left out: they are only waiting to be renamed or deleted there.
+
+| On Drive, under that name          | What is done                                               |
+| ---------------------------------- | ---------------------------------------------------------- |
+| nothing                            | the file is created                                        |
+| a file with the same content       | the row is linked to it, nothing is sent                   |
+| a file with a content this upload tried to send | the row is linked to it, and the content replaced |
+| a file with another content        | that file keeps the name: the local one is renamed to a [conflict](#conflicts) copy, which its row and its `upload` follow, and the file from Drive gets a row of its own and a `download` (`conflict::give_name_to`) |
+
+What Drive has without an md5, a folder or a Google Doc, does not count. A listing can be late:
+the file found is read again by its id, and one in the trash or renamed since does not count
+either.
+
+`SyncEngine::upload` creates the file through the Drive API, with an id made beforehand
+(`metadata::generate_id`) and kept in the payload of the `upload`, with the path sent, before
+anything is sent (`ops::record_creation`). An answer can be lost although the file was created.
+The row is then linked to it by that id (`renames::link_creation`), whatever the file is called
+by then, by the first that finds it:
+
+- **the change that reports it** (`apply_remote`), which is then applied like any other: a
+  rename or an edit made on Drive since is not lost;
+- **the next attempt**, which looks for the id before anything else. Drive also refuses to
+  create a second file with it (`409`, `Error::is_id_taken`). If the file was trashed since,
+  another id is made, and the file is created again.
+
+Until then, the row counts as one that may be on Drive. A local rename since the path sent
+queues a `rename_remote` once it is linked, a deletion queues a `delete_remote`, which looks for
+the id too, and a program that saves by renaming a new file over it updates it.
+
+A file created on Drive between the look-up and the upload leaves two files of the same name
+there, both kept.
+
 **Uploading an edit.** `update` replaces the content of the tracked Drive id with
 a resumable upload through the Drive API. Drive swaps the content only once every
 byte has arrived, so an interrupted transfer leaves the remote file as it was. It
@@ -416,6 +451,7 @@ One subtlety: a freshly **locally-created** file/folder is uploaded, and its
 `changes.list` echo can arrive *before* the upload op has written the new Drive
 id back onto the `sync_item` (so the by-`remote_id` lookup misses). To avoid
 re-importing our own creation (a duplicate / churn), `apply_remote` also checks
+the id kept in the queued uploads, which links the row, then
 the resolved path: if a row already exists there, the change is the echo of a
 local create whose remote-id link is still pending, and it is suppressed — the
 upload op owns linking the id.
@@ -501,21 +537,25 @@ their files for deleted. The pass:
    whose **name** matches a `[watch].ignore_patterns` glob — the same filter the
    continuous watcher applies, so a pattern means the same thing during bootstrap
    and steady state.
-5. Moves the `local-only` and `remote-only` sets in **two batched transfers** via
+5. Records the `both` files that have the same md5. With another one, the file from Drive
+   is to keep the name, but nothing is changed here: the local one is queued for `upload` as a
+   new file, which [finds the other one](#from-events-to-operations) on Drive.
+6. Moves the `local-only` and `remote-only` sets in **two batched transfers** via
    [`SyncEngine::bulk_upload`] / `bulk_download` (see
    [architecture](architecture.md#sync-engine)), then re-walks the remote once to
    record the uploaded files' Drive ids in `sync_item`.
-6. Captures a Drive `changes.getStartPageToken` baseline **last**, so the
+7. Captures a Drive `changes.getStartPageToken` baseline **last**, so the
    continuous loop only sees events that happened *after* the initial pass.
 
-For `both` files, an md5 match is recorded directly in `sync_item`; a mismatch
-is deferred to the continuous-sync conflict path. The reconciler owns every
-policy decision here — the engine only moves the exact paths it is handed, so the
-bulk transfer can never sync an ignored, conflicting, or native-Doc file.
+The reconciler owns every policy decision here — the engine only moves the exact paths it is
+handed, so the bulk transfer can never sync an ignored or native-Doc file, nor replace either
+version of a conflicting one.
 
 Persisting the cursor last means an interrupted initial pass leaves files copied
 but no cursor; the next `start` simply re-runs the (idempotent) pass — md5-equal
-files are recorded without re-transfer.
+files are recorded without re-transfer. A `both` file that such a pass had synced, and that
+changed on one side only since, is no conflict: its new version is uploaded, or queued for
+`download`.
 
 ## Conflicts
 
@@ -529,6 +569,10 @@ One is looked for when a change is read from Drive (`apply_remote`), and again w
 bytes of its [download](#from-events-to-operations) are there: the file may have been
 edited while it waited, was tried again, or while the daemon was stopped. An edit made before
 the change is read is not sent over it, and queues that download itself.
+
+A new local file whose name was just [taken on Drive](#from-events-to-operations) opens one too,
+as does each file that differs at the [initial reconciliation](#initial-reconciliation). The
+local file is one of its own there: its row goes with it.
 
 A file renamed on Drive to the name of a local one with another content opens one too. The
 renamed file keeps the name, and unlike the local version of an edit, the local file is one
