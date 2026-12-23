@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::state::items;
 use crate::state::mapping::MappingId;
 
-use super::{Db, RemoteEntry, continuous, record_synced_item};
+use super::{Db, RemoteEntry, continuous, ensure_same_folder, record_synced_item};
 
 /// A batch is over at that many files or bytes, whichever comes first.
 const BATCH_FILES: usize = 1000;
@@ -22,6 +22,8 @@ pub(super) struct Downloads<'a> {
     pub db: &'a Db,
     pub mapping_id: MappingId,
     pub local_root: &'a Path,
+    /// The identity of `local_root` when the first sync started.
+    pub folder: (u64, u64),
 }
 
 impl Downloads<'_> {
@@ -49,6 +51,7 @@ impl Downloads<'_> {
                 }
                 done => done?,
             }
+            ensure_same_folder(self.local_root, self.folder)?;
             for file in batch {
                 self.settle(file, self.received(file).await?).await?;
             }
@@ -217,6 +220,7 @@ mod tests {
                 db: &self.db,
                 mapping_id: self.mapping_id,
                 local_root: &self.root,
+                folder: super::super::identity_of(&self.root).unwrap(),
             }
         }
 

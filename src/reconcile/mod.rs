@@ -22,6 +22,7 @@ pub mod shortcut;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -92,6 +93,7 @@ pub async fn initial(
 
     // What changes on Drive from here on is for the first poll to report.
     let token = start_page_token(http).await?;
+    let folder = identity_of(local_root)?;
     let local_entries = walk_local(local_root, symlinks)?;
     let mut remote_entries = walk_remote(http, remote_root_id).await?;
     forget_what_moved(http, db, mapping_id, remote_root_id, &mut remote_entries).await?;
@@ -187,6 +189,7 @@ pub async fn initial(
         db,
         mapping_id,
         local_root,
+        folder,
     };
     let mut to_download: Vec<&RemoteEntry> = Vec::new();
     let mut uploads: Vec<String> = Vec::new();
@@ -314,11 +317,33 @@ pub async fn initial(
         }
     }
 
+    ensure_same_folder(local_root, folder)?;
+
     // 5. Persist the changes cursor last: without it, the next start makes the pass again.
     cursor::set(db.connection(), mapping_id, &token, unix_now()).await?;
     tracing::info!("initial reconciliation complete");
 
     Ok(())
+}
+
+/// The device and the inode of a folder.
+fn identity_of(folder: &Path) -> Result<(u64, u64)> {
+    let meta = std::fs::metadata(folder)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// Fail when another folder is at `root` than the one that had this identity: its disk was
+/// unmounted, or another one mounted there. The files recorded would be taken for deleted. As
+/// the cursor is not stored, the next start looks for them first.
+fn ensure_same_folder(root: &Path, identity: (u64, u64)) -> Result<()> {
+    if identity_of(root)? == identity {
+        return Ok(());
+    }
+    Err(Error::Mapping(format!(
+        "another folder is at `{}` since the first synchronization started: its disk was \
+         probably unmounted. It starts over at the next start",
+        root.display()
+    )))
 }
 
 async fn start_page_token(http: &DriveHttp) -> Result<String> {

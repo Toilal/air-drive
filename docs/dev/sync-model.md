@@ -576,6 +576,12 @@ What changes during the pass, which can last for hours, is synced after it:
   what the pass did itself. The rows tell the latter apart, like any other echo.
 - **On the computer**: the [start-up scan](#startup-catch-up) runs once the watcher is on.
 
+The pass fails when the folder at the local path is no longer the one it started with, as when
+its disk was unmounted: the scan would take every file recorded for deleted. This is looked at
+before the downloads are recorded, as they may be in the bare folder, and before the cursor is
+stored. The next start then [looks for the files](#none-of-the-synced-files-is-there) recorded
+before.
+
 The reconciler owns every policy decision here — the engine only moves the exact paths it is
 handed, so the transfers can never sync an ignored or native-Doc file, nor replace either
 version of a conflicting one.

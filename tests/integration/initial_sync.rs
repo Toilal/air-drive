@@ -1955,6 +1955,62 @@ async fn us1_17_nothing_is_done_after_a_first_pass_during_which_nothing_changed(
     assert_eq!(uploaded, 0);
 }
 
+/// As when the disk is unmounted: another folder is at the path, and gets what is downloaded.
+#[tokio::test]
+async fn us1_17_folder_replaced_during_the_first_pass_deletes_nothing_on_drive() {
+    for is_uploading in [false, true] {
+        let mock = DriveMock::start().await;
+        let root_id = mock.insert_folder(None, "Sync");
+        for name in ["a", "b"] {
+            mock.insert_file(Some(&root_id), name, b"v0");
+        }
+        let fx = fs_fixture();
+        fx.populate_local(&[("a", b"v0" as &[u8]), ("b", b"v0")]);
+        if is_uploading {
+            fx.populate_local(&[("mine", b"v0" as &[u8])]);
+        } else {
+            mock.insert_file(Some(&root_id), "last", b"v0");
+        }
+        seed(&fx, &root_id);
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.downloads.delay = SLOW;
+            st.creations.delay = SLOW;
+        }
+
+        let mut first = common::DaemonProcess::launch(&fx, &mock, &[]);
+        let is_transferring = common::wait_until(T_SETTLED, || async {
+            let downloads = mock.state.lock().unwrap().downloads.started;
+            downloads + mock.upload_count().await > 0
+        });
+        assert!(is_transferring.await);
+        let disk = fx.local_dir.with_file_name("disk");
+        std::fs::rename(&fx.local_dir, &disk).unwrap();
+        std::fs::create_dir_all(fx.local_dir.join(".air-drive-partial/first-sync")).unwrap();
+        let changes = mock.state.lock().unwrap().change_log.len();
+        let mut status = None;
+        let ended = common::wait_until(T_SETTLED, || {
+            status = first.poll_alive();
+            std::future::ready(status.is_some())
+        });
+        assert!(ended.await);
+        assert!(!status.unwrap().success());
+
+        // The next start waits for the files, although the download is in the bare folder.
+        let second = common::DaemonProcess::launch(&fx, &mock, &[]);
+        let waits = common::wait_until(T_SETTLED, || async {
+            with_state_db(&fx, |c| {
+                let kind = "SELECT COALESCE(blocked_kind, '') = 'mapping' FROM state_meta";
+                c.query_row(kind, [], |r| r.get::<_, bool>(0)).unwrap()
+            })
+        });
+        let waits = waits.await;
+        second.kill().await;
+        assert!(waits, "{is_uploading}");
+        assert_eq!(mock.state.lock().unwrap().change_log.len(), changes);
+    }
+}
+
 #[tokio::test]
 async fn us1_17_interrupted_first_pass_starts_over_with_a_new_cursor() {
     let mock = DriveMock::start().await;
