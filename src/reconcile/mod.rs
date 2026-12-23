@@ -36,7 +36,7 @@ use crate::state::Db;
 use crate::state::clashes;
 use crate::state::conflicts;
 use crate::state::cursor;
-use crate::state::items::{self, ItemKind, ItemState, NewSyncItem, SyncItem};
+use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
 use crate::state::renames;
@@ -591,27 +591,18 @@ pub async fn missing_files(
             .push(conflict.conflict_relative_path);
     }
     let rows = items::list_for_mapping(conn, mapping_id).await?;
-    let mut renamed: Vec<(String, String)> = Vec::new();
-    for (_, id, to) in renames::queued_with_a_path(conn, mapping_id).await? {
-        if let Some(row) = rows.iter().find(|row| row.id == id) {
-            renamed.push((row.relative_path.clone(), to));
-        }
-    }
+    let renamed = renames::queued_with_a_path(conn, mapping_id).await?;
     let mut missing = Vec::new();
-    for item in rows {
+    for (item, on_disk) in rows.iter().zip(possible_paths(&rows, &renamed)) {
         if item.kind != ItemKind::File
             || (item.remote_id.is_none() && ops::creation_of(conn, item.id).await?.is_none())
         {
             continue;
         }
         let mut paths = set_aside.remove(&item.id.0).unwrap_or_default();
-        paths.push(item.relative_path.clone());
-        paths.extend(renamed.iter().filter_map(|(from, to)| {
-            let below = item.relative_path.strip_prefix(from.as_str())?;
-            (below.is_empty() || below.starts_with('/')).then(|| format!("{to}{below}"))
-        }));
-        let is_expected = deletion_is_to_queue(conn, &item, &ignore).await?
-            && !clashes::is_leaving(conn, &item).await?
+        paths.extend(on_disk);
+        let is_expected = deletion_is_to_queue(conn, item, &ignore).await?
+            && !clashes::is_leaving(conn, item).await?
             && !(item.is_import_pending()
                 && ops::is_queued(conn, item.id, Operation::Download).await?);
         if !is_expected {
@@ -623,6 +614,35 @@ pub async fn missing_files(
         missing.append(&mut paths);
     }
     Ok(missing)
+}
+
+/// The paths each row can be at on disk, given the renames that [`resume_local_renames`] has
+/// still to apply: each one or not, in their order.
+fn possible_paths(rows: &[SyncItem], renamed: &[(ops::OpId, ItemId, String)]) -> Vec<Vec<String>> {
+    let mut paths: Vec<_> = rows
+        .iter()
+        .map(|row| vec![row.relative_path.clone()])
+        .collect();
+    for (_, id, to) in renamed {
+        let Some(moved) = rows.iter().position(|row| row.id == *id) else {
+            continue;
+        };
+        let from = paths[moved].clone();
+        for paths in &mut paths {
+            for i in 0..paths.len() {
+                for from in &from {
+                    let Some(below) = paths[i].strip_prefix(from.as_str()) else {
+                        continue;
+                    };
+                    let path = format!("{to}{below}");
+                    if (below.is_empty() || below.starts_with('/')) && !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+    }
+    paths
 }
 
 /// What [`look_for`] sees.
@@ -1134,12 +1154,21 @@ mod tests {
     /// The queue as an earlier version left it, see [`resume_local_renames`].
     #[tokio::test]
     async fn a_file_renamed_by_an_earlier_version_is_found_at_its_new_path() {
-        let renames = [("d", "e"), ("d/sub", "e/s"), ("a.txt", "b.txt")];
+        let renames = [
+            ("d/sub/x.txt", "d/sub/y.txt"),
+            ("d/sub", "d/s"),
+            ("d", "e"),
+            ("a.txt", "b.txt"),
+            ("a.txt", "c.txt"),
+        ];
         for (on_disk, found) in [
             ("d/sub/x.txt", true),
             ("e/sub/x.txt", true),
             ("e/s/x.txt", true),
+            ("e/s/y.txt", true),
+            ("d/s/y.txt", true),
             ("b.txt", true),
+            ("c.txt", true),
             ("d2/y.txt", true),
             ("e2/y.txt", false),
             ("stray.txt", false),
