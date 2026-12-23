@@ -113,7 +113,9 @@ pub async fn initial(
         .collect();
     for folder in folders {
         let local = local_root.join(&folder.relative_path);
-        if classify_local(&local, local_root, symlinks) == Some(LocalKind::File) {
+        if classify_local(&local, local_root, symlinks) == Some(LocalKind::File)
+            && links::find(local_root, &folder.relative_path, symlinks).is_none()
+        {
             let entries = (&mut local_entries, remote_entries.as_mut_slice());
             give_name_to_folder(db, mapping_id, local_root, &folder, entries).await?;
         }

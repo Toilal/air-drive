@@ -278,23 +278,31 @@ async fn nothing_is_written_through_a_link_at_the_path_of_a_folder_of_drive() {
             s.run().await;
         }
         std::fs::create_dir(s.outside("d")).unwrap();
+        std::fs::write(s.outside("d/sub"), "mine").unwrap();
         s.link("d", "d");
         s.link("gone", "gone");
         let d = s.add_folder("d");
         s.add_file(&d, "a.txt", "theirs");
         let gone = s.add_folder("gone");
         s.add_file(&gone, "b.txt", "theirs");
+        let sub = s.mock.insert_folder(Some(&d), "sub");
+        s.add_file(&sub, "c.txt", "theirs");
         if is_first_sync {
             s.run().await;
         }
-        let files = [("d/a.txt", "theirs"), ("gone/b.txt", "theirs")];
+        let files = [
+            ("d/a.txt", "theirs"),
+            ("d/sub/c.txt", "theirs"),
+            ("gone/b.txt", "theirs"),
+        ];
         let links = [("d.conflict", "d"), ("gone.conflict", "gone")];
         s.settles(&files, &links).await;
         s.restart().await;
         s.settles(&files, &links).await;
         assert!(s.trashed().is_empty(), "{:?}", s.trashed());
         s.stop().await;
-        assert_eq!(std::fs::read_dir(s.outside("d")).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(s.outside("d")).unwrap().count(), 1);
+        assert_eq!(std::fs::read_to_string(s.outside("d/sub")).unwrap(), "mine");
         assert!(!s.outside("gone").exists());
     }
 }
