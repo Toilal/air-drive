@@ -333,10 +333,9 @@ pub struct Applied(HashMap<String, RemoteChange>);
 /// Apply a batch of remote changes, then advance the cursor. Returns whether something was
 /// applied.
 ///
-/// The cursor stays when a change fails, for the poller to fetch it again: a change can be
-/// applied twice. While other changes are held back, the same batch comes at each poll:
-/// what is in `applied` is not applied again, as each time would queue its operations once
-/// more.
+/// The cursor stays when a change fails or waits for its path, for the poller to fetch it
+/// again. As when other changes are held back, the same batch then comes at each poll: what is
+/// in `applied` is not applied again, as each time would queue its operations once more.
 pub async fn apply_batch(
     batch: RemoteBatch,
     applied: &mut Applied,
@@ -345,19 +344,16 @@ pub async fn apply_batch(
     local_root: &Path,
     in_flight: &InFlightOps,
 ) -> bool {
-    let is_held = batch.new_token.is_none();
     let mut all_applied = true;
     let mut any_applied = false;
-    for change in batch.changes {
-        if is_held && applied.0.get(&change.file_id) == Some(&change) {
+    for change in &batch.changes {
+        if applied.0.get(&change.file_id) == Some(change) {
             continue;
         }
         match apply_remote(change.clone(), db, mapping_id, local_root, in_flight).await {
             Ok(()) => {
                 any_applied = true;
-                if is_held {
-                    applied.0.insert(change.file_id.clone(), change);
-                }
+                applied.0.insert(change.file_id.clone(), change.clone());
             }
             Err(e) => {
                 all_applied = false;
@@ -365,16 +361,58 @@ pub async fn apply_batch(
             }
         }
     }
-    let Some(new_token) = batch.new_token else {
+    for change in &batch.changes {
+        match waits_for_its_path(change, db, mapping_id, local_root).await {
+            Ok(false) => continue,
+            Ok(true) => tracing::debug!(file_id = %change.file_id, "waits for its path"),
+            Err(e) => tracing::warn!(error = %e, "failed to look for the item of a change"),
+        }
+        applied.0.remove(&change.file_id);
+        all_applied = false;
+    }
+    let Some(new_token) = batch.new_token.filter(|_| all_applied) else {
         return any_applied;
     };
     applied.0.clear();
-    if all_applied
-        && let Err(e) = cursor::set(db.connection(), mapping_id, &new_token, unix_now()).await
-    {
+    if let Err(e) = cursor::set(db.connection(), mapping_id, &new_token, unix_now()).await {
         tracing::warn!(error = %e, "failed to persist new cursor");
     }
     any_applied
+}
+
+/// Whether a file that is new on Drive was left out because of another one that leaves its
+/// path, as when an application saves by a new file of the same name.
+async fn waits_for_its_path(
+    change: &RemoteChange,
+    db: &Db,
+    mapping_id: MappingId,
+    local_root: &Path,
+) -> Result<bool> {
+    let conn = db.connection();
+    let Some(file) = &change.file else {
+        return Ok(false);
+    };
+    if change.removed || file.trashed || file.is_folder() || file.md5.is_none() {
+        return Ok(false);
+    }
+    if items::get_by_remote_id(conn, &change.file_id)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let on_drive = change.relative_path.clone();
+    let path = local_path_of(db, mapping_id, &change.folders, on_drive, file, None).await?;
+    let Some(path) = path else {
+        return Ok(false);
+    };
+    let Some(row) = items::get_by_relative_path(conn, mapping_id, &path).await? else {
+        return Ok(true);
+    };
+    Ok(row.remote_id.is_some()
+        && (row.trashed_at.is_some() && !exists(&local_root.join(&path))
+            || ops::is_queued(conn, row.id, Operation::DeleteLocal).await?
+            || ops::is_queued(conn, row.id, Operation::RenameLocal).await?))
 }
 
 /// Convert a `RemoteChange` into `pending_operation` rows. Filters native
@@ -1014,6 +1052,56 @@ mod tests {
         apply_local(event, db, mapping_id, root, SymlinkPolicy::Skip)
             .await
             .unwrap();
+    }
+
+    /// `a` leaves the path when it is trashed or renamed, before or after `b` takes it.
+    #[tokio::test]
+    async fn a_new_file_waits_for_the_one_that_leaves_its_path_only() {
+        let change = |id: &str, name: &str| {
+            let mut change = native_change(id, name, name);
+            let file = change.file.as_mut().unwrap();
+            file.mime_type = "text/plain".to_owned();
+            (file.size, file.md5) = (Some(1), Some("m".to_owned()));
+            change
+        };
+        let mut trashed = change("a", "a");
+        trashed.file.as_mut().unwrap().trashed = true;
+        let new = change("b", "a");
+        let cases = [
+            (vec![trashed.clone(), new.clone()], true),
+            (vec![new.clone(), trashed], true),
+            (vec![change("a", "c"), new.clone()], true),
+            (vec![new.clone(), change("a", "c")], true),
+            (vec![new.clone()], false),
+            (vec![new, change("a", "a")], false),
+        ];
+        for (i, (changes, waits)) in cases.into_iter().enumerate() {
+            let (tmp, db, mapping_id) = setup().await;
+            let conn = db.connection();
+            let row = insert_synced(&db, mapping_id, "a", ItemKind::File).await;
+            let mut applied = Applied::default();
+            let is_renamed = changes.contains(&change("a", "c"));
+            for round in 0..3 {
+                let (changes, new_token) = (changes.clone(), Some("1".to_owned()));
+                let batch = RemoteBatch { changes, new_token };
+                let in_flight = InFlightOps::new();
+                let root = tmp.path();
+                apply_batch(batch, &mut applied, &db, mapping_id, root, &in_flight).await;
+                let is_held = cursor::get(conn, mapping_id).await.unwrap().is_none();
+                assert_eq!(is_held, waits && round < 2, "{i} {round}");
+                let queued = ops::all(conn).await.unwrap().len();
+                if round < 2 {
+                    assert_eq!(queued, usize::from(waits), "{i} {round}");
+                }
+                if round == 1 && is_renamed {
+                    items::set_relative_path(conn, row, "c").await.unwrap();
+                } else if round == 1 && waits {
+                    items::mark_trashed(conn, row, 1).await.unwrap();
+                }
+            }
+            let new = items::get_by_remote_id(conn, "b").await.unwrap();
+            assert_eq!(new.is_some(), waits, "{i}");
+        }
     }
 
     #[tokio::test]

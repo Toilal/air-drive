@@ -879,7 +879,8 @@ fn use_rclone_without_bulk(fx: &common::FsFixture) -> std::path::PathBuf {
          cd \"{}\" || exit\n\
          case \"$4\" in copyid) cp \"$6\" \"$7\"; exit;; esac\n\
          touch bulk\n\
-         while [ -e hold ]; do sleep 0.1; done\n",
+         while [ -e hold ]; do sleep 0.1; done\n\
+         if [ -d by_path ]; then mkdir -p \"$3\"; cp -r by_path/. \"$3\"; fi\n",
         content.display()
     );
     std::fs::write(&rclone, script).unwrap();
@@ -2105,6 +2106,57 @@ async fn us1_17_files_moved_on_drive_before_their_download_by_the_first_pass_fol
     let expected = [("folder/moved", "moved"), ("named again", "renamed")];
     settles_on(&fx, &mock, &root_id, &expected).await;
     daemon.shutdown().await;
+}
+
+/// As when an application saves by a new file, which rclone then finds by its path.
+#[cfg(unix)]
+#[tokio::test]
+async fn us1_17_file_replaced_on_drive_during_the_first_pass_is_linked_to_the_new_one() {
+    for is_replaced_before_its_download in [true, false] {
+        let mock = DriveMock::start().await;
+        let root_id = mock.insert_folder(None, "Sync");
+        let old = mock.insert_file(Some(&root_id), "report", b"v0");
+        let fx = fs_fixture();
+        seed(&fx, &root_id);
+        let content = use_rclone_without_bulk(&fx);
+        std::fs::create_dir(content.join("by_path")).unwrap();
+        let fetched = if is_replaced_before_its_download {
+            "v1"
+        } else {
+            "v0"
+        };
+        std::fs::write(content.join("by_path/report"), fetched).unwrap();
+        std::fs::write(content.join("hold"), "").unwrap();
+
+        let args = ["--remote-poll-interval", "10"];
+        let change = async {
+            let started = common::wait_until(T_SETTLED, || async { content.join("bulk").exists() });
+            assert!(started.await);
+            let mut st = mock.state.lock().unwrap();
+            st.change(&old, |file| file.trashed = true);
+            let new = st.insert_file(Some(&root_id), "report", b"v1".to_vec());
+            drop(st);
+            std::fs::write(content.join(&new), "v1").unwrap();
+            std::fs::remove_file(content.join("hold")).unwrap();
+            new
+        };
+        let spawned = common::DaemonProcess::spawn_with_rclone(&fx, &mock, &args);
+        let (daemon, new) = tokio::join!(spawned, change);
+        let linked = common::wait_until(T_SETTLED, || async {
+            with_state_db(&fx, |c| {
+                let row = "SELECT remote_id FROM sync_item WHERE relative_path = 'report'";
+                c.query_row(row, [], |r| r.get::<_, String>(0)).ok()
+            })
+            .as_ref()
+                == Some(&new)
+        });
+        let is_linked = linked.await;
+        settles_on(&fx, &mock, &root_id, &[("report", "v1")]).await;
+        daemon.shutdown().await;
+        assert!(is_linked, "{is_replaced_before_its_download}");
+        let st = mock.state.lock().unwrap();
+        assert!(st.files[&old].trashed && !st.files[&new].trashed);
+    }
 }
 
 // ---------------------------------------------------------------------------

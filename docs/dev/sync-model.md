@@ -456,6 +456,11 @@ the resolved path: if a row already exists there, the change is the echo of a
 local create whose remote-id link is still pending, and it is suppressed — the
 upload op owns linking the id.
 
+The row there can also be that of another Drive file, trashed or renamed in the same batch, as
+when an application saves by a new file of the same name. The new one then waits: the change
+cursor stays until the other one has left the path, and the next poll reads the new one again
+(`waits_for_its_path`). What was applied is not applied again meanwhile.
+
 A pure **remote rename / move** of a regular file (same `remote_id`, unchanged
 md5, but a different resolved path) would otherwise be indistinguishable from an
 echo and dropped. So `apply_remote` checks the resolved path *before* the md5
