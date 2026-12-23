@@ -5409,6 +5409,49 @@ async fn us2_18_google_doc_renamed_on_drive_to_the_name_of_another_one() {
     s.stop().await;
 }
 
+/// Drive reports the new one before the one whose name it takes.
+#[tokio::test]
+async fn us2_18_google_doc_created_with_the_name_of_one_renamed_or_trashed_since() {
+    for is_trashed in [false, true] {
+        let mut s = Synced::start(&[]).await;
+        s.wait_first_poll().await;
+        let create = |s: &Synced| {
+            let id = s.mock.insert_file(Some(&s.root_id), "Notes", b"");
+            let mut st = s.mock.state.lock().unwrap();
+            st.change(&id, |file| {
+                file.mime_type = "application/vnd.google-apps.document".into();
+            });
+            id
+        };
+        let doc_at = |s: &Synced, path: &str| {
+            let shortcut = std::fs::read(s.local(path)).unwrap_or_default();
+            let shortcut: serde_json::Value = serde_json::from_slice(&shortcut).unwrap_or_default();
+            shortcut["doc_id"].as_str().map(str::to_owned)
+        };
+        let old = create(&s);
+        let written = wait_until(T_REMOTE_TO_LOCAL, || async {
+            doc_at(&s, "Notes.gdoc").as_ref() == Some(&old)
+        });
+        assert!(written.await);
+        s.nothing_waits().await;
+
+        let new = create(&s);
+        s.mock.state.lock().unwrap().change(&old, |file| {
+            if is_trashed {
+                file.trashed = true;
+            } else {
+                file.name = "Archive".into();
+            }
+        });
+        let expected = if is_trashed { 1 } else { 2 };
+        let settled = wait_until(T_REMOTE_TO_LOCAL, || async {
+            doc_at(&s, "Notes.gdoc").as_ref() == Some(&new) && s.fx.walk_local().len() == expected
+        });
+        assert!(settled.await, "{is_trashed} {:?}", s.fx.walk_local());
+        s.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn us2_18_folder_that_takes_the_place_of_its_trashed_parent() {
     let paths = ["d/", "d/old.txt", "d/k/", "d/k/a.txt", "d/a.txt"];
