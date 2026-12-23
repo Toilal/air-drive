@@ -701,6 +701,8 @@ the version of Drive, and nothing is read, written or deleted through the link.
   and a file with an ignored name. A row that is not linked to a file of Drive is dropped: if
   an `upload` without an answer created one, the poll that reports it finds a new file. The
   type of a Google Doc is told by the extension of its shortcut.
+  The comparison of what was [renamed during the scan](#startup-catch-up) does the same, and
+  leaves out a path below such a link.
 - **An event of the watcher** below the link is about what the link leads to, and is dropped. A
   move from there is a creation, and a move to there a deletion.
 - **An `upload`** queued before the link took the place of the file sends nothing, and neither

@@ -473,7 +473,10 @@ pub async fn compare_renamed(
     let mut tops = HashSet::new();
     for path in renamed {
         let rel = relative_path(local_root, path)?;
-        if is_at_or_below(&rel, &tops) || std::fs::symlink_metadata(path).is_err() {
+        if is_at_or_below(&rel, &tops)
+            || std::fs::symlink_metadata(path).is_err()
+            || links::is_below(local_root, &rel, symlinks)
+        {
             continue;
         }
         collect_entry(local_root, path, symlinks, &mut visited, &mut found)?;
