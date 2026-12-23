@@ -519,6 +519,12 @@ pub async fn apply_remote(
         // and its `sync_item` is marked `skipped` so the local watcher never tries
         // to upload the pointer and `status` can surface it.
         match items::get_by_remote_id(db.connection(), &change.file_id).await? {
+            None if items::get_by_relative_path(db.connection(), mapping_id, &rel)
+                .await?
+                .is_some() =>
+            {
+                tracing::warn!(relative_path = %rel, "another item has the path of a Google Doc, left out");
+            }
             None => {
                 let new_id = items::insert(
                     db.connection(),
@@ -1014,6 +1020,29 @@ mod tests {
         apply_local(event, db, mapping_id, root, SymlinkPolicy::Skip)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_second_doc_of_the_same_name_does_not_hold_the_cursor() {
+        let (tmp, db, mapping_id) = setup().await;
+        cursor::set(db.connection(), mapping_id, "1", 1)
+            .await
+            .unwrap();
+        let batch = RemoteBatch {
+            changes: ["first", "second"]
+                .map(|id| native_change(id, "Notes", "Notes"))
+                .to_vec(),
+            new_token: Some("2".to_owned()),
+        };
+        let in_flight = InFlightOps::new();
+        let mut applied = Applied::default();
+        apply_batch(batch, &mut applied, &db, mapping_id, tmp.path(), &in_flight).await;
+
+        let token = cursor::get(db.connection(), mapping_id).await.unwrap();
+        assert_eq!(token.as_deref(), Some("2"));
+        let rows = items::list_for_mapping(db.connection(), mapping_id).await;
+        let ids: Vec<_> = rows.unwrap().into_iter().map(|row| row.remote_id).collect();
+        assert_eq!(ids, [Some("first".to_owned())]);
     }
 
     #[tokio::test]
