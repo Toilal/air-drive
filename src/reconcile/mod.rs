@@ -96,7 +96,15 @@ pub async fn initial(
     let folder = identity_of(local_root)?;
     let mut local_entries = walk_local(local_root, symlinks)?;
     let mut remote_entries = walk_remote(http, remote_root_id).await?;
-    forget_what_moved(http, db, mapping_id, remote_root_id, &mut remote_entries).await?;
+    forget_what_moved(
+        http,
+        db,
+        mapping_id,
+        remote_root_id,
+        &local_entries,
+        &mut remote_entries,
+    )
+    .await?;
     let folders: Vec<_> = remote_entries
         .iter()
         .filter(|e| e.is_dir)
@@ -956,7 +964,8 @@ async fn record_synced_item(
 /// that was moved or deleted on Drive since.
 ///
 /// A file that the pass set aside, and that Drive still has at its former path as its rename is
-/// queued, is taken there to be at the new one.
+/// queued, is taken there to be at the new one, as long as it is among `local_entries`: once it
+/// is deleted here, nothing has to be renamed on Drive.
 ///
 /// A file that the pass uploaded is linked to its row, if it is not yet. `remote_entries` can be
 /// late to tell of it: it is then asked for by its id, and added to them.
@@ -965,6 +974,7 @@ async fn forget_what_moved(
     db: &Db,
     mapping_id: MappingId,
     remote_root_id: &str,
+    local_entries: &[LocalEntry],
     remote_entries: &mut Vec<RemoteEntry>,
 ) -> Result<()> {
     let conn = db.connection();
@@ -984,9 +994,11 @@ async fn forget_what_moved(
         let same_id = on_drive.entry(entry.id.clone()).or_default();
         same_id.push((local, entry.clone()));
     }
+    let local_paths: HashSet<_> = local_entries.iter().map(|e| &e.relative_path).collect();
     let set_aside: HashSet<(String, String)> = conflicts::list_unresolved(conn)
         .await?
         .into_iter()
+        .filter(|c| local_paths.contains(&c.conflict_relative_path))
         .map(|c| (c.original_relative_path, c.conflict_relative_path))
         .collect();
     for row in items::list_for_mapping(conn, mapping_id).await? {
@@ -1162,7 +1174,7 @@ mod tests {
         let token = Arc::new(crate::drive::auth::StaticToken::new("t"));
         let http = DriveHttp::with_bases(token, drive.uri(), drive.uri()).unwrap();
         let mut entries = on_drive.to_vec();
-        forget_what_moved(&http, &db, mapping_id, "rid", &mut entries)
+        forget_what_moved(&http, &db, mapping_id, "rid", &[], &mut entries)
             .await
             .unwrap();
 

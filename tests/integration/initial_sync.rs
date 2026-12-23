@@ -2404,6 +2404,35 @@ async fn us1_18_synced_file_edited_on_both_sides_that_gives_its_name_to_a_folder
     }
 }
 
+/// The file stays on Drive only, as any other one that has the path of a folder.
+#[tokio::test]
+async fn us1_18_copy_deleted_before_the_first_sync_starts_over_does_not_come_back() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let fx = fs_fixture();
+    fx.populate_local(&[("notes", b"v0" as &[u8]), ("kept.txt", b"kept")]);
+    seed(&fx, &root_id);
+    start(&fx, &mock);
+    lose_cursor(&fx);
+    let notes = mock.insert_folder(Some(&root_id), "notes");
+    mock.insert_file(Some(&notes), "in.txt", b"theirs");
+    let first = first_pass_at_download(&fx, &mock, 1).await;
+    first.kill().await;
+    mock.state.lock().unwrap().downloads.delay = std::time::Duration::ZERO;
+    std::fs::remove_file(fx.local_dir.join(copy_of(&fx, "notes"))).unwrap();
+
+    let daemon = daemon(&fx, &mock).await;
+    let polled = common::wait_until(T_SETTLED, || async { polls(&mock) >= 1 });
+    let polled = polled.await;
+    daemon.shutdown().await;
+    assert!(polled);
+    let here = [("kept.txt", "kept"), ("notes/in.txt", "theirs")];
+    assert_eq!(fx.walk_local(), sorted(&here));
+    let there = sorted(&[here[0], here[1], ("notes", "v0")]);
+    assert_eq!(on_drive(&mock, &root_id), there);
+    assert_eq!((queued(&fx), conflicts(&fx)), (0, vec![]));
+}
+
 /// The row is that of a Drive file whose download was queued by the interrupted pass.
 #[tokio::test]
 async fn us1_18_local_file_with_the_row_of_another_one_is_set_aside_as_a_new_one() {
