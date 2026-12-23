@@ -272,6 +272,43 @@ pub async fn trash(http: &DriveHttp, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// An item as Drive has it now, out of the trash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveItem {
+    /// What Drive tells of it.
+    pub meta: DriveFileMeta,
+    /// The ids of the folders it is in.
+    pub parents: Vec<String>,
+}
+
+impl LiveItem {
+    /// Whether it has this name in this folder.
+    pub fn is_at(&self, parent_id: &str, name: &str) -> bool {
+        self.meta.name == name && self.parents.iter().any(|id| id == parent_id)
+    }
+}
+
+/// Look an item up by its id, which tells of it at once, while a listing can be late. `None`
+/// when it is in the trash, or a folder above it is, or when it is not accessible.
+pub async fn find_live(http: &DriveHttp, id: &str) -> Result<Option<LiveItem>> {
+    let fields = "id,name,mimeType,size,md5Checksum,parents,trashed";
+    let found = match get_file_raw(http, id, fields).await {
+        Ok(found) => found,
+        Err(e) if e.is_not_accessible() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if found["trashed"].as_bool() == Some(true) {
+        return Ok(None);
+    }
+    let parents = found["parents"].as_array().into_iter().flatten();
+    Ok(Some(LiveItem {
+        meta: meta_from_json(&found)?,
+        parents: parents
+            .filter_map(|id| id.as_str().map(str::to_owned))
+            .collect(),
+    }))
+}
+
 /// The ids of the folders `file_id` is in.
 pub async fn parents_of(http: &DriveHttp, file_id: &str) -> Result<Vec<String>> {
     let v = get_file_raw(http, file_id, "id,parents").await?;

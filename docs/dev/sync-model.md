@@ -581,8 +581,11 @@ from one that was left out.
 
 Persisting the cursor last means an interrupted initial pass leaves files copied
 but no cursor; the next `start` simply re-runs the (idempotent) pass — md5-equal
-files, those just uploaded included, are recorded without re-transfer. The rows of the interrupted pass are dropped first, with
-their operations, when Drive no longer has the same item at the same path. A `both` file that
+files, those just uploaded included, are recorded without re-transfer. The rows of the
+interrupted pass are dropped first, with their operations, when Drive no longer has the same
+item at the same path (`reconcile::forget_what_moved`). A listing can be late to tell of a file
+that was just uploaded, so one it misses is asked for by its id, which the row has, or the
+queued `upload` of a creation that got no answer. A `both` file that
 such a pass had synced, and that changed on one side only since, is no conflict: its new
 version is uploaded, or queued for `download`.
 

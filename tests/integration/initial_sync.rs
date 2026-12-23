@@ -1204,6 +1204,42 @@ async fn us1_15_change_after_a_first_upload_without_an_answer_is_no_conflict() {
 }
 
 #[tokio::test]
+async fn us1_15_edit_before_the_first_sync_starts_over_is_no_conflict() {
+    for content in [b"v2", b"v1"] {
+        change_after_an_upload_without_an_answer(Some(content), true).await;
+    }
+}
+
+/// The listing of Drive is late to tell of the files uploaded before the interruption.
+#[tokio::test]
+async fn us1_15_first_sync_that_starts_over_at_once_uploads_no_file_again() {
+    for answer_lost in [false, true] {
+        let mock = DriveMock::start().await;
+        let root_id = mock.insert_folder(None, "Sync");
+        let fx = fs_fixture();
+        fx.populate_local(&[("a.txt", b"a" as &[u8]), ("d/b.txt", b"b")]);
+        seed(&fx, &root_id);
+        mock.state.lock().unwrap().creations.answer_lost = answer_lost;
+        start(&fx, &mock);
+        with_state_db(&fx, |c| {
+            c.execute("DELETE FROM drive_change_cursor", []).unwrap();
+        });
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.creations.answer_lost = false;
+            let files = st.files.values().filter(|f| !f.is_folder());
+            st.unlisted = files.map(|f| f.id.clone()).collect();
+        }
+        start(&fx, &mock);
+        mock.state.lock().unwrap().unlisted.clear();
+        assert_eq!(on_drive(&mock, &root_id), fx.walk_local());
+        assert_eq!(mock.upload_count().await, 2);
+        let ids = synced_files(&fx).into_iter().map(|(_, id, _)| id);
+        assert!(ids.into_iter().all(|id| id.is_some()));
+    }
+}
+
+#[tokio::test]
 async fn us1_14_first_sync_killed_during_its_uploads_leaves_each_file_once() {
     let mock = DriveMock::start().await;
     let root_id = mock.insert_folder(None, "Sync");

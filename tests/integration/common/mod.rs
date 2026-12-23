@@ -106,6 +106,8 @@ pub struct DriveState {
     pub metadata_errors: HashMap<String, u16>,
     /// How long the metadata of these items takes to arrive.
     pub metadata_delays: HashMap<String, Duration>,
+    /// Items that `files.list` does not give yet.
+    pub unlisted: Vec<String>,
     /// Trashed items that `files.list` still gives.
     pub listed_late: Vec<String>,
     /// How many times `changes.list` was asked for.
@@ -166,6 +168,7 @@ impl DriveState {
             my_drive: None,
             metadata_errors: HashMap::new(),
             metadata_delays: HashMap::new(),
+            unlisted: Vec::new(),
             listed_late: Vec::new(),
             polls: 0,
         }
@@ -695,6 +698,7 @@ impl Respond for FilesListResponder {
                 .children_of(&pid)
                 .into_iter()
                 .filter(|f| !f.trashed || st.listed_late.contains(&f.id))
+                .filter(|f| !st.unlisted.contains(&f.id))
                 .filter(|f| name.as_ref().is_none_or(|name| f.name == *name))
                 .map(file_to_value)
                 .collect(),

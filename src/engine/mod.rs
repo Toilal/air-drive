@@ -28,6 +28,7 @@ pub mod staging;
 
 use std::path::Path;
 
+use crate::drive::metadata::DriveFileMeta;
 use crate::engine::staging::Staged;
 use crate::error::Result;
 
@@ -44,6 +45,17 @@ pub struct RemoteFile {
     /// Hex MD5 if the remote exposes it. Native Google Docs return `None` here, and
     /// are skipped before they ever reach the engine.
     pub md5: Option<String>,
+}
+
+impl From<DriveFileMeta> for RemoteFile {
+    fn from(meta: DriveFileMeta) -> Self {
+        Self {
+            id: meta.id,
+            mime: meta.mime_type,
+            size: meta.size.unwrap_or(0),
+            md5: meta.md5,
+        }
+    }
 }
 
 /// What became of the content given to [`SyncEngine::update`].
