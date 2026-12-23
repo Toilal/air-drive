@@ -1451,6 +1451,28 @@ async fn us1_14_file_from_drive_is_here_whatever_becomes_of_its_namesake() {
     }
 }
 
+/// With the default settings, a link is not synced: nothing tells the first sync of it.
+#[tokio::test]
+async fn us1_14_link_to_the_content_of_its_namesake_is_left_as_it_is() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    mock.insert_file(Some(&root_id), "notes.txt", b"same");
+    let fx = fs_fixture();
+    let target = fx.config_dir.join("target.txt");
+    std::fs::write(&target, b"same").unwrap();
+    let link = fx.local_dir.join("notes.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    seed(&fx, &root_id);
+
+    let daemon = daemon(&fx, &mock).await;
+    let is_settled = common::wait_until(T_SETTLED, || async { queued(&fx) == 0 }).await;
+    daemon.shutdown().await;
+    assert!(is_settled);
+    assert_eq!(std::fs::read_link(&link).unwrap(), target);
+    assert_eq!(conflicts(&fx), []);
+    assert_eq!(on_drive(&mock, &root_id).len(), 1);
+}
+
 /// The first file fills a batch. The first sync is interrupted in the next one, while it waits
 /// for the last file.
 #[tokio::test]
