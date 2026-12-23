@@ -344,11 +344,10 @@ async fn join_until_deadline<T>(
     }
 }
 
-/// Spawn a small task that pumps events from the watcher's mpsc into the
-/// debouncer's mpsc. Pure plumbing — the watcher returns its own channel
-/// because `notify` doesn't know about tokio.
+/// Spawn a small task that pumps events from the unbounded channel of the watcher into the
+/// bounded one of the debouncer, waiting for room there.
 fn forward_channel(
-    mut rx: mpsc::Receiver<WatchEvent>,
+    mut rx: mpsc::UnboundedReceiver<WatchEvent>,
     tx: mpsc::Sender<WatchEvent>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {

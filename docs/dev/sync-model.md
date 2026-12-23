@@ -13,6 +13,10 @@ The `watch` module wraps `notify` (inotify on Linux). Raw filesystem events are
 noisy — a single save can produce several events — so they pass through a
 **debouncer** (`watch/debounce.rs`) before becoming `WatchEvent`s.
 
+The channel the watcher writes to has **no limit**: nothing reads it during the
+[start-up scan](#startup-catch-up), and an event dropped there would be a change that never
+reaches Drive. The channels after it hold 1,024 events each, and wait for room.
+
 Files whose **name** matches any `[watch].ignore_patterns` glob are dropped at
 this stage: no upload, no rename propagation, no delete propagation. The patterns
 never apply to a **folder**, live or at start-up: it is synced whatever its name. See
