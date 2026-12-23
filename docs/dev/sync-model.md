@@ -556,8 +556,14 @@ their files for deleted. The pass:
      otherwise in a name (a line break or another control character, `／`, `‛`), and is not given
      such a name.
 
-   Files of the same name in the same place on Drive are queued for `download` from the start,
-   as rclone would take either one.
+   Among items of the same name in the same place on Drive, a folder is preferred, otherwise a
+   single file is queued for `download` from the start, as rclone would take either one. The
+   others stay on Drive only, with a warning in the log.
+
+   A folder that is deleted here meanwhile is made again for the files still to be placed in it.
+   What an interrupted batch had received in `.air-drive-partial/first-sync/` is put in place
+   when Drive still has the same content. The rest of that folder is dropped before the first
+   batch, and the folder is gone once the downloads are over.
 7. Creates the `local-only` files on Drive, as described [below](#uploads-of-the-first-sync).
 8. Captures a Drive `changes.getStartPageToken` baseline **last**, so the
    continuous loop only sees events that happened *after* the initial pass.
@@ -591,9 +597,6 @@ Each file takes three requests or more. `DriveHttp` holds them to the quota, 10 
 burst of 100 is spent, so about 3 small files a second go up. The number of files done is
 logged at `info` every 10 seconds.
 
-A folder that is deleted here while the downloads run is made again for the files still to be
-placed in it.
-
 Persisting the cursor last means an interrupted initial pass leaves files copied
 but no cursor; the next `start` simply re-runs the (idempotent) pass — md5-equal
 files, those just uploaded included, are recorded without re-transfer. The rows of the
@@ -603,10 +606,6 @@ that was just uploaded, so one it misses is asked for by its id, which the row h
 queued `upload` of a creation that got no answer. A `both` file that
 such a pass had synced, and that changed on one side only since, is no conflict: its new
 version is uploaded, or queued for `download`.
-
-What the interrupted batch had received in `.air-drive-partial/first-sync/` is put in place when
-Drive still has the same content. The rest of that folder is dropped before the first batch, and
-the folder is gone once the downloads are over.
 
 ## Conflicts
 

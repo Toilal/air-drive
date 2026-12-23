@@ -128,6 +128,9 @@ impl Downloads<'_> {
         let is_same = row.remote_id.as_ref() == Some(&file.id);
         if is_same {
             items::delete(conn, row.id).await?;
+        } else {
+            let path = &file.relative_path;
+            tracing::warn!(relative_path = %path, id = %file.id, "another item has this name, stays on Drive only");
         }
         Ok(is_same)
     }
