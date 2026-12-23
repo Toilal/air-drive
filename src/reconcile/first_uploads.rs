@@ -4,6 +4,7 @@
 //! created. What cannot be settled here is queued for `upload`, which the dispatcher carries out
 //! once the first sync is over.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,14 +30,11 @@ const IDS_PER_REQUEST: usize = 100;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
-/// A local file to create on Drive.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct NewFile {
-    /// Relative to the synced folder.
-    pub path: String,
-    /// The Drive folder it goes to.
-    pub parent_id: String,
-}
+/// How long a folder that was found in its place on Drive is taken to be there.
+const FOLDER_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The folders looked up, by path: when, and their id if they are in their place.
+type LookedUp = HashMap<String, (Instant, Option<String>)>;
 
 /// Where the files come from, and go to.
 pub(super) struct FirstUploads<'a> {
@@ -45,17 +43,21 @@ pub(super) struct FirstUploads<'a> {
     pub db: &'a Db,
     pub mapping_id: MappingId,
     pub local_root: &'a Path,
+    /// The ids of the folders of Drive when it was listed, by path. That of the synced folder
+    /// is at `""`.
+    pub folders: &'a HashMap<String, String>,
 }
 
 impl FirstUploads<'_> {
-    /// Create `files` on Drive, and record each one as soon as it is there.
+    /// Create the files at `paths` on Drive, and record each one as soon as it is there.
     ///
-    /// A file is queued for `upload` instead when Drive has one of its name by now, or when it
-    /// fails for a reason of its own. When Drive cannot be used at all, the error is returned
-    /// and the uploads under way are dropped.
-    pub async fn run(&self, files: Vec<NewFile>) -> Result<()> {
-        let total = files.len();
-        let mut waiting = files.into_iter();
+    /// A file is queued for `upload` instead when Drive has one of its name by now, when its
+    /// folder is not in its place there any more, or when it fails for a reason of its own. When
+    /// Drive cannot be used at all, the error is returned and the uploads under way are dropped.
+    pub async fn run(&self, paths: Vec<String>) -> Result<()> {
+        let total = paths.len();
+        let mut waiting = paths.into_iter();
+        let mut looked_up = LookedUp::new();
         let mut ids = Vec::new();
         let mut under_way = JoinSet::new();
         let (mut done, mut bytes) = (0usize, 0i64);
@@ -63,8 +65,15 @@ impl FirstUploads<'_> {
         progress.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             while under_way.len() < AT_A_TIME
-                && let Some(file) = waiting.next()
+                && let Some(path) = waiting.next()
             {
+                let (parent, _) = split_parent(&path);
+                let Some(parent_id) = self.folder_in_place(parent, &mut looked_up).await? else {
+                    tracing::info!(relative_path = %path, "its folder has left its place on Drive, queued");
+                    self.queue(&path, None).await?;
+                    done += 1;
+                    continue;
+                };
                 if ids.is_empty() {
                     let count = IDS_PER_REQUEST.min(waiting.len() + 1);
                     ids = metadata::generate_ids(self.http, count).await?;
@@ -73,21 +82,22 @@ impl FirstUploads<'_> {
                     return Err(Error::Drive("files.generateIds gave no id".into()));
                 };
                 let (http, engine) = (self.http.clone(), self.engine.clone());
-                let local = self.local_root.join(&file.path);
+                let local = self.local_root.join(&path);
                 under_way.spawn(async move {
                     let mut sent = None;
-                    let created = create(&http, engine.as_ref(), &local, &file, &id, &mut sent);
-                    let created = created.await;
+                    let (_, name) = split_parent(&path);
+                    let target = (parent_id.as_str(), name, id.as_str());
+                    let created = create(&http, engine.as_ref(), &local, target, &mut sent).await;
                     let sent = sent.map(|md5| Sent { id, md5 });
-                    (file, sent, created)
+                    (path, sent, created)
                 });
             }
             tokio::select! {
                 joined = under_way.join_next() => {
                     let Some(joined) = joined else { break };
-                    let (file, sent, created) = joined.map_err(std::io::Error::from)?;
+                    let (path, sent, created) = joined.map_err(std::io::Error::from)?;
                     done += 1;
-                    bytes += self.settle(&file.path, sent, created).await?;
+                    bytes += self.settle(&path, sent, created).await?;
                 }
                 _ = progress.tick() => {
                     tracing::info!(done, total, bytes, "initial reconciliation: uploading");
@@ -98,6 +108,47 @@ impl FirstUploads<'_> {
             tracing::info!(done, total, bytes, "initial reconciliation: uploads over");
         }
         Ok(())
+    }
+
+    /// The id of the folder at `path`, if it is still there on Drive: neither it nor a folder
+    /// above it was renamed, moved or deleted since Drive was listed.
+    async fn folder_in_place(&self, path: &str, known: &mut LookedUp) -> Result<Option<String>> {
+        let ends = path.match_indices('/').map(|(at, _)| at);
+        let ends = ends.chain((!path.is_empty()).then_some(path.len()));
+        let mut above: Option<String> = None;
+        for folder in std::iter::once("").chain(ends.map(|end| &path[..end])) {
+            let id = match known.get(folder) {
+                Some((at, id)) if at.elapsed() < FOLDER_CHECK_INTERVAL => id.clone(),
+                _ => {
+                    let id = self.look_up(folder, above.as_deref()).await?;
+                    known.insert(folder.to_owned(), (Instant::now(), id.clone()));
+                    id
+                }
+            };
+            if id.is_none() {
+                return Ok(None);
+            }
+            above = id;
+        }
+        Ok(above)
+    }
+
+    /// The id of `folder` if it is still in the one `above`.
+    async fn look_up(&self, folder: &str, above: Option<&str>) -> Result<Option<String>> {
+        let Some(id) = self.folders.get(folder) else {
+            return Ok(None);
+        };
+        let found = match metadata::find_live(self.http, id).await {
+            Ok(found) => found,
+            Err(e) => {
+                self.check_access(&e).await?;
+                tracing::warn!(folder, error = %e, "folder not found on Drive");
+                None
+            }
+        };
+        let (_, name) = split_parent(folder);
+        let in_place = found.filter(|found| above.is_none_or(|above| found.is_at(above, name)));
+        Ok(in_place.map(|found| found.meta.id))
     }
 
     /// Record or queue the file at `path`, `created` being what became of it, and `sent` what
@@ -167,27 +218,22 @@ struct Sent {
     md5: String,
 }
 
-/// Create `file` with `id`, from its content at `local`. `None` when Drive has a file of its
-/// name already. `sent` gets the md5 of the content just before Drive is given it.
+/// Create the `(folder id, name, id)` given from the content at `local`. `None` when Drive has a
+/// file of that name there already. `sent` gets the md5 of the content just before Drive is given it.
 async fn create(
     http: &DriveHttp,
     engine: &dyn SyncEngine,
     local: &Path,
-    file: &NewFile,
-    id: &str,
+    (parent_id, name, id): (&str, &str, &str),
     sent: &mut Option<String>,
 ) -> Result<Option<RemoteFile>> {
-    let (_, name) = split_parent(&file.path);
-    let found = metadata::children_named(http, &file.parent_id, name).await?;
+    let found = metadata::children_named(http, parent_id, name).await?;
     if found.iter().any(|namesake| namesake.md5.is_some()) {
         return Ok(None);
     }
     let (_, md5) = fingerprint::compute_local(local).await?;
     *sent = Some(md5);
-    engine
-        .upload(local, &file.parent_id, name, id)
-        .await
-        .map(Some)
+    engine.upload(local, parent_id, name, id).await.map(Some)
 }
 
 #[cfg(test)]
@@ -277,8 +323,34 @@ mod tests {
         async fn gated(about: u16, answer: Answer, gate: Option<Barrier>) -> Self {
             let drive = MockServer::start().await;
             let ids: Vec<_> = (0..IDS_PER_REQUEST).map(|i| format!("id-{i}")).collect();
+            let folder = |id: &str, name: &str, parents: &[&str], trashed: bool| {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": id, "name": name, "parents": parents, "trashed": trashed,
+                }))
+            };
             for (at, answer) in [
                 ("/about", ResponseTemplate::new(about)),
+                (
+                    "/files/folder",
+                    folder("folder", "Sync", &["my-drive"], false),
+                ),
+                ("/files/d", folder("d", "d", &["folder"], false)),
+                ("/files/sub", folder("sub", "sub", &["d"], false)),
+                (
+                    "/files/trashed",
+                    folder("trashed", "trashed", &["folder"], true),
+                ),
+                (
+                    "/files/renamed",
+                    folder("renamed", "other", &["folder"], false),
+                ),
+                (
+                    "/files/moved",
+                    folder("moved", "moved", &["elsewhere"], false),
+                ),
+                ("/files/below", folder("below", "below", &["moved"], false)),
+                ("/files/gone", ResponseTemplate::new(404)),
+                ("/files/failing", ResponseTemplate::new(400)),
                 (
                     "/files",
                     ResponseTemplate::new(200).set_body_json(serde_json::json!({ "files": [] })),
@@ -319,15 +391,23 @@ mod tests {
 
         /// Upload `names`, all of which are on the disk but `gone.txt`.
         async fn run(&self, names: &[&str]) -> Result<()> {
-            let files = names.iter().map(|name| {
-                if *name != "gone.txt" {
-                    std::fs::write(self.dir.path().join(name), "content").unwrap();
-                }
-                NewFile {
-                    path: (*name).to_owned(),
-                    parent_id: "folder".to_owned(),
-                }
-            });
+            for name in names.iter().filter(|name| **name != "gone.txt") {
+                let local = self.dir.path().join(name);
+                std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+                std::fs::write(local, "content").unwrap();
+            }
+            let folders = [
+                ("", "folder"),
+                ("d", "d"),
+                ("d/sub", "sub"),
+                ("trashed", "trashed"),
+                ("renamed", "renamed"),
+                ("moved", "moved"),
+                ("moved/below", "below"),
+                ("gone", "gone"),
+                ("failing", "failing"),
+            ];
+            let folders = folders.map(|(path, id)| (path.to_owned(), id.to_owned()));
             let token = Arc::new(StaticToken::new("t"));
             let http = DriveHttp::with_bases(token, self.drive.uri(), self.drive.uri()).unwrap();
             let engine: Arc<dyn SyncEngine> = self.engine.clone();
@@ -337,8 +417,10 @@ mod tests {
                 db: &self.db,
                 mapping_id: self.mapping_id,
                 local_root: self.dir.path(),
+                folders: &HashMap::from(folders),
             };
-            uploads.run(files.collect()).await
+            let paths = names.iter().map(|name| (*name).to_owned());
+            uploads.run(paths.collect()).await
         }
 
         /// The paths queued for upload, each with the id it may have been created with.
@@ -422,6 +504,29 @@ mod tests {
         assert_eq!(paths, ["refused.txt", "unavailable.txt"]);
         assert!(f.row("a.txt").await.unwrap().remote_id.is_some());
         assert!(f.row("gone.txt").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_file_whose_folder_left_its_place_on_drive_is_queued() {
+        let f = Fixture::new(200, |_| Ok(Some("sent"))).await;
+        let created = ["a.txt", "d/a.txt", "d/b.txt", "d/sub/a.txt"];
+        let queued = [
+            "failing/a.txt",
+            "gone/a.txt",
+            "moved/a.txt",
+            "moved/below/a.txt",
+            "renamed/a.txt",
+            "trashed/a.txt",
+            "unknown/a.txt",
+        ];
+        f.run(&[&created[..], &queued].concat()).await.unwrap();
+        assert_eq!(f.queued().await, queued.map(|path| (path.to_owned(), None)));
+        for path in created {
+            assert!(f.row(path).await.unwrap().remote_id.is_some());
+        }
+        let requests = f.drive.received_requests().await.unwrap();
+        let of_d = requests.iter().filter(|r| r.url.path() == "/files/d");
+        assert_eq!(of_d.count(), 1);
     }
 
     #[tokio::test]

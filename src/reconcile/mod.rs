@@ -32,7 +32,7 @@ use crate::drive::http::DriveHttp;
 use crate::drive::metadata;
 use crate::engine::{BulkDownload, SyncEngine};
 use crate::error::{Error, Result};
-use crate::reconcile::first_uploads::{FirstUploads, NewFile};
+use crate::reconcile::first_uploads::FirstUploads;
 use crate::state::Db;
 use crate::state::clashes;
 use crate::state::conflicts;
@@ -179,7 +179,7 @@ pub async fn initial(
     //    paths we give it, so every special case (ignore patterns,
     //    native Docs, conflicts) is resolved *here*, by inclusion/exclusion.
     let mut downloads: Vec<BulkDownload> = Vec::new();
-    let mut uploads: Vec<NewFile> = Vec::new();
+    let mut uploads: Vec<String> = Vec::new();
     // remote-only files we'll record as synced once they are on the disk.
     let mut remote_only: Vec<(&str, &str, i64, String)> = Vec::new();
 
@@ -219,15 +219,7 @@ pub async fn initial(
         if shortcut::is_shortcut(&local_root.join(&local.relative_path)).await {
             continue;
         }
-        let (parent_rel, _) = split_parent(&local.relative_path);
-        let parent_id = remote_folder_ids
-            .get(parent_rel)
-            .cloned()
-            .unwrap_or_else(|| remote_root_id.to_owned());
-        uploads.push(NewFile {
-            path: local.relative_path.clone(),
-            parent_id,
-        });
+        uploads.push(local.relative_path.clone());
     }
 
     // Both-sides files: the same content is recorded as synced, without any transfer. One
@@ -301,6 +293,7 @@ pub async fn initial(
         db,
         mapping_id,
         local_root,
+        folders: &remote_folder_ids,
     };
     first_uploads.run(uploads).await?;
 

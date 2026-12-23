@@ -1091,6 +1091,49 @@ async fn us1_14_file_created_on_drive_during_the_first_sync_keeps_its_name() {
     );
 }
 
+/// The folder of a file still to be uploaded leaves its place on Drive.
+#[tokio::test]
+async fn us1_14_file_whose_folder_leaves_during_the_first_sync_is_still_on_drive() {
+    for is_trashed in [true, false] {
+        let mock = DriveMock::start().await;
+        let root_id = mock.insert_folder(None, "Sync");
+        let docs = mock.insert_folder(Some(&root_id), "docs");
+        let elsewhere = mock.insert_folder(None, "elsewhere");
+        mock.insert_file(Some(&root_id), "slow.txt", b"slow");
+        let fx = fs_fixture();
+        fx.populate_local(&[("docs/new.txt", b"new" as &[u8])]);
+        seed(&fx, &root_id);
+        mock.state.lock().unwrap().downloads.delay = std::time::Duration::from_secs(3);
+        let daemon = common::DaemonProcess::launch(&fx, &mock, &["--remote-poll-interval", "10"]);
+        let started = common::wait_until(T_SETTLED, || async {
+            mock.state.lock().unwrap().downloads.started > 0
+        });
+        assert!(started.await);
+        {
+            let mut st = mock.state.lock().unwrap();
+            let folder = st.files.get_mut(&docs).unwrap();
+            if is_trashed {
+                folder.trashed = true;
+            } else {
+                folder.parent_id = Some(elsewhere);
+            }
+        }
+        let live = || {
+            let st = mock.state.lock().unwrap();
+            let folders = st.files.values().filter(|f| {
+                f.name == "docs" && !f.trashed && f.parent_id.as_ref() == Some(&root_id)
+            });
+            let files = folders.flat_map(|folder| st.children_of(&folder.id));
+            files.map(|f| f.name.clone()).collect::<Vec<_>>()
+        };
+        let is_there = common::wait_until(T_SETTLED, || async { live() == ["new.txt"] });
+        let is_there = is_there.await;
+        daemon.shutdown().await;
+        assert!(is_there, "{is_trashed} {:?}", live());
+        assert_eq!(fx.walk_local().len(), 2);
+    }
+}
+
 #[tokio::test]
 async fn us1_14_file_created_on_drive_during_the_first_sync_with_the_same_content_is_it() {
     let mock = DriveMock::start().await;

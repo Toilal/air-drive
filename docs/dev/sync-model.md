@@ -561,7 +561,11 @@ Drive can have changed a lot since it was listed: the downloads alone can take h
 file is created on its own, like [any new file](#from-events-to-operations), 8 at a time
 (`reconcile::first_uploads`):
 
-- Its name is looked up in its folder just before. When Drive has a file there, nothing is sent
+- Its folder must still be where it was, not renamed, moved or deleted, nor any folder above it,
+  or the file would be out of the synced folder with nothing to tell of it. Each folder is
+  looked up again after 10 seconds. Otherwise the file is queued for `upload`, which goes by the
+  path and creates the folder again.
+- Its name is looked up in that folder just before. When Drive has a file there, nothing is sent
   and the local one is queued for `upload`: that operation links the two when the content is the
   same, and opens a [conflict](#conflicts) otherwise.
 - It is created with an id made beforehand; the ids are asked for 100 at a time. Its row is
