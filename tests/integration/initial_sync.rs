@@ -1144,6 +1144,65 @@ async fn us1_14_file_drive_refuses_does_not_hold_the_others_of_the_first_sync() 
     assert_eq!(fx.walk_local().len(), names.len());
 }
 
+/// Run the first sync of `a.txt`, which reads `v1` and which Drive gets without answering.
+/// `other.txt` is on both sides.
+async fn uploaded_without_an_answer() -> (DriveMock, String, common::FsFixture) {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    mock.insert_file(Some(&root_id), "other.txt", b"other");
+    let fx = fs_fixture();
+    fx.populate_local(&[("a.txt", b"v1" as &[u8]), ("other.txt", b"other")]);
+    seed(&fx, &root_id);
+    mock.state.lock().unwrap().creations.answer_lost = true;
+    start(&fx, &mock);
+    mock.state.lock().unwrap().creations.answer_lost = false;
+    assert_eq!(on_drive(&mock, &root_id), fx.walk_local());
+    assert_eq!(queued(&fx), 1);
+    (mock, root_id, fx)
+}
+
+/// `is_interrupted`: the first sync starts over before anything else.
+async fn change_after_an_upload_without_an_answer(content: Option<&[u8]>, is_interrupted: bool) {
+    let (mock, root_id, fx) = uploaded_without_an_answer().await;
+    let path = fx.local_dir.join("a.txt");
+    match content {
+        Some(content) => std::fs::write(&path, content).unwrap(),
+        None => std::fs::remove_file(&path).unwrap(),
+    }
+    if is_interrupted {
+        with_state_db(&fx, |c| {
+            c.execute("DELETE FROM drive_change_cursor", []).unwrap();
+        });
+        start(&fx, &mock);
+    }
+    let daemon = daemon(&fx, &mock).await;
+    let live = || {
+        let files = mock.state.lock().unwrap().descendants(&root_id);
+        let live = files.into_iter().filter(|(_, f)| !f.trashed);
+        live.map(|(p, f)| (p, f.content)).collect::<Vec<_>>()
+    };
+    let mut expected = vec![("other.txt".to_owned(), b"other".to_vec())];
+    if let Some(content) = content {
+        expected.insert(0, ("a.txt".to_owned(), content.to_vec()));
+    }
+    let is_settled = common::wait_until(T_SETTLED, || async {
+        queued(&fx) == 0 && live() == expected
+    });
+    let is_settled = is_settled.await;
+    daemon.shutdown().await;
+    assert!(is_settled, "{:?} {:?}", fx.walk_local(), live());
+    assert_eq!(fx.walk_local(), expected);
+    assert_eq!(conflicts(&fx), []);
+    assert_eq!(mock.upload_count().await, 1);
+}
+
+#[tokio::test]
+async fn us1_15_change_after_a_first_upload_without_an_answer_is_no_conflict() {
+    for content in [Some(b"v2" as &[u8]), Some(b"v1"), None] {
+        change_after_an_upload_without_an_answer(content, false).await;
+    }
+}
+
 #[tokio::test]
 async fn us1_14_first_sync_killed_during_its_uploads_leaves_each_file_once() {
     let mock = DriveMock::start().await;

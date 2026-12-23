@@ -810,18 +810,6 @@ async fn record_synced_item(
     size: i64,
     md5: String,
 ) -> Result<()> {
-    record_file(db, mapping_id, relative_path, remote_id, size, Some(md5)).await
-}
-
-/// Without an `md5`, which Drive may not tell, the file is taken for edited since.
-async fn record_file(
-    db: &Db,
-    mapping_id: MappingId,
-    relative_path: &str,
-    remote_id: Option<String>,
-    size: i64,
-    md5: Option<String>,
-) -> Result<()> {
     // Idempotent on re-run of an interrupted initial pass — see `record_synced_dir`.
     if items::get_by_relative_path(db.connection(), mapping_id, relative_path)
         .await?
@@ -837,7 +825,7 @@ async fn record_file(
             kind: ItemKind::File,
             remote_id,
             size: Some(size),
-            md5,
+            md5: Some(md5),
             local_inode: None,
             last_synced_at: unix_now(),
             state: ItemState::Synced,

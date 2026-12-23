@@ -4,7 +4,7 @@
 //! created. What cannot be settled here is queued for `upload`, which the dispatcher carries out
 //! once the first sync is over.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use crate::drive::http::DriveHttp;
 use crate::drive::metadata;
 use crate::engine::{RemoteFile, SyncEngine};
 use crate::error::{Error, Result};
-use crate::reconcile::{continuous, record_file, split_parent};
+use crate::reconcile::{continuous, fingerprint, record_synced_item, split_parent};
 use crate::state::Db;
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Creation, UploadPayload};
@@ -75,16 +75,19 @@ impl FirstUploads<'_> {
                 let (http, engine) = (self.http.clone(), self.engine.clone());
                 let local = self.local_root.join(&file.path);
                 under_way.spawn(async move {
-                    let created = create(&http, engine.as_ref(), local, &file, &id).await;
-                    (file, id, created)
+                    let mut sent = None;
+                    let created = create(&http, engine.as_ref(), &local, &file, &id, &mut sent);
+                    let created = created.await;
+                    let sent = sent.map(|md5| Sent { id, md5 });
+                    (file, sent, created)
                 });
             }
             tokio::select! {
                 joined = under_way.join_next() => {
                     let Some(joined) = joined else { break };
-                    let (file, id, created) = joined.map_err(std::io::Error::from)?;
+                    let (file, sent, created) = joined.map_err(std::io::Error::from)?;
                     done += 1;
-                    bytes += self.settle(&file.path, id, created).await?;
+                    bytes += self.settle(&file.path, sent, created).await?;
                 }
                 _ = progress.tick() => {
                     tracing::info!(done, total, bytes, "initial reconciliation: uploading");
@@ -97,18 +100,19 @@ impl FirstUploads<'_> {
         Ok(())
     }
 
-    /// Record or queue the file at `path`, `created` being what became of it. Returns how many
-    /// bytes Drive got.
+    /// Record or queue the file at `path`, `created` being what became of it, and `sent` what
+    /// Drive may have got. Returns how many bytes it got.
     async fn settle(
         &self,
         path: &str,
-        id: String,
+        sent: Option<Sent>,
         created: Result<Option<RemoteFile>>,
     ) -> Result<i64> {
         match created {
             Ok(Some(file)) => {
                 let (id, size) = (Some(file.id), file.size);
-                record_file(self.db, self.mapping_id, path, id, size, file.md5).await?;
+                let md5 = file.md5.or(sent.map(|sent| sent.md5)).unwrap_or_default();
+                record_synced_item(self.db, self.mapping_id, path, id, size, md5).await?;
                 Ok(size)
             }
             Ok(None) => {
@@ -119,7 +123,7 @@ impl FirstUploads<'_> {
             Err(e) => {
                 self.check_access(&e).await?;
                 tracing::warn!(relative_path = %path, error = %e, "not uploaded, queued");
-                self.queue(path, Some(id)).await?;
+                self.queue(path, sent).await?;
                 Ok(0)
             }
         }
@@ -140,39 +144,48 @@ impl FirstUploads<'_> {
         Ok(())
     }
 
-    /// Queue the upload of the file at `path`, if it is still there. `tried` is the id it may
-    /// have been created with.
-    async fn queue(&self, path: &str, tried: Option<String>) -> Result<()> {
+    /// Queue the upload of the file at `path`, if it is still there. `sent` is what Drive may
+    /// have got.
+    async fn queue(&self, path: &str, sent: Option<Sent>) -> Result<()> {
         if !self.local_root.join(path).is_file() {
             return Ok(());
         }
-        let payload = tried.map(|id| {
+        let payload = sent.map(|Sent { id, md5 }| {
             let path = path.to_owned();
             ops::encode_payload(&UploadPayload {
                 creates: Some(Creation { id, path }),
-                ..UploadPayload::default()
+                sent: vec![md5],
             })
         });
         continuous::queue_new_file(self.db, self.mapping_id, path, payload.as_deref()).await
     }
 }
 
+/// What Drive was given, whatever it answered.
+struct Sent {
+    id: String,
+    md5: String,
+}
+
 /// Create `file` with `id`, from its content at `local`. `None` when Drive has a file of its
-/// name already.
+/// name already. `sent` gets the md5 of the content just before Drive is given it.
 async fn create(
     http: &DriveHttp,
     engine: &dyn SyncEngine,
-    local: PathBuf,
+    local: &Path,
     file: &NewFile,
     id: &str,
+    sent: &mut Option<String>,
 ) -> Result<Option<RemoteFile>> {
     let (_, name) = split_parent(&file.path);
     let found = metadata::children_named(http, &file.parent_id, name).await?;
     if found.iter().any(|namesake| namesake.md5.is_some()) {
         return Ok(None);
     }
+    let (_, md5) = fingerprint::compute_local(local).await?;
+    *sent = Some(md5);
     engine
-        .upload(&local, &file.parent_id, name, id)
+        .upload(local, &file.parent_id, name, id)
         .await
         .map(Some)
 }
@@ -369,27 +382,28 @@ mod tests {
         assert_eq!(counts, ["count=24&fields=ids"]);
     }
 
+    const CONTENT_MD5: &str = "9a0364b9e99bb480dd25e1f0284c8555";
+
     /// The content can be edited while it is sent.
     #[tokio::test]
     async fn a_row_tells_what_drive_got() {
         let f = Fixture::new(200, |name| Ok((name == "a.txt").then_some("sent"))).await;
         f.run(&["a.txt", "untold.txt"]).await.unwrap();
-        for (name, md5) in [("a.txt", Some("sent")), ("untold.txt", None)] {
+        for (name, md5) in [("a.txt", "sent"), ("untold.txt", CONTENT_MD5)] {
             let row = f.row(name).await.unwrap();
-            assert_eq!((row.size, row.md5.as_deref()), (Some(7), md5));
+            assert_eq!((row.size, row.md5.as_deref()), (Some(7), Some(md5)));
             assert_eq!(row.state, ItemState::Synced);
         }
     }
 
     #[tokio::test]
-    async fn a_file_that_fails_alone_is_queued_with_the_id_it_may_have() {
+    async fn a_file_that_fails_alone_is_queued_with_what_drive_may_have() {
         let f = Fixture::new(200, |name| match name {
             "refused.txt" => Err(Error::DriveHttp {
                 status: 403,
                 body: String::new(),
             }),
             "unavailable.txt" => Err(Error::Network("reset".into())),
-            "gone.txt" => Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()),
             _ => Ok(Some("sent")),
         })
         .await;
@@ -399,10 +413,28 @@ mod tests {
         let mut queued = f.queued().await;
         queued.sort();
         assert!(queued.iter().all(|(_, id)| id.is_some()), "{queued:?}");
+        for (path, _) in &queued {
+            let id = f.row(path).await.unwrap().id;
+            let sent = ops::maybe_sent(f.db.connection(), id).await.unwrap();
+            assert_eq!(sent, [CONTENT_MD5]);
+        }
         let paths: Vec<_> = queued.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(paths, ["refused.txt", "unavailable.txt"]);
         assert!(f.row("a.txt").await.unwrap().remote_id.is_some());
         assert!(f.row("gone.txt").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_fails_before_it_is_sent_is_queued_as_one_drive_never_got() {
+        let f = Fixture::new(200, |_| Ok(Some("sent"))).await;
+        Mock::given(method("GET"))
+            .and(path("/files"))
+            .respond_with(ResponseTemplate::new(400))
+            .with_priority(1)
+            .mount(&f.drive)
+            .await;
+        f.run(&["a.txt"]).await.unwrap();
+        assert_eq!(f.queued().await, [("a.txt".to_owned(), None)]);
     }
 
     #[tokio::test]
