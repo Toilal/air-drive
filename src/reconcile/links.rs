@@ -72,7 +72,8 @@ pub async fn move_aside(
 
 /// Take the items `is_replaced` tells of for what they are once a link has taken
 /// their place: not on disk. Those of Drive are queued to be written there again, as if they
-/// were new, and the others are forgotten.
+/// were new, and the others are forgotten, unless an upload without an answer may have created
+/// them.
 ///
 /// Until then, no deletion found at their path is theirs. An item that is being deleted, or whose
 /// folder is, stays so.
@@ -101,7 +102,10 @@ pub async fn download_again(
             continue;
         }
         let Some(remote_id) = &item.remote_id else {
-            items::delete(conn, item.id).await?;
+            // When Drive may have it, its upload tells.
+            if ops::creation_of(conn, item.id).await?.is_none() {
+                items::delete(conn, item.id).await?;
+            }
             continue;
         };
         let (op, payload) = match (item.kind, &item.md5) {

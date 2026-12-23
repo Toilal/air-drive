@@ -436,6 +436,58 @@ async fn nothing_is_created_on_drive_for_links_that_replaced_new_items() {
     assert!(folders.files.values().all(|file| file.name != "new"));
 }
 
+/// The link takes the place of the file at once, which is reported as no deletion. A file that
+/// Drive gets under its name later is another one.
+#[tokio::test]
+async fn a_new_file_replaced_by_a_link_leaves_its_name_to_a_file_of_drive() {
+    let mut s = Synced::new("skip").await;
+    s.run().await;
+    s.cli("pause");
+    std::fs::write(s.local("a.txt"), "mine").unwrap();
+    let queued = wait_until(T_SETTLED, || async { s.queued() > 0 }).await;
+    assert!(queued);
+    s.link("link", "a.txt");
+    std::fs::rename(s.local("link"), s.local("a.txt")).unwrap();
+    tokio::time::sleep(SETTLE).await;
+    s.cli("resume");
+    s.settles(&[], &[("a.txt", "a.txt")]).await;
+    s.add_file(&s.root_id, "a.txt", "theirs");
+    let links = [("a.conflict", "a.txt")];
+    s.settles(&[("a.txt", "theirs")], &links).await;
+    s.stop().await;
+}
+
+/// Drive got the file, but its answer was lost, when the link takes its place.
+#[tokio::test]
+async fn a_file_that_drive_got_without_an_answer_comes_back_beside_the_link() {
+    for is_stopped in [false, true] {
+        let mut s = Synced::new("skip").await;
+        s.run().await;
+        s.mock.state.lock().unwrap().creations.answer_lost = true;
+        std::fs::write(s.local("a.txt"), "mine").unwrap();
+        let is_sent = wait_until(T_SETTLED, || async { !s.on_drive().is_empty() }).await;
+        assert!(is_sent);
+        s.cli("pause");
+        tokio::time::sleep(SETTLE).await;
+        if is_stopped {
+            s.stop().await;
+        }
+        s.link("link", "a.txt");
+        std::fs::rename(s.local("link"), s.local("a.txt")).unwrap();
+        s.mock.state.lock().unwrap().creations.answer_lost = false;
+        if is_stopped {
+            s.run().await;
+        } else {
+            tokio::time::sleep(SETTLE).await;
+            s.cli("resume");
+        }
+        s.settles(&[("a.txt", "mine")], &[("a.conflict", "a.txt")])
+            .await;
+        s.stop().await;
+        assert!(s.trashed().is_empty(), "{:?}", s.trashed());
+    }
+}
+
 /// The shortcut of a Google Doc is on this computer only.
 #[tokio::test]
 async fn the_shortcut_of_a_google_doc_replaced_by_a_link_is_written_again() {

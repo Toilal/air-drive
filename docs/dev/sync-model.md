@@ -698,12 +698,14 @@ the version of Drive, and nothing is read, written or deleted through the link.
   link can then be removed, or renamed, without it being a deletion. The same is done for what
   was synced in a folder when the link in its place is set aside. Left out: an item in the
   trash of Drive, one whose deletion, or that of a folder above it, is queued on either side,
-  and one with an ignored name. A row that Drive has nothing for is dropped. The type of a
+  and one with an ignored name. A row that Drive has nothing for is dropped, once
+  its `upload` has asked for the file that an attempt without an answer may have created. The type of a
   Google Doc is told by the extension of its shortcut.
 - **An event of the watcher** below the link is about what the link leads to, and is dropped. A
   move from there is a creation, and a move to there a deletion.
 - **An `upload`** queued before the link took the place of the file sends nothing, and neither
-  do the uploads of the first sync.
+  do the uploads of the first sync. That of a new file drops its row, or queues its `download`
+  when Drive has it from an attempt without an answer.
 - **A `delete_local`** leaves the link, and settles the rows.
 - **A `rename_local`** of an item that has a link at its path or above leaves the link: only the
   rows move, and the item is downloaded at its new path.
