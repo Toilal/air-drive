@@ -537,7 +537,11 @@ their files for deleted. The pass:
 1. Asks Drive for the change cursor (`changes.getStartPageToken`), then walks the local tree
    and the remote tree once.
 2. Reconciles directories on both sides (so empty folders propagate and every
-   remote parent folder exists, with its id cached, before any file moves).
+   remote parent folder exists, with its id cached, before any file moves). A local file at
+   the path of a Drive folder is first set aside as a [conflict](#conflicts), the folder
+   keeping the name: it takes part in the rest of the pass under its new name, and an ignored
+   one stays ignored. A Drive file at the path of a local folder stays on Drive only, with a
+   warning in the log.
 3. Writes a local shortcut + `skipped` row for each native Google Doc.
 4. Classifies every leaf as `local-only`, `remote-only`, or `both`, dropping any
    whose **name** matches a `[watch].ignore_patterns` glob — the same filter the
@@ -641,7 +645,8 @@ the change is read is not sent over it, and queues that download itself.
 
 A new local file whose name was just [taken on Drive](#from-events-to-operations) opens one too,
 as does each file that differs at the [initial reconciliation](#initial-reconciliation). The
-local file is one of its own there: its row goes with it.
+local file is one of its own there: its row goes with it. A local file that has the path of a
+Drive folder at that pass opens one with the folder.
 
 A file renamed on Drive to the name of a local one with another content opens one too. The
 renamed file keeps the name, and unlike the local version of an edit, the local file is one

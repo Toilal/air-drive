@@ -94,11 +94,10 @@ pub async fn initial(
     // What changes on Drive from here on is for the first poll to report.
     let token = start_page_token(http).await?;
     let folder = identity_of(local_root)?;
-    let local_entries = walk_local(local_root, symlinks)?;
+    let mut local_entries = walk_local(local_root, symlinks)?;
     let mut remote_entries = walk_remote(http, remote_root_id).await?;
     forget_what_moved(http, db, mapping_id, remote_root_id, &mut remote_entries).await?;
 
-    let local_files: Vec<&LocalEntry> = local_entries.iter().filter(|e| !e.is_dir).collect();
     let remote_files: Vec<&RemoteEntry> = remote_entries.iter().filter(|e| !e.is_dir).collect();
 
     // Drive can have several files of the same name in a folder.
@@ -107,10 +106,6 @@ pub async fn initial(
         let same_path = remote_by_path.entry(&remote.relative_path).or_default();
         same_path.push(remote);
     }
-    let local_paths: HashSet<&str> = local_files
-        .iter()
-        .map(|e| e.relative_path.as_str())
-        .collect();
 
     // Cache of remote folder IDs, keyed by relative path. Seeded with "" (the root).
     let mut remote_folder_ids: HashMap<String, String> = HashMap::new();
@@ -149,10 +144,24 @@ pub async fn initial(
                 created.id
             }
         };
+        let local = local_root.join(dir);
+        if classify_local(&local, local_root, symlinks) == Some(LocalKind::File) {
+            let aside = give_name_to_folder(db, mapping_id, local_root, dir, &remote_id).await?;
+            local_entries.retain(|e| e.relative_path != *dir);
+            local_entries.push(LocalEntry {
+                relative_path: aside,
+                is_dir: false,
+            });
+        }
         // Remote-only dir: materialise it locally (idempotent if already present).
-        tokio::fs::create_dir_all(local_root.join(dir)).await?;
+        tokio::fs::create_dir_all(local).await?;
         record_synced_dir(db, mapping_id, dir, &remote_id).await?;
     }
+    let local_files: Vec<&LocalEntry> = local_entries.iter().filter(|e| !e.is_dir).collect();
+    let local_paths: HashSet<&str> = local_files
+        .iter()
+        .map(|e| e.relative_path.as_str())
+        .collect();
 
     // 1. Native Google Docs (no md5, `vnd.google-apps.*`) → write a local
     //    shortcut pointer + a `skipped` row, never download bytes that don't
@@ -788,6 +797,28 @@ fn split_parent(rel: &str) -> (&str, &str) {
         Some((parent, name)) => (parent, name),
         None => ("", rel),
     }
+}
+
+/// Set aside the local file at `path`, for the Drive folder `remote_id` to take its name, and
+/// return its new path. The file is a new one there: the row that an interrupted pass may have
+/// left at `path` is dropped.
+async fn give_name_to_folder(
+    db: &Db,
+    mapping_id: MappingId,
+    local_root: &Path,
+    path: &str,
+    remote_id: &str,
+) -> Result<String> {
+    let conn = db.connection();
+    if let Some(row) = items::get_by_relative_path(conn, mapping_id, path).await?
+        && row.kind != ItemKind::Dir
+    {
+        items::delete(conn, row.id).await?;
+    }
+    record_synced_dir(db, mapping_id, path, remote_id).await?;
+    let folder = items::get_by_relative_path(conn, mapping_id, path).await?;
+    let (file, folder) = (local_root.join(path), folder.map(|row| row.id));
+    conflict::move_aside(db, mapping_id, local_root, &file, folder).await
 }
 
 async fn record_synced_dir(

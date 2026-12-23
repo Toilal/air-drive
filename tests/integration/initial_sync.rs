@@ -2204,6 +2204,175 @@ async fn us1_17_file_replaced_on_drive_during_the_first_pass_is_linked_to_the_ne
 }
 
 // ---------------------------------------------------------------------------
+// a file on one side has the path of a folder on the other one
+// ---------------------------------------------------------------------------
+
+/// The one conflict copy of `path`.
+fn copy_of(fx: &common::FsFixture, path: &str) -> String {
+    let opened = conflicts(fx).into_iter();
+    let copies: Vec<_> = opened.filter(|(original, _)| original == path).collect();
+    let [(_, copy)] = copies.as_slice() else {
+        panic!("{path}: {copies:?}");
+    };
+    assert!(copy.starts_with(&format!("{path}.conflict-")), "{copy}");
+    copy.clone()
+}
+
+fn sorted(files: &[(&str, &str)]) -> Vec<(String, Vec<u8>)> {
+    let files = files.iter();
+    let mut files: Vec<_> = files
+        .map(|(path, content)| (path.to_string(), content.as_bytes().to_vec()))
+        .collect();
+    files.sort();
+    files
+}
+
+fn lose_cursor(fx: &common::FsFixture) {
+    with_state_db(fx, |c| {
+        c.execute("DELETE FROM drive_change_cursor", []).unwrap();
+    });
+}
+
+#[tokio::test]
+async fn us1_18_local_file_at_the_path_of_a_drive_folder_is_set_aside() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let docs = mock.insert_folder(Some(&root_id), "docs");
+    for parent in [&root_id, &docs] {
+        let notes = mock.insert_folder(Some(parent), "notes");
+        mock.insert_file(Some(&notes), "in.txt", b"theirs");
+    }
+    mock.insert_file(Some(&root_id), "there.txt", b"there");
+    let fx = fs_fixture();
+    fx.populate_local(&[
+        ("notes", b"mine" as &[u8]),
+        ("docs/notes", b"mine too"),
+        ("here.txt", b"here"),
+    ]);
+    seed(&fx, &root_id);
+
+    start(&fx, &mock);
+    let (copy, nested) = (copy_of(&fx, "notes"), copy_of(&fx, "docs/notes"));
+    let expected = sorted(&[
+        ("notes/in.txt", "theirs"),
+        ("docs/notes/in.txt", "theirs"),
+        ("there.txt", "there"),
+        ("here.txt", "here"),
+        (&copy, "mine"),
+        (&nested, "mine too"),
+    ]);
+    assert_eq!(fx.walk_local(), expected);
+    assert_eq!(on_drive(&mock, &root_id), expected);
+    assert_eq!(queued(&fx), 0);
+
+    let changes = mock.state.lock().unwrap().change_log.len();
+    let opened = conflicts(&fx);
+    lose_cursor(&fx);
+    start(&fx, &mock);
+    assert_eq!(fx.walk_local(), expected);
+    assert_eq!(mock.state.lock().unwrap().change_log.len(), changes);
+    assert_eq!(conflicts(&fx), opened);
+}
+
+/// `Thumbs.db` is a default pattern.
+#[tokio::test]
+async fn us1_18_ignored_file_at_the_path_of_a_drive_folder_stays_here_only() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let folder = mock.insert_folder(Some(&root_id), "Thumbs.db");
+    mock.insert_file(Some(&folder), "in.txt", b"theirs");
+    let fx = fs_fixture();
+    fx.populate_local(&[("Thumbs.db", b"mine" as &[u8])]);
+    seed(&fx, &root_id);
+
+    let daemon = daemon(&fx, &mock).await;
+    let polled = common::wait_until(T_SETTLED, || async { polls(&mock) >= 1 });
+    assert!(polled.await);
+    daemon.shutdown().await;
+    let opened = conflicts(&fx);
+    let [(_, copy)] = opened.as_slice() else {
+        panic!("{opened:?}");
+    };
+    let theirs = ("Thumbs.db/in.txt", "theirs");
+    assert_eq!(fx.walk_local(), sorted(&[theirs, (copy, "mine")]));
+    assert_eq!(on_drive(&mock, &root_id), sorted(&[theirs]));
+    assert_eq!(queued(&fx), 0);
+}
+
+#[tokio::test]
+async fn us1_18_file_set_aside_by_an_interrupted_pass_is_not_set_aside_again() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let notes = mock.insert_folder(Some(&root_id), "notes");
+    mock.insert_file(Some(&notes), "in.txt", b"theirs");
+    let fx = fs_fixture();
+    fx.populate_local(&[("notes", b"mine" as &[u8])]);
+    seed(&fx, &root_id);
+
+    let first = first_pass_at_download(&fx, &mock, 1).await;
+    first.kill().await;
+    let copy = copy_of(&fx, "notes");
+    assert_eq!(on_drive(&mock, &root_id).len(), 1);
+
+    mock.state.lock().unwrap().downloads.delay = std::time::Duration::ZERO;
+    start(&fx, &mock);
+    let expected = sorted(&[("notes/in.txt", "theirs"), (&copy, "mine")]);
+    assert_eq!(copy_of(&fx, "notes"), copy);
+    assert_eq!(fx.walk_local(), expected);
+    assert_eq!(on_drive(&mock, &root_id), expected);
+    assert_eq!(queued(&fx), 0);
+}
+
+/// Drive has the file that the interrupted pass sent, and a folder of the same name by now.
+#[tokio::test]
+async fn us1_18_file_sent_by_an_interrupted_pass_gives_its_name_to_a_drive_folder() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let fx = fs_fixture();
+    fx.populate_local(&[("notes", b"mine" as &[u8])]);
+    seed(&fx, &root_id);
+    start(&fx, &mock);
+    lose_cursor(&fx);
+    let notes = mock.insert_folder(Some(&root_id), "notes");
+    mock.insert_file(Some(&notes), "in.txt", b"theirs");
+    fx.populate_local(&[("notes", b"edited" as &[u8])]);
+
+    start(&fx, &mock);
+    let copy = copy_of(&fx, "notes");
+    let theirs = ("notes/in.txt", "theirs");
+    assert_eq!(fx.walk_local(), sorted(&[theirs, (&copy, "edited")]));
+    let kind: String = with_state_db(&fx, |c| {
+        let row = "SELECT kind FROM sync_item WHERE relative_path = 'notes'";
+        c.query_row(row, [], |r| r.get(0)).unwrap()
+    });
+    assert_eq!(kind, "dir");
+    let there = sorted(&[theirs, (&copy, "edited"), ("notes", "mine")]);
+    assert_eq!(on_drive(&mock, &root_id), there);
+    assert_eq!(queued(&fx), 0);
+}
+
+#[tokio::test]
+async fn us1_18_drive_file_at_the_path_of_a_local_folder_loses_nothing() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    mock.insert_file(Some(&root_id), "notes", b"theirs");
+    mock.insert_file(Some(&root_id), "there.txt", b"there");
+    let fx = fs_fixture();
+    fx.populate_local(&[("notes/in.txt", b"mine" as &[u8])]);
+    seed(&fx, &root_id);
+
+    let here = sorted(&[("notes/in.txt", "mine"), ("there.txt", "there")]);
+    let there = [sorted(&[("notes", "theirs")]), here.clone()].concat();
+    for _ in 0..2 {
+        start(&fx, &mock);
+        assert_eq!(fx.walk_local(), here);
+        assert_eq!(on_drive(&mock, &root_id), there);
+        assert_eq!((queued(&fx), conflicts(&fx)), (0, vec![]));
+        lose_cursor(&fx);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Pre-seeding helpers (sync rusqlite — simpler than spinning up the async wrapper).
 // ---------------------------------------------------------------------------
 
