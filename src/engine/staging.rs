@@ -104,12 +104,12 @@ impl Staged {
     /// `final_path` is not in that state any more.
     pub fn promote(&self, final_path: &Path, replaces: Option<FileState>) -> Result<()> {
         if FileState::read(final_path) != replaces {
-            return Err(Error::Mapping(format!(
-                "{} changed before its new version was in place",
-                final_path.display()
-            )));
+            return Err(changed(final_path));
         }
-        std::fs::rename(&self.path, final_path).map_err(Error::Io)
+        match replaces {
+            Some(_) => std::fs::rename(&self.path, final_path).map_err(Error::Io),
+            None => move_to_free_path(&self.path, final_path),
+        }
     }
 }
 
@@ -118,6 +118,31 @@ impl Drop for Staged {
         if let Err(e) = discard(&self.path) {
             tracing::warn!(path = %self.path.display(), error = %e, "could not remove partial");
         }
+    }
+}
+
+fn changed(path: &Path) -> Error {
+    let path = path.display();
+    Error::Mapping(format!(
+        "{path} changed before its new version was in place"
+    ))
+}
+
+/// Rename a file, and fail when something is at `to`, even if it was just created.
+fn move_to_free_path(from: &Path, to: &Path) -> Result<()> {
+    use std::io::ErrorKind::{AlreadyExists, PermissionDenied, Unsupported};
+    match std::fs::hard_link(from, to) {
+        Ok(()) => {
+            // In place already: what is left at `from` goes with the `Staged`.
+            let _ = discard(from);
+            Ok(())
+        }
+        Err(e) if e.kind() == AlreadyExists => Err(changed(to)),
+        // Some filesystems, such as FAT, have no hard links.
+        Err(e) if matches!(e.kind(), PermissionDenied | Unsupported) => {
+            std::fs::rename(from, to).map_err(Error::Io)
+        }
+        Err(e) => Err(Error::Io(e)),
     }
 }
 
@@ -202,6 +227,26 @@ mod tests {
             assert!(!tmp.path().join(dest).exists());
         }
         assert!(!tmp.path().join("gone").exists());
+    }
+
+    #[test]
+    fn a_file_is_moved_over_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [from, taken, link, free] =
+            ["from", "taken", "link", "free"].map(|name| tmp.path().join(name));
+        std::fs::write(&from, b"theirs").unwrap();
+        std::fs::write(&taken, b"mine").unwrap();
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        for to in [&taken, &link] {
+            move_to_free_path(&from, to).unwrap_err();
+            assert_eq!(std::fs::read(&from).unwrap(), b"theirs");
+        }
+        assert_eq!(std::fs::read(&taken).unwrap(), b"mine");
+        assert!(link.is_symlink());
+
+        move_to_free_path(&from, &free).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&free).unwrap(), b"theirs");
     }
 
     #[tokio::test]
