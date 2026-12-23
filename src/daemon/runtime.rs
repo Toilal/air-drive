@@ -806,9 +806,7 @@ async fn execute(
             // shortcut lives. The item keeps `state = skipped` so the local watcher
             // never tries to upload the pointer, and `status` surfaces it.
             let body = ops::decode_payload::<ops::ShortcutPayload>(&op.payload)?.content;
-            make_way(db, batch_gate, local_root, symlinks, op, &item).await?;
-            let local = local_root.join(&item.relative_path);
-            crate::reconcile::shortcut::write(&local, &body).await?;
+            write_shortcut(db, batch_gate, local_root, symlinks, op, &body).await?;
         }
 
         Operation::RenameRemote => {
@@ -1152,6 +1150,26 @@ async fn create_dir_local(
     let local = local_root.join(path);
     tokio::fs::create_dir_all(&local).await.map_err(Error::Io)?;
     items::set_state(db.connection(), item.id, items::ItemState::Synced).await
+}
+
+/// Write the shortcut of a native Google Doc where its row is.
+async fn write_shortcut(
+    db: &Db,
+    batch_gate: &Mutex<()>,
+    local_root: &Path,
+    symlinks: SymlinkPolicy,
+    op: &PendingOperation,
+    body: &str,
+) -> Result<()> {
+    let _writing = batch_gate.lock().await;
+    let item = item_of(db, op).await?;
+    if item.trashed_at.is_some() {
+        return Ok(());
+    }
+    let (mapping_id, path) = (item.mapping_id, &item.relative_path);
+    bring_back(db, local_root, mapping_id, path).await?;
+    links::move_aside(db, mapping_id, local_root, path, symlinks).await?;
+    crate::reconcile::shortcut::write(&local_root.join(path), body).await
 }
 
 /// Put the content just received from Drive for the file of `op` where its row is, unless
@@ -2792,6 +2810,34 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// The doc is renamed on Drive to the name of a link while its shortcut waits for the rows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shortcut_is_not_written_through_a_link_when_its_row_changes_meanwhile() {
+        let r = Received::new(None, None).await;
+        let (conn, root) = (r.q.db.connection(), r.root.path());
+        r.q.push("a.gdoc", Operation::WriteShortcut, 1).await;
+        let op = ops::next_due(conn, 1).await.unwrap().unwrap();
+        std::fs::write(root.join("target"), "private").unwrap();
+        std::os::unix::fs::symlink(root.join("target"), root.join("b.gdoc")).unwrap();
+        let rows = r.gate.lock().await;
+        let write = write_shortcut(&r.q.db, &r.gate, root, SymlinkPolicy::Skip, &op, "doc");
+        let rename = async {
+            tokio::task::yield_now().await;
+            items::set_relative_path(conn, op.sync_item_id, "b.gdoc")
+                .await
+                .unwrap();
+            drop(rows);
+        };
+        let (written, ()) = tokio::join!(write, rename);
+        written.unwrap();
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+        assert!(!root.join("b.gdoc").is_symlink());
+        assert_eq!(read("b.gdoc"), "doc");
+        assert_eq!(read("target"), "private");
+        assert!(!root.join("a.gdoc").exists());
     }
 
     /// Rename `d/a.txt` to `f/b.txt`, both folders being known, with only `on_disk` there.
