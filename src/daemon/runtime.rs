@@ -521,13 +521,8 @@ async fn execute(
     match op.op {
         Operation::Upload => {
             let local = local_root.join(&item.relative_path);
-            let is_linked = links::find(local_root, &item.relative_path, symlinks).is_some();
-            if is_linked {
-                // The file is gone, and Drive keeps the version it has.
-                if item.remote_id.is_none() {
-                    settle_replaced(db, http, batch_gate, op).await?;
-                }
-                return Ok(());
+            if links::find(local_root, &item.relative_path, symlinks).is_some() {
+                return settle_replaced(db, batch_gate, local_root, symlinks, op).await;
             }
             if !local.is_file() {
                 if item.trashed_at.is_some() {
@@ -1155,26 +1150,26 @@ async fn create_dir_local(
     items::set_state(db.connection(), item.id, items::ItemState::Synced).await
 }
 
-/// Settle the row of a new file that a link replaced before Drive told that it has it. Drive may
-/// have got it from an upload without an answer: it is then downloaded.
+/// Settle the upload of a file that a link replaced: it is gone. Drive keeps the version it has,
+/// and a row that it has nothing for is dropped. If Drive got the file without telling, the poll
+/// that reports it finds a new one.
 async fn settle_replaced(
     db: &Db,
-    http: &DriveHttp,
     batch_gate: &Mutex<()>,
+    local_root: &Path,
+    symlinks: SymlinkPolicy,
     op: &PendingOperation,
 ) -> Result<()> {
-    let id = op.sync_item_id;
-    let conn = db.connection();
-    let is_on_drive = match ops::creation_of(conn, id).await? {
-        Some(creation) => link_creation(db, http, id, &creation).await?,
-        None => false,
-    };
     let _settling = batch_gate.lock().await;
-    if !is_on_drive {
-        return items::delete(conn, id).await;
+    let item = item_of(db, op).await?;
+    if links::find(local_root, &item.relative_path, symlinks).is_none() {
+        let path = item.relative_path;
+        return Err(Error::Mapping(format!("{path} was just renamed")));
     }
-    let mapping_id = item_of(db, op).await?.mapping_id;
-    links::download_again(db, mapping_id, |item| item.id == id).await
+    if item.remote_id.is_none() {
+        items::delete(db.connection(), item.id).await?;
+    }
+    Ok(())
 }
 
 /// Write the shortcut of a native Google Doc where its row is.

@@ -14,6 +14,7 @@ use common::{DaemonProcess, DriveMock, FsFixture, fs_fixture, wait_until, with_s
 const T_SETTLED: Duration = Duration::from_secs(40);
 /// Longer than a deletion found at start takes to reach Drive.
 const SETTLE: Duration = Duration::from_secs(3);
+const POLL: Duration = Duration::from_secs(10);
 const POLICIES: [&str; 2] = ["skip", "follow"];
 
 type Files = Vec<(String, String)>;
@@ -90,7 +91,8 @@ impl Synced {
     }
 
     async fn run(&mut self) {
-        let args = ["--remote-poll-interval", "10"];
+        let interval = POLL.as_secs().to_string();
+        let args = ["--remote-poll-interval", &interval];
         self.daemon = Some(DaemonProcess::spawn(&self.fx, &self.mock, &args).await);
     }
 
@@ -457,7 +459,8 @@ async fn a_new_file_replaced_by_a_link_leaves_its_name_to_a_file_of_drive() {
     s.stop().await;
 }
 
-/// Drive got the file, but its answer was lost, when the link takes its place.
+/// Drive got the file, but its answer was lost, when the link takes its place. With the daemon
+/// stopped, a poll has reported the file before.
 #[tokio::test]
 async fn a_file_that_drive_got_without_an_answer_comes_back_beside_the_link() {
     for is_stopped in [false, true] {
@@ -468,8 +471,8 @@ async fn a_file_that_drive_got_without_an_answer_comes_back_beside_the_link() {
         let is_sent = wait_until(T_SETTLED, || async { !s.on_drive().is_empty() }).await;
         assert!(is_sent);
         s.cli("pause");
-        tokio::time::sleep(SETTLE).await;
         if is_stopped {
+            tokio::time::sleep(POLL + SETTLE).await;
             s.stop().await;
         }
         s.link("link", "a.txt");
