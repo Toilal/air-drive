@@ -33,7 +33,6 @@ use crate::drive::changes::RemoteChange;
 use crate::drive::http::DriveHttp;
 use crate::drive::metadata::{self, DriveFileMeta};
 use crate::drive::root::RemoteRoot;
-use crate::engine::http::parse_remote_file;
 use crate::engine::staging::{FileState, Staged, is_there};
 use crate::engine::{Deleted, RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
@@ -988,11 +987,11 @@ impl NewFile<'_> {
     /// which a listing can be late to tell.
     async fn take(&self, remote_id: &str) -> Result<Option<FirstUpload>> {
         let path = &self.item.relative_path;
-        let there = OnDrive::find(self.http, remote_id).await?;
+        let there = metadata::find_live(self.http, remote_id).await?;
         let Some(there) = there.filter(|f| f.is_at(self.parent_id, split_parent(path).1)) else {
             return Ok(None);
         };
-        let (file, id) = (there.file, self.item.id);
+        let (file, id) = (RemoteFile::from(there.meta), self.item.id);
         let _taking = self.batch_gate.lock().await;
         let Some(md5) = file.md5.as_deref().filter(|md5| self.is_ours(Some(md5))) else {
             conflict::give_name_to(self.db, self.local_root, id, path, &file).await?;
@@ -1024,45 +1023,15 @@ async fn link_creation(
     item: items::ItemId,
     creation: &Creation,
 ) -> Result<bool> {
-    let Some(OnDrive { file, .. }) = OnDrive::find(http, &creation.id).await? else {
+    let Some(there) = metadata::find_live(http, &creation.id).await? else {
         return Ok(false);
     };
-    let (size, md5) = (Some(file.size), file.md5.as_deref());
+    let (size, md5) = (
+        Some(there.meta.size.unwrap_or(0)),
+        there.meta.md5.as_deref(),
+    );
     renames::link_creation(db.connection(), item, creation, size, md5, unix_now()).await?;
     Ok(true)
-}
-
-/// A file as Drive has it now, out of the trash.
-struct OnDrive {
-    file: RemoteFile,
-    name: String,
-    parents: Vec<String>,
-}
-
-impl OnDrive {
-    async fn find(http: &DriveHttp, remote_id: &str) -> Result<Option<Self>> {
-        let fields = "id,name,mimeType,size,md5Checksum,parents,trashed";
-        let found = match metadata::get_file_raw(http, remote_id, fields).await {
-            Ok(found) => found,
-            Err(e) if e.is_not_accessible() => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        if found["trashed"].as_bool() == Some(true) {
-            return Ok(None);
-        }
-        let parents = found["parents"].as_array().into_iter().flatten();
-        Ok(Some(Self {
-            file: parse_remote_file(&found)?,
-            name: found["name"].as_str().unwrap_or_default().to_owned(),
-            parents: parents
-                .filter_map(|id| id.as_str().map(str::to_owned))
-                .collect(),
-        }))
-    }
-
-    fn is_at(&self, parent_id: &str, name: &str) -> bool {
-        self.name == name && self.parents.iter().any(|id| id == parent_id)
-    }
 }
 
 /// The md5 of the versions of a file that its deletion is about. `None` stands for any: the
@@ -1661,14 +1630,6 @@ mod tests {
             _: &[crate::engine::BulkDownload],
             _: &str,
             _: &Path,
-        ) -> Result<()> {
-            Ok(())
-        }
-        async fn bulk_upload(
-            &self,
-            _: &[crate::engine::BulkUpload],
-            _: &Path,
-            _: &str,
         ) -> Result<()> {
             Ok(())
         }

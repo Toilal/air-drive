@@ -227,12 +227,23 @@ pub const ROOT_PLACEHOLDER: &str = "root";
 /// Make the id of an item to create. Drive answers `409` to a creation that uses it again
 /// ([`Error::is_id_taken`]), so that one whose answer was lost can be repeated safely.
 pub async fn generate_id(http: &DriveHttp) -> Result<String> {
-    let query = [("count", "1"), ("fields", "ids")];
-    let body = http.get_json("files/generateIds", &query).await?;
-    body.pointer("/ids/0")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    generate_ids(http, 1)
+        .await?
+        .pop()
         .ok_or_else(|| Error::Drive("files.generateIds gave no id".into()))
+}
+
+/// [`generate_id`] for `count` items, 1000 at most, in a single request.
+pub async fn generate_ids(http: &DriveHttp, count: usize) -> Result<Vec<String>> {
+    let count = count.to_string();
+    let query = [("count", count.as_str()), ("fields", "ids")];
+    let body = http.get_json("files/generateIds", &query).await?;
+    let ids = body.get("ids").and_then(Value::as_array);
+    Ok(ids
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect())
 }
 
 /// Create a Drive folder named `name` under `parent_id`. Used by the reconciler when
@@ -259,6 +270,43 @@ pub async fn trash(http: &DriveHttp, id: &str) -> Result<()> {
     http.patch_json(&format!("files/{id}"), &[("fields", "id")], &body)
         .await?;
     Ok(())
+}
+
+/// An item as Drive has it now, out of the trash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveItem {
+    /// What Drive tells of it.
+    pub meta: DriveFileMeta,
+    /// The ids of the folders it is in.
+    pub parents: Vec<String>,
+}
+
+impl LiveItem {
+    /// Whether it has this name in this folder.
+    pub fn is_at(&self, parent_id: &str, name: &str) -> bool {
+        self.meta.name == name && self.parents.iter().any(|id| id == parent_id)
+    }
+}
+
+/// Look an item up by its id, which tells of it at once, while a listing can be late. `None`
+/// when it is in the trash, or a folder above it is, or when it is not accessible.
+pub async fn find_live(http: &DriveHttp, id: &str) -> Result<Option<LiveItem>> {
+    let fields = "id,name,mimeType,size,md5Checksum,parents,trashed";
+    let found = match get_file_raw(http, id, fields).await {
+        Ok(found) => found,
+        Err(e) if e.is_not_accessible() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if found["trashed"].as_bool() == Some(true) {
+        return Ok(None);
+    }
+    let parents = found["parents"].as_array().into_iter().flatten();
+    Ok(Some(LiveItem {
+        meta: meta_from_json(&found)?,
+        parents: parents
+            .filter_map(|id| id.as_str().map(str::to_owned))
+            .collect(),
+    }))
 }
 
 /// The ids of the folders `file_id` is in.

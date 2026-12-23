@@ -33,32 +33,32 @@ event-driven, per-file model that governs steady-state sync.
 
 Keep `reconcile` as the **policy** owner (what to sync, what to ignore, conflict
 handling, native-Doc shortcuts, state population) and delegate the **bulk byte
-movement** to the engine via two new `SyncEngine` methods:
+movement** of the downloads to the engine via a new `SyncEngine` method:
 
 ```rust
 async fn bulk_download(&self, remote_root_id: &str, rel_paths: &[String], local_root: &Path) -> Result<()>;
-async fn bulk_upload(&self, local_root: &Path, rel_paths: &[String], remote_root_id: &str) -> Result<()>;
 ```
 
 The `SyncEngine` trait doc is updated: the steady-state contract stays
 per-file/atomic (principles II + IV), and a **bootstrap-only** bulk transfer is
 explicitly carved out — it is not used by the continuous loop.
 
-- `RcloneEngine`: one `rclone copy` per direction with `--files-from <list>`
+- `RcloneEngine`: one `rclone copy` with `--files-from <list>`
   (the exact set `reconcile` computed), `--create-empty-src-dirs`,
   `--transfers`/`--checkers` for parallelism, `--drive-skip-gdocs` on download,
   and `--stats 1s --stats-one-line -v` streamed line-by-line to the `rclone`
-  tracing target so progress is visible at `info`. rclone recreates the remote
-  folder tree itself, so the per-segment `ensure_remote_folder` dance is dropped
-  for the bulk path.
+  tracing target so progress is visible at `info`.
 - `HttpEngine`: realises the same intent as a per-file loop over `rel_paths`
-  (reusing its existing `upload`/`download`), so the mocked integration suite
+  (reusing its existing `download`), so the mocked integration suite
   keeps running without rclone.
+- Uploads: the reconciler creates each file through `SyncEngine::upload`, 8 at a
+  time, after it has looked its name up on Drive (see
+  [sync-model](../dev/sync-model.md#uploads-of-the-first-sync)).
 
 `reconcile::initial` flow becomes: walk both sides → write native-Doc shortcuts →
 compute remote-only / local-only sets (filtered by `watch.ignore_patterns`,
-shortcuts excluded) → `bulk_download` + `bulk_upload` → re-walk remote for
-authoritative ids/md5 → populate `sync_item` (both-sides md5-equal = synced,
+shortcuts excluded) → `bulk_download` → uploads, each recorded with the id and
+md5 Drive tells → populate `sync_item` (both-sides md5-equal = synced,
 md5-differ = deferred conflict, unchanged) → persist the cursor baseline last.
 
 Progress logging: an `info` summary at start/end of the initial pass and an

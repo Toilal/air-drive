@@ -232,25 +232,36 @@ async fn enqueue_local_file(
             .await?;
         }
         None if shortcut::is_shortcut(&local_root.join(rel)).await => {}
-        None => {
-            let new_id = items::insert(
-                db.connection(),
-                &NewSyncItem {
-                    mapping_id,
-                    relative_path: rel.to_owned(),
-                    kind: ItemKind::File,
-                    remote_id: None,
-                    size: None,
-                    md5: None,
-                    local_inode: None,
-                    last_synced_at: 0,
-                    state: ItemState::PendingLocal,
-                },
-            )
-            .await?;
-            ops::enqueue(db.connection(), new_id, Operation::Upload, None, unix_now()).await?;
-        }
+        None => queue_new_file(db, mapping_id, rel, None).await?,
     }
+    Ok(())
+}
+
+/// Record a local file that is not on Drive, and queue its upload from `rel`, which no row may
+/// have. `payload` is that of the operation.
+pub(super) async fn queue_new_file(
+    db: &Db,
+    mapping_id: MappingId,
+    rel: &str,
+    payload: Option<&str>,
+) -> Result<()> {
+    let new_id = items::insert(
+        db.connection(),
+        &NewSyncItem {
+            mapping_id,
+            relative_path: rel.to_owned(),
+            kind: ItemKind::File,
+            remote_id: None,
+            size: None,
+            md5: None,
+            local_inode: None,
+            last_synced_at: 0,
+            state: ItemState::PendingLocal,
+        },
+    )
+    .await?;
+    let op = Operation::Upload;
+    ops::enqueue(db.connection(), new_id, op, payload, unix_now()).await?;
     Ok(())
 }
 

@@ -106,6 +106,8 @@ pub struct DriveState {
     pub metadata_errors: HashMap<String, u16>,
     /// How long the metadata of these items takes to arrive.
     pub metadata_delays: HashMap<String, Duration>,
+    /// Items that `files.list` does not give yet.
+    pub unlisted: Vec<String>,
     /// Trashed items that `files.list` still gives.
     pub listed_late: Vec<String>,
     /// How many times `changes.list` was asked for.
@@ -123,9 +125,11 @@ pub struct Updates {
     pub delay: Duration,
 }
 
-/// How the mock answers the creations of files, all of which it carries out.
+/// How the mock answers the creations of files. It carries them out, unless it refuses them.
 #[derive(Debug, Default)]
 pub struct Creations {
+    /// The files of this name are refused, in a way the HTTP layer does not retry.
+    pub refused: Option<String>,
     /// The answer is an error, that the HTTP layer does not retry.
     pub answer_lost: bool,
     /// How long the answer takes to arrive.
@@ -164,6 +168,7 @@ impl DriveState {
             my_drive: None,
             metadata_errors: HashMap::new(),
             metadata_delays: HashMap::new(),
+            unlisted: Vec::new(),
             listed_late: Vec::new(),
             polls: 0,
         }
@@ -693,6 +698,7 @@ impl Respond for FilesListResponder {
                 .children_of(&pid)
                 .into_iter()
                 .filter(|f| !f.trashed || st.listed_late.contains(&f.id))
+                .filter(|f| !st.unlisted.contains(&f.id))
                 .filter(|f| name.as_ref().is_none_or(|name| f.name == *name))
                 .map(file_to_value)
                 .collect(),
@@ -704,9 +710,12 @@ impl Respond for FilesListResponder {
 
 struct GenerateIdsResponder(Arc<Mutex<DriveState>>);
 impl Respond for GenerateIdsResponder {
-    fn respond(&self, _req: &Request) -> ResponseTemplate {
-        let id = self.0.lock().unwrap().mint_id("file");
-        ResponseTemplate::new(200).set_body_json(json!({ "ids": [id] }))
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let count = req.url.query_pairs().find(|(k, _)| k == "count");
+        let count: usize = count.map_or(10, |(_, count)| count.parse().unwrap());
+        let mut st = self.0.lock().unwrap();
+        let ids: Vec<_> = (0..count).map(|_| st.mint_id("file")).collect();
+        ResponseTemplate::new(200).set_body_json(json!({ "ids": ids }))
     }
 }
 
@@ -811,6 +820,9 @@ impl DriveState {
         let id = metadata["id"].as_str().map(str::to_owned);
         if id.as_ref().is_some_and(|id| st.files.contains_key(id)) {
             return ResponseTemplate::new(409);
+        }
+        if st.creations.refused.as_ref() == Some(&name) {
+            return ResponseTemplate::new(403);
         }
         let id = st.record_upload(id, parent, name, mime, content);
         if st.creations.answer_lost {

@@ -16,7 +16,7 @@
 //! cannot exercise:
 //!
 //! - **link round-trip** — `air-drive link` against the real `about.user` endpoint.
-//! - **initial-sync upload** — local fixture file → Drive (via rclone), verified by
+//! - **initial-sync upload** — local fixture file → Drive, verified by
 //!   listing the run folder via the Drive REST API.
 //! - **initial-sync download** — same file pulled into a fresh local dir on a second
 //!   run, md5 round-trip checked against the seeded content.
@@ -91,12 +91,12 @@ async fn e1_link_reaches_real_drive() {
 }
 
 // ---------------------------------------------------------------------------
-// E2 — local→Drive initial sync via the rclone subprocess
+// E2 — local→Drive initial sync
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[ignore = "requires real Drive credentials — run via `cargo test -- --ignored`"]
-async fn e2_initial_sync_uploads_via_rclone() {
+async fn e2_initial_sync_uploads() {
     skip_unless_configured!(cfg);
     let fx = common::E2eFixture::new(cfg).await;
 
@@ -107,15 +107,12 @@ async fn e2_initial_sync_uploads_via_rclone() {
     // Wire account + mapping rows so `start` has its prerequisites.
     seed_account_and_mapping(&fx);
 
-    // Run the daemon. This invokes the real rclone subprocess against the real
-    // Drive backend, configured via the RCLONE_CONFIG_AIRDRIVE_* env vars the
-    // production code path emits.
     let mut cmd = fx.air_drive_cmd();
     cmd.arg("start");
     let (code, _stdout, stderr) = run(cmd);
     assert_eq!(code, 0, "`start` (upload) failed; stderr=\n{stderr}");
 
-    // Verify the file made it through rclone → Drive by listing the run folder
+    // Verify the file made it to Drive by listing the run folder
     // and matching by name + md5.
     let children = metadata::list_children(&fx.drive, &fx.run_folder_id)
         .await
@@ -254,7 +251,7 @@ async fn e5_initial_sync_creates_empty_drive_dir_locally() {
 
 // ---------------------------------------------------------------------------
 // E6 — a nested file lands inside a directory created on the fly: exercises the
-// dir-create (REST) + file-upload (rclone) interplay end-to-end
+// dir-create + file-upload interplay end-to-end
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -286,7 +283,7 @@ async fn e6_initial_sync_uploads_nested_file_into_created_dir() {
             )
         });
 
-    // …and `spec.txt` must live inside it with the right md5 (uploaded via rclone).
+    // …and `spec.txt` must live inside it with the right md5.
     let inside = metadata::list_children(&fx.drive, &docs.id)
         .await
         .expect("list_children of docs");
@@ -328,7 +325,7 @@ async fn e7_local_dir_rename_propagates_via_rclone() {
 
     // Wait until `docs/spec.txt` has fully landed on Drive — not just the `docs`
     // folder. Renaming the local dir while the file upload is still in flight
-    // would pull the source out from under rclone mid-copy ("object not found").
+    // would pull the source out from under the upload.
     let ready = common::wait_until(Duration::from_secs(90), || async {
         let docs = metadata::list_children(&fx.drive, &fx.run_folder_id)
             .await

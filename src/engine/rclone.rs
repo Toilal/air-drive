@@ -49,7 +49,7 @@ use crate::drive::auth::{RcloneToken, TokenProvider};
 use crate::drive::http::DriveHttp;
 use crate::engine::http::{OnDrive, check_version, in_trash, parse_remote_file, version_to_keep};
 use crate::engine::staging::{self, Staged};
-use crate::engine::{BulkDownload, BulkUpload, Deleted, RemoteFile, SyncEngine, Updated};
+use crate::engine::{BulkDownload, Deleted, RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
 
 /// Where the `rclone` binary the engine drives came from. Surfaced via
@@ -84,7 +84,7 @@ const REMOTE_NAME: &str = "airdrive";
 
 /// rclone-backed sync engine.
 ///
-/// Downloads and bulk transfers go through the rclone binary so we get its chunked /
+/// Downloads, single or bulk, go through the rclone binary so we get its chunked /
 /// parallel / resumable machinery. A file is created or updated through the Drive API, by its
 /// id, and so is a single file downloaded.
 #[derive(Clone)]
@@ -99,7 +99,7 @@ pub struct RcloneEngine {
     /// Watched local root, used as the base for [`staging::stage_path`] on downloads.
     local_root: PathBuf,
     /// Shared Drive REST client, for what is about a given id and transfers no content, and
-    /// for the uploads of single files.
+    /// for the uploads.
     http: DriveHttp,
     /// How a propagated deletion removes the remote object: trash (recoverable)
     /// or permanent. From `[sync].remote_deletes`.
@@ -266,19 +266,16 @@ impl RcloneEngine {
         Ok(Some(path))
     }
 
-    /// Append the bootstrap-bulk flags shared by both directions: the
-    /// `--files-from-raw` set, bounded parallelism, and streamed one-line progress
-    /// stats. The `copy` subcommand and the src/dst operands are added by the
-    /// caller *before* this — rclone parses the first positional as the
-    /// subcommand, so `copy` MUST come first. Empty directories are propagated by
-    /// the reconciler's directory pass, not here, so `--create-empty-src-dirs`
-    /// is intentionally omitted (it would risk duplicate Drive folders).
+    /// Append the flags of a bootstrap bulk transfer: the `--files-from-raw` set,
+    /// bounded parallelism, and streamed one-line progress stats. The `copy`
+    /// subcommand and the src/dst operands are added by the caller *before* this —
+    /// rclone parses the first positional as the subcommand, so `copy` MUST come
+    /// first. Empty directories are propagated by the reconciler's directory pass.
     fn add_bulk_flags(cmd: &mut Command, files_from: &Path) {
         cmd.arg("--files-from-raw")
             .arg(files_from)
-            // Follow symlinks so a `[watch].symlinks = follow` tree uploads link
-            // targets' bytes during the initial bulk copy. Harmless when the
-            // `--files-from-raw` set contains no links (the `skip` default).
+            // Or a link that is where a file goes is taken for missing, and replaced even when
+            // it leads to the same content.
             .arg("--copy-links")
             .arg("--transfers")
             .arg("8")
@@ -511,36 +508,6 @@ impl SyncEngine for RcloneEngine {
             // handles them as shortcuts and leaves them out of `items`. Skip
             // them defensively so a stray entry can't trigger an export.
             .arg("--drive-skip-gdocs");
-        Self::add_bulk_flags(&mut cmd, &files_from);
-        let result = self.run_streaming(cmd).await;
-        let _ = staging::discard(&files_from);
-        result
-    }
-
-    async fn bulk_upload(
-        &self,
-        items: &[BulkUpload],
-        local_root: &Path,
-        remote_root_id: &str,
-    ) -> Result<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        // rclone recreates the remote folder tree itself from the relative
-        // paths, so the per-file `remote_parent_id` is unused here (it serves
-        // the id-addressed HTTP engine).
-        let rel_paths: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
-        let Some(files_from) = Self::write_files_from(local_root, &rel_paths)? else {
-            return Ok(());
-        };
-        let mut cmd = self.base_command().await?;
-        // `copy` MUST be the first positional (rclone reads it as the
-        // subcommand), then source → destination.
-        cmd.arg("copy")
-            .arg(local_root)
-            .arg(format!("{REMOTE_NAME}:"))
-            .arg("--drive-root-folder-id")
-            .arg(remote_root_id);
         Self::add_bulk_flags(&mut cmd, &files_from);
         let result = self.run_streaming(cmd).await;
         let _ = staging::discard(&files_from);
@@ -922,7 +889,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_bulk_transfer_takes_each_name_as_it_is() {
+    async fn a_bulk_download_takes_each_name_as_it_is() {
         let listed = [
             "#todo.txt",
             ";a.txt",
@@ -947,51 +914,56 @@ mod tests {
         if !has_rclone {
             eprintln!("rclone is not installed: only the list it gets is checked");
         }
-        for is_upload in [false, true] {
-            let tmp = tempfile::tempdir().unwrap();
-            let (local, drive) = (tmp.path().join("local"), tmp.path().join("drive"));
-            let (from, to) = match is_upload {
-                true => (&local, &drive),
-                false => (&drive, &local),
-            };
-            for side in [from, to] {
-                std::fs::create_dir_all(side.join("docs")).unwrap();
-            }
-            let engine = engine_on_disk(tmp.path());
-            let transfer = async |paths: &[&str]| {
-                if is_upload {
-                    let items = paths.iter().map(|path| BulkUpload {
-                        rel_path: (*path).to_owned(),
-                        remote_parent_id: String::new(),
-                        name: String::new(),
-                    });
-                    let items: Vec<_> = items.collect();
-                    engine.bulk_upload(&items, &local, "root").await.unwrap();
-                } else {
-                    let items = paths.iter().map(|path| BulkDownload {
-                        remote_id: String::new(),
-                        rel_path: (*path).to_owned(),
-                    });
-                    let items: Vec<_> = items.collect();
-                    engine.bulk_download(&items, "root", &local).await.unwrap();
-                }
-            };
-            for path in listed.iter().chain(&left_out) {
-                std::fs::write(from.join(path), path).unwrap();
-            }
-
-            transfer(&left_out).await;
-            assert!(!tmp.path().join("list").exists());
-            transfer(&[&listed[..], &left_out].concat()).await;
-            let list = std::fs::read_to_string(tmp.path().join("list")).unwrap();
-            assert_eq!(list.split('\n').collect::<Vec<_>>(), listed);
-            if has_rclone {
-                for path in listed {
-                    assert_eq!(std::fs::read_to_string(to.join(path)).unwrap(), path);
-                }
-                assert!(left_out.iter().all(|path| !to.join(path).exists()));
-            }
+        let tmp = tempfile::tempdir().unwrap();
+        let (local, drive) = (tmp.path().join("local"), tmp.path().join("drive"));
+        for side in [&local, &drive] {
+            std::fs::create_dir_all(side.join("docs")).unwrap();
         }
+        let engine = engine_on_disk(tmp.path());
+        let download = async |paths: &[&str]| {
+            let items = paths.iter().map(|path| BulkDownload {
+                remote_id: String::new(),
+                rel_path: (*path).to_owned(),
+            });
+            let items: Vec<_> = items.collect();
+            engine.bulk_download(&items, "root", &local).await.unwrap();
+        };
+        for path in listed.iter().chain(&left_out) {
+            std::fs::write(drive.join(path), path).unwrap();
+        }
+
+        download(&left_out).await;
+        assert!(!tmp.path().join("list").exists());
+        download(&[&listed[..], &left_out].concat()).await;
+        let list = std::fs::read_to_string(tmp.path().join("list")).unwrap();
+        assert_eq!(list.split('\n').collect::<Vec<_>>(), listed);
+        if has_rclone {
+            for path in listed {
+                assert_eq!(std::fs::read_to_string(local.join(path)).unwrap(), path);
+            }
+            assert!(left_out.iter().all(|path| !local.join(path).exists()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_bulk_download_leaves_a_link_to_the_same_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (local, drive) = (tmp.path().join("local"), tmp.path().join("drive"));
+        let target = tmp.path().join("target");
+        for side in [&local, &drive] {
+            std::fs::create_dir(side).unwrap();
+        }
+        std::fs::write(drive.join("a.txt"), "same").unwrap();
+        std::fs::copy(drive.join("a.txt"), &target).unwrap();
+        std::os::unix::fs::symlink(&target, local.join("a.txt")).unwrap();
+        let file = BulkDownload {
+            remote_id: String::new(),
+            rel_path: "a.txt".to_owned(),
+        };
+        let engine = engine_on_disk(tmp.path());
+        engine.bulk_download(&[file], "root", &local).await.unwrap();
+        assert!(local.join("a.txt").is_symlink());
     }
 
     #[tokio::test]
@@ -1014,7 +986,7 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let upload_with_drive_at = async |base: String| {
+        let download_with_drive_at = async |base: String| {
             let token = Arc::new(StaticToken::new("t"));
             let http = DriveHttp::with_bases(token.clone(), base.clone(), base).unwrap();
             let mut binary = dummy_binary();
@@ -1023,13 +995,12 @@ mod tests {
             let mode = RemoteDeleteMode::Trash;
             let local = root.path().to_owned();
             let engine = RcloneEngine::new(binary, token, None, None, local, http, mode);
-            let new = BulkUpload {
+            let file = BulkDownload {
+                remote_id: "a".to_owned(),
                 rel_path: "a.txt".to_owned(),
-                remote_parent_id: "parent".to_owned(),
-                name: "a.txt".to_owned(),
             };
-            let uploaded = engine.bulk_upload(&[new], root.path(), "parent").await;
-            uploaded.unwrap_err()
+            let downloaded = engine.bulk_download(&[file], "root", root.path()).await;
+            downloaded.unwrap_err()
         };
         let server = MockServer::start().await;
         for (status, expected) in [
@@ -1046,7 +1017,7 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let error = upload_with_drive_at(server.uri()).await;
+            let error = download_with_drive_at(server.uri()).await;
             let got = match &error {
                 Error::Rclone { .. } => "rclone",
                 Error::Oauth(_) => "oauth",
@@ -1055,7 +1026,7 @@ mod tests {
             };
             assert_eq!(got, expected, "{status}: {error:?}");
         }
-        let error = upload_with_drive_at("http://127.0.0.1:1".to_owned()).await;
+        let error = download_with_drive_at("http://127.0.0.1:1".to_owned()).await;
         assert!(matches!(error, Error::Network(_)), "{error:?}");
     }
 
