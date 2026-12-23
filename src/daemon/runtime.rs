@@ -1166,10 +1166,16 @@ async fn settle_replaced(
         let path = item.relative_path;
         return Err(Error::Mapping(format!("{path} was just renamed")));
     }
-    if item.remote_id.is_none() {
-        items::delete(db.connection(), item.id).await?;
+    if item.remote_id.is_some() {
+        return Ok(());
     }
-    Ok(())
+    let conn = db.connection();
+    if ops::is_queued(conn, item.id, Operation::DeleteRemote).await? {
+        // It needs the row, and the id that this upload may have created the file with.
+        let path = item.relative_path;
+        return Err(Error::Mapping(format!("{path} is to be deleted")));
+    }
+    items::delete(conn, item.id).await
 }
 
 /// Write the shortcut of a native Google Doc where its row is.

@@ -704,7 +704,8 @@ the version of Drive, and nothing is read, written or deleted through the link.
 - **An event of the watcher** below the link is about what the link leads to, and is dropped. A
   move from there is a creation, and a move to there a deletion.
 - **An `upload`** queued before the link took the place of the file sends nothing, and neither
-  do the uploads of the first sync. That of a new file drops its row.
+  do the uploads of the first sync. That of a new file drops its row,
+  unless its `delete_remote` is queued, which is then left to run.
 - **A `delete_local`** leaves the link, and settles the rows.
 - **A `rename_local`** of an item that has a link at its path or above leaves the link: only the
   rows move, and the item is downloaded at its new path.

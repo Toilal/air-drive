@@ -25,6 +25,7 @@ struct Synced {
     fx: FsFixture,
     root_id: String,
     daemon: Option<DaemonProcess>,
+    poll: Duration,
 }
 
 impl Synced {
@@ -46,6 +47,7 @@ impl Synced {
             fx,
             root_id,
             daemon: None,
+            poll: POLL,
         };
         std::fs::create_dir(s.outside("")).unwrap();
         s
@@ -91,7 +93,7 @@ impl Synced {
     }
 
     async fn run(&mut self) {
-        let interval = POLL.as_secs().to_string();
+        let interval = self.poll.as_secs().to_string();
         let args = ["--remote-poll-interval", &interval];
         self.daemon = Some(DaemonProcess::spawn(&self.fx, &self.mock, &args).await);
     }
@@ -489,6 +491,28 @@ async fn a_file_that_drive_got_without_an_answer_comes_back_beside_the_link() {
         s.stop().await;
         assert!(s.trashed().is_empty(), "{:?}", s.trashed());
     }
+}
+
+/// Drive got the file, but its answer was lost, and no poll reports it.
+#[tokio::test]
+async fn a_file_deleted_before_a_link_takes_its_place_is_deleted_on_drive_without_its_answer() {
+    let mut s = Synced::new("skip").await;
+    s.poll = Duration::from_secs(600);
+    s.run().await;
+    s.mock.state.lock().unwrap().creations.answer_lost = true;
+    std::fs::write(s.local("a.txt"), "mine").unwrap();
+    let is_sent = wait_until(T_SETTLED, || async { !s.on_drive().is_empty() }).await;
+    assert!(is_sent);
+    s.cli("pause");
+    std::fs::remove_file(s.local("a.txt")).unwrap();
+    let is_deleted = wait_until(T_SETTLED, || async { s.queued() == 2 }).await;
+    assert!(is_deleted, "{} queued", s.queued());
+    s.link("a.txt", "a.txt");
+    s.mock.state.lock().unwrap().creations.answer_lost = false;
+    s.cli("resume");
+    s.settles(&[], &[("a.txt", "a.txt")]).await;
+    s.stop().await;
+    assert_eq!(s.trashed(), ["a.txt"]);
 }
 
 /// The shortcut of a Google Doc is on this computer only.
