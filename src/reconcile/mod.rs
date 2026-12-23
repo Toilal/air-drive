@@ -118,7 +118,7 @@ pub async fn initial(
     //    persisted as a kind='dir' sync_item — this is how *empty* folders
     //    propagate, and it gives folder rename/move (#7) a row to anchor to.
     //    Doing it up front also means every file's remote parent folder exists
-    //    (and its id is cached) before the bulk transfer runs.
+    //    (and its id is cached) before the uploads run.
     let mut dir_paths: BTreeSet<String> = BTreeSet::new();
     for e in local_entries.iter().filter(|e| e.is_dir) {
         dir_paths.insert(e.relative_path.clone());
