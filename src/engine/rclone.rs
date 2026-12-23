@@ -274,6 +274,9 @@ impl RcloneEngine {
     fn add_bulk_flags(cmd: &mut Command, files_from: &Path) {
         cmd.arg("--files-from-raw")
             .arg(files_from)
+            // Or a link that is where a file goes is taken for missing, and replaced even when
+            // it leads to the same content.
+            .arg("--copy-links")
             .arg("--transfers")
             .arg("8")
             .arg("--checkers")
@@ -940,6 +943,27 @@ mod tests {
             }
             assert!(left_out.iter().all(|path| !local.join(path).exists()));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_bulk_download_leaves_a_link_to_the_same_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (local, drive) = (tmp.path().join("local"), tmp.path().join("drive"));
+        let target = tmp.path().join("target");
+        for side in [&local, &drive] {
+            std::fs::create_dir(side).unwrap();
+        }
+        std::fs::write(drive.join("a.txt"), "same").unwrap();
+        std::fs::copy(drive.join("a.txt"), &target).unwrap();
+        std::os::unix::fs::symlink(&target, local.join("a.txt")).unwrap();
+        let file = BulkDownload {
+            remote_id: String::new(),
+            rel_path: "a.txt".to_owned(),
+        };
+        let engine = engine_on_disk(tmp.path());
+        engine.bulk_download(&[file], "root", &local).await.unwrap();
+        assert!(local.join("a.txt").is_symlink());
     }
 
     #[tokio::test]
