@@ -269,7 +269,7 @@ impl SyncEngine for HttpEngine {
         // pre-resolved ids. Production parallelism lives in `RcloneEngine`; this
         // engine only backs the (small, deterministic) integration fixtures.
         for item in items {
-            let dest = local_root.join(&item.rel_path);
+            let dest = staging::first_sync_dir(local_root).join(&item.rel_path);
             if let Some(parent) = dest.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }

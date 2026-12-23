@@ -65,6 +65,8 @@ pub struct DriveFile {
     pub mime_type: String,
     pub content: Vec<u8>,
     pub md5: String,
+    /// The size Drive tells, when it is not that of `content`.
+    pub told_size: Option<u64>,
     /// Mirrors Drive's `trashed` flag. A trashed file stays in `files` (a trash
     /// is reversible) but `changes.list` surfaces it with `trashed = true`.
     pub trashed: bool,
@@ -141,10 +143,14 @@ pub struct Creations {
 pub struct Downloads {
     /// How many were asked for so far.
     pub started: usize,
+    /// The ids of the files asked for so far, once each time.
+    pub asked: Vec<String>,
     /// They fail, in a way the HTTP layer does not retry.
     pub failing: bool,
     /// How long the content takes to arrive.
     pub delay: Duration,
+    /// How long that of these files takes instead.
+    pub delays: HashMap<String, Duration>,
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +206,7 @@ impl DriveState {
                 mime_type: "application/vnd.google-apps.folder".into(),
                 content: Vec::new(),
                 md5: String::new(),
+                told_size: None,
                 trashed: false,
                 owned: true,
                 removable: true,
@@ -226,6 +233,7 @@ impl DriveState {
                 mime_type: guess_mime(name).into(),
                 content,
                 md5,
+                told_size: None,
                 trashed: false,
                 owned: true,
                 removable: true,
@@ -284,6 +292,7 @@ impl DriveState {
                 mime_type,
                 content,
                 md5,
+                told_size: None,
                 trashed: false,
                 owned: true,
                 removable: true,
@@ -744,12 +753,15 @@ impl Respond for FileMediaResponder {
         let id = last_path_segment(req.url.path());
         let mut st = self.0.lock().unwrap();
         st.downloads.started += 1;
+        st.downloads.asked.push(id.clone());
         if st.downloads.failing {
             return ResponseTemplate::new(400);
         }
+        let delays = &st.downloads.delays;
+        let delay = delays.get(&id).copied().unwrap_or(st.downloads.delay);
         match st.files.get(&id) {
             Some(f) => ResponseTemplate::new(200)
-                .set_delay(st.downloads.delay)
+                .set_delay(delay)
                 .insert_header("content-type", f.mime_type.as_str())
                 .set_body_bytes(f.content.clone()),
             None => ResponseTemplate::new(404),
@@ -1052,7 +1064,8 @@ fn file_to_value(f: &DriveFile) -> Value {
     }
     // Drive gives neither for a folder or a native Google Doc.
     if !f.mime_type.starts_with("application/vnd.google-apps.") {
-        v["size"] = json!(f.content.len().to_string());
+        let size = f.told_size.unwrap_or(f.content.len() as u64);
+        v["size"] = json!(size.to_string());
         v["md5Checksum"] = json!(f.md5);
     }
     v["trashed"] = json!(f.trashed);

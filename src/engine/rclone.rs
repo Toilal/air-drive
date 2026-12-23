@@ -274,9 +274,6 @@ impl RcloneEngine {
     fn add_bulk_flags(cmd: &mut Command, files_from: &Path) {
         cmd.arg("--files-from-raw")
             .arg(files_from)
-            // Or a link that is where a file goes is taken for missing, and replaced even when
-            // it leads to the same content.
-            .arg("--copy-links")
             .arg("--transfers")
             .arg("8")
             .arg("--checkers")
@@ -501,7 +498,7 @@ impl SyncEngine for RcloneEngine {
         // subcommand), then source → destination.
         cmd.arg("copy")
             .arg(format!("{REMOTE_NAME}:"))
-            .arg(local_root)
+            .arg(staging::first_sync_dir(local_root))
             .arg("--drive-root-folder-id")
             .arg(remote_root_id)
             // Native Google Docs have no downloadable bytes; the reconciler
@@ -916,9 +913,8 @@ mod tests {
         }
         let tmp = tempfile::tempdir().unwrap();
         let (local, drive) = (tmp.path().join("local"), tmp.path().join("drive"));
-        for side in [&local, &drive] {
-            std::fs::create_dir_all(side.join("docs")).unwrap();
-        }
+        let to = staging::first_sync_dir(&local);
+        std::fs::create_dir_all(drive.join("docs")).unwrap();
         let engine = engine_on_disk(tmp.path());
         let download = async |paths: &[&str]| {
             let items = paths.iter().map(|path| BulkDownload {
@@ -939,31 +935,13 @@ mod tests {
         assert_eq!(list.split('\n').collect::<Vec<_>>(), listed);
         if has_rclone {
             for path in listed {
-                assert_eq!(std::fs::read_to_string(local.join(path)).unwrap(), path);
+                assert_eq!(std::fs::read_to_string(to.join(path)).unwrap(), path);
             }
-            assert!(left_out.iter().all(|path| !local.join(path).exists()));
+            assert!(left_out.iter().all(|path| !to.join(path).exists()));
         }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_bulk_download_leaves_a_link_to_the_same_content() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (local, drive) = (tmp.path().join("local"), tmp.path().join("drive"));
-        let target = tmp.path().join("target");
-        for side in [&local, &drive] {
-            std::fs::create_dir(side).unwrap();
+        for entry in std::fs::read_dir(&local).unwrap() {
+            assert_eq!(entry.unwrap().file_name(), staging::PARTIAL_DIR);
         }
-        std::fs::write(drive.join("a.txt"), "same").unwrap();
-        std::fs::copy(drive.join("a.txt"), &target).unwrap();
-        std::os::unix::fs::symlink(&target, local.join("a.txt")).unwrap();
-        let file = BulkDownload {
-            remote_id: String::new(),
-            rel_path: "a.txt".to_owned(),
-        };
-        let engine = engine_on_disk(tmp.path());
-        engine.bulk_download(&[file], "root", &local).await.unwrap();
-        assert!(local.join("a.txt").is_symlink());
     }
 
     #[tokio::test]

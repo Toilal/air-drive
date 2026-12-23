@@ -29,6 +29,19 @@ pub fn stage_path(local_root: &Path, op_id: &str) -> Result<PathBuf> {
     Ok(dir.join(op_id))
 }
 
+/// The folder where the first sync receives its downloads, each at its path in the synced folder.
+pub fn first_sync_dir(local_root: &Path) -> PathBuf {
+    local_root.join(PARTIAL_DIR).join("first-sync")
+}
+
+/// Remove [`first_sync_dir`] with what is left in it.
+pub fn discard_first_sync(local_root: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(first_sync_dir(local_root)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::Io(e)),
+        _ => Ok(()),
+    }
+}
+
 /// Whether something is at `path`, a dangling symlink included.
 pub fn is_there(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
@@ -73,7 +86,7 @@ pub struct Staged {
 }
 
 impl Staged {
-    /// Take over the bytes written at `path`, a [`stage_path`].
+    /// Take over the bytes written at `path`, a [`stage_path`] or below [`first_sync_dir`].
     pub async fn new(path: PathBuf) -> Result<Self> {
         match fingerprint::compute_local(&path).await {
             Ok((size, md5)) => Ok(Self { path, size, md5 }),
@@ -118,8 +131,9 @@ pub fn discard(staging: &Path) -> Result<()> {
     }
 }
 
-/// Remove every leftover entry under `<local_root>/.air-drive-partial/`. Logs a warning
-/// for each cleared file via [`tracing`]. Missing partial dir is a no-op.
+/// Remove every leftover file at the top of `<local_root>/.air-drive-partial/`. Logs a warning
+/// for each cleared file via [`tracing`]. Missing partial dir is a no-op. The folders stay: the
+/// next first sync goes on from [`first_sync_dir`].
 pub fn cleanup_orphans(local_root: &Path) -> Result<usize> {
     let dir = local_root.join(PARTIAL_DIR);
     let entries = match std::fs::read_dir(&dir) {
@@ -258,8 +272,15 @@ mod tests {
             let p = stage_path(tmp.path(), name).unwrap();
             std::fs::write(&p, b"leftover").unwrap();
         }
+        let received = first_sync_dir(tmp.path()).join("a.txt");
+        std::fs::create_dir_all(received.parent().unwrap()).unwrap();
+        std::fs::write(&received, b"received").unwrap();
         let removed = cleanup_orphans(tmp.path()).unwrap();
         assert_eq!(removed, 3);
+        assert!(received.exists());
+        for _ in 0..2 {
+            discard_first_sync(tmp.path()).unwrap();
+        }
         let leftover = std::fs::read_dir(tmp.path().join(PARTIAL_DIR))
             .unwrap()
             .count();

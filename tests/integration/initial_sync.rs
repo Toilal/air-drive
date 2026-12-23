@@ -1313,6 +1313,161 @@ async fn us1_14_first_sync_killed_during_its_uploads_leaves_each_file_once() {
 }
 
 // ---------------------------------------------------------------------------
+// what is on the computer by the time a download is over
+// ---------------------------------------------------------------------------
+
+/// Start the first sync, and wait until it asks for the file `id`, which takes a while.
+async fn launch_until_asked(
+    fx: &common::FsFixture,
+    mock: &DriveMock,
+    id: &str,
+    delay: std::time::Duration,
+) -> common::DaemonProcess {
+    let delays = [(id.to_owned(), delay)];
+    mock.state.lock().unwrap().downloads.delays = delays.into();
+    let daemon = common::DaemonProcess::launch(fx, mock, &["--remote-poll-interval", "10"]);
+    let is_asked = common::wait_until(T_SETTLED, || async {
+        let st = mock.state.lock().unwrap();
+        st.downloads.asked.iter().any(|asked| asked == id)
+    });
+    assert!(is_asked.await);
+    daemon
+}
+
+fn partials(fx: &common::FsFixture) -> Vec<std::ffi::OsString> {
+    let Ok(entries) = std::fs::read_dir(fx.local_dir.join(".air-drive-partial")) else {
+        return Vec::new();
+    };
+    entries.map(|entry| entry.unwrap().file_name()).collect()
+}
+
+#[tokio::test]
+async fn us1_14_file_created_here_before_its_namesake_is_downloaded_is_kept() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let docs = mock.insert_folder(Some(&root_id), "docs");
+    let id = mock.insert_file(Some(&docs), "notes.txt", b"theirs");
+    let fx = fs_fixture();
+    seed(&fx, &root_id);
+
+    let delay = std::time::Duration::from_secs(3);
+    let daemon = launch_until_asked(&fx, &mock, &id, delay).await;
+    fx.populate_local(&[("docs/notes.txt", b"mine" as &[u8])]);
+    keeps_both(&fx, &mock, &root_id, "docs/notes.txt").await;
+    daemon.shutdown().await;
+    assert_eq!(mock.state.lock().unwrap().files[&id].content, b"theirs");
+    assert!(partials(&fx).is_empty());
+}
+
+#[tokio::test]
+async fn us1_14_file_created_here_with_the_content_of_its_namesake_is_linked_to_it() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let id = mock.insert_file(Some(&root_id), "notes.txt", b"same");
+    let fx = fs_fixture();
+    seed(&fx, &root_id);
+
+    let delay = std::time::Duration::from_secs(3);
+    let daemon = launch_until_asked(&fx, &mock, &id, delay).await;
+    fx.populate_local(&[("notes.txt", b"same" as &[u8])]);
+    let is_linked = common::wait_until(T_SETTLED, || async {
+        with_state_db(&fx, |c| {
+            let linked = "SELECT EXISTS (SELECT 1 FROM sync_item WHERE relative_path = \
+                          'notes.txt' AND remote_id = ?1 AND md5 = ?2) \
+                          AND NOT EXISTS (SELECT 1 FROM pending_operation)";
+            let row = (&id, hex_md5(b"same"));
+            c.query_row(linked, row, |r| r.get::<_, bool>(0)).unwrap()
+        })
+    });
+    let is_linked = is_linked.await;
+    daemon.shutdown().await;
+    assert!(is_linked);
+    let expected = [("notes.txt".to_owned(), b"same".to_vec())];
+    assert_eq!(fx.walk_local(), expected);
+    assert_eq!(on_drive(&mock, &root_id), expected);
+    assert_eq!(conflicts(&fx), []);
+}
+
+/// The first file fills a batch. The first sync is interrupted in the next one, while it waits
+/// for the last file.
+#[tokio::test]
+async fn us1_15_interrupted_downloads_go_on_from_what_was_received() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let docs = mock.insert_folder(Some(&root_id), "docs");
+    let names = ["a.txt", "b.txt", "c.txt"];
+    let expected = names.map(|name| (format!("docs/{name}"), name.as_bytes().to_vec()));
+    let [a, b, c] = names.map(|name| mock.insert_file(Some(&docs), name, name.as_bytes()));
+    let tell_size = |size| {
+        let mut st = mock.state.lock().unwrap();
+        st.files.get_mut(&a).unwrap().told_size = size;
+    };
+    tell_size(Some(1 << 30));
+    let fx = fs_fixture();
+    seed(&fx, &root_id);
+
+    let never = std::time::Duration::from_secs(600);
+    let first = launch_until_asked(&fx, &mock, &c, never).await;
+    let placed: Vec<_> = names
+        .iter()
+        .filter(|name| fx.local_dir.join("docs").join(name).exists())
+        .collect();
+    first.kill().await;
+    assert_eq!(placed, [&"a.txt"]);
+    assert!(!partials(&fx).is_empty());
+
+    mock.state.lock().unwrap().downloads.delays.clear();
+    tell_size(None);
+    start(&fx, &mock);
+    assert_eq!(fx.walk_local(), expected);
+    assert!(partials(&fx).is_empty());
+    let asked = mock.state.lock().unwrap().downloads.asked.clone();
+    assert_eq!(asked, [a, b, c.clone(), c]);
+    let synced = with_state_db(&fx, |conn| {
+        let count = "SELECT COUNT(*) FROM sync_item WHERE kind = 'file' AND state = 'synced' \
+                     AND md5 IS NOT NULL AND remote_id IS NOT NULL";
+        conn.query_row(count, [], |r| r.get::<_, usize>(0)).unwrap()
+    });
+    assert_eq!(synced, expected.len());
+}
+
+/// The other items of its name stay on Drive only.
+#[tokio::test]
+async fn us1_16_one_item_of_each_name_is_downloaded_with_its_own_content() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    for content in [b"one", b"two"] {
+        mock.insert_file(Some(&root_id), "a.txt", content);
+    }
+    mock.insert_folder(Some(&root_id), "docs");
+    mock.insert_file(Some(&root_id), "docs", b"not a folder");
+    let fx = fs_fixture();
+    seed(&fx, &root_id);
+    let daemon = daemon(&fx, &mock).await;
+    let is_synced = common::wait_until(T_SETTLED, || async {
+        with_state_db(&fx, |c| {
+            let queued = "SELECT EXISTS (SELECT 1 FROM pending_operation)";
+            !c.query_row(queued, [], |r| r.get::<_, bool>(0)).unwrap()
+        })
+    });
+    let is_synced = is_synced.await;
+    daemon.shutdown().await;
+    assert!(is_synced);
+    assert!(fx.local_dir.join("docs").is_dir());
+    let (id, md5): (String, String) = with_state_db(&fx, |c| {
+        let row = "SELECT remote_id, md5 FROM sync_item WHERE relative_path = 'a.txt'";
+        c.query_row(row, [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    });
+    let st = mock.state.lock().unwrap();
+    let recorded = &st.files[&id];
+    assert_eq!(recorded.md5, md5);
+    let here = [("a.txt".to_owned(), recorded.content.clone())];
+    assert_eq!(fx.walk_local(), here);
+    assert!(st.files.values().all(|file| !file.trashed));
+}
+
+// ---------------------------------------------------------------------------
 // Pre-seeding helpers (sync rusqlite — simpler than spinning up the async wrapper).
 // ---------------------------------------------------------------------------
 

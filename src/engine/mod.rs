@@ -86,8 +86,7 @@ pub enum Deleted {
 pub struct BulkDownload {
     /// Drive file ID.
     pub remote_id: String,
-    /// Destination path relative to the local root (and source path relative to
-    /// the remote root — they mirror each other).
+    /// Path relative to the local root and to the remote root, which mirror each other.
     pub rel_path: String,
 }
 
@@ -150,13 +149,14 @@ pub trait SyncEngine: Send + Sync + 'static {
     /// folder's children first; this only removes the (expected-empty) folder.
     async fn remove_dir_remote(&self, remote_id: &str) -> Result<()>;
 
-    /// **Bootstrap-only.** Download `items` into `local_root`, recreating
-    /// intermediate directories as needed. `remote_root_id` scopes the remote
-    /// for path-addressed engines. Native Google Docs are excluded by the caller
-    /// and MUST NOT be fetched here. An empty `items` is a no-op.
+    /// **Bootstrap-only.** Download `items`, each at its `rel_path` below
+    /// [`staging::first_sync_dir`], recreating intermediate directories as needed. A file MUST
+    /// be there only once it is whole, and nothing else under `local_root` may change: the
+    /// caller puts the files in place. `remote_root_id` scopes the remote for path-addressed
+    /// engines. Native Google Docs are excluded by the caller and MUST NOT be fetched here. An
+    /// empty `items` is a no-op.
     ///
-    /// `Ok` does not tell that every file was moved: the implementation may leave some out,
-    /// and the caller MUST look at the disk before it takes one for synced.
+    /// `Ok` does not tell that every file was received: the implementation may leave some out.
     ///
     /// This is a batched accelerator for [`crate::reconcile::initial`], never
     /// used by the continuous loop. Implementations SHOULD move the whole set in
