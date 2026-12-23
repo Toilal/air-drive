@@ -34,10 +34,11 @@ pub async fn run(
     window: Duration,
 ) {
     let mut pending = Pending::new();
+    // No later than the earliest deadline, which is only looked for on waking up: thousands of
+    // entries can be pending when the start-up scan ends.
+    let mut wake_at: Option<Instant> = None;
     loop {
-        let next_deadline = pending.values().map(|(_, d)| *d).min();
-        let sleep_target =
-            next_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
+        let sleep_target = wake_at.unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
 
         tokio::select! {
             biased;
@@ -51,6 +52,7 @@ pub async fn run(
                             }
                             pending.insert(key_of(&ev), (ev, deadline));
                         }
+                        wake_at.get_or_insert(deadline);
                     }
                     None => break,
                 }
@@ -70,6 +72,7 @@ pub async fn run(
                         }
                     }
                 }
+                wake_at = pending.values().map(|(_, d)| *d).min();
             }
         }
     }
