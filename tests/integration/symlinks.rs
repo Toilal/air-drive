@@ -504,6 +504,8 @@ async fn a_file_deleted_before_a_link_takes_its_place_is_deleted_on_drive_withou
     let is_sent = wait_until(T_SETTLED, || async { !s.on_drive().is_empty() }).await;
     assert!(is_sent);
     s.cli("pause");
+    // The upload is due again before the deletion is queued, so it goes first.
+    tokio::time::sleep(SETTLE).await;
     std::fs::remove_file(s.local("a.txt")).unwrap();
     let is_deleted = wait_until(T_SETTLED, || async { s.queued() == 2 }).await;
     assert!(is_deleted, "{} queued", s.queued());
