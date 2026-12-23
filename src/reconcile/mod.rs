@@ -480,6 +480,13 @@ pub async fn compare_renamed(
             continue;
         }
         collect_entry(local_root, path, symlinks, &mut visited, &mut found)?;
+        // The scan may have queued them, as it missed the link that replaced them. One queued
+        // for what was really deleted before the link came is no different.
+        for item in renames::with_queued_deletion(db.connection(), mapping_id, &rel).await? {
+            if links::find(local_root, &item.relative_path, symlinks).is_some() {
+                ops::cancel_remote_delete(db.connection(), &item).await?;
+            }
+        }
         tops.insert(rel);
     }
     let entries = found.sorted().entries;

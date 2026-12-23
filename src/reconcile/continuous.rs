@@ -163,8 +163,7 @@ pub async fn apply_local(
                 {
                     let conn = db.connection();
                     renames::follow_local(conn, item.id, &to_rel, unix_now()).await?;
-                    // The start-up scan missed them at their former path. What a link replaced
-                    // may have been deleted before, but nothing tells: it is kept.
+                    // The start-up scan missed them at their former path.
                     for item in renames::with_queued_deletion(conn, mapping_id, &to_rel).await? {
                         let found = classify_local(
                             &local_root.join(&item.relative_path),
@@ -172,7 +171,7 @@ pub async fn apply_local(
                             symlinks,
                         );
                         if found.is_some_and(|found| same_kind(item.kind, found))
-                            || links::find(local_root, &item.relative_path, symlinks).is_some()
+                            && !links::is_below(local_root, &item.relative_path, symlinks)
                         {
                             ops::cancel_remote_delete(conn, &item).await?;
                         }
@@ -1833,6 +1832,39 @@ mod tests {
         }
     }
 
+    /// They were deleted, then replaced by links, before the folder is renamed: `b.txt` has a
+    /// namesake where the link of its folder leads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rename_keeps_the_deletion_of_what_a_link_replaced_since() {
+        let (tmp, db, mapping_id) = setup().await;
+        let conn = db.connection();
+        for path in ["d", "d/sub"] {
+            insert_synced(&db, mapping_id, path, ItemKind::Dir).await;
+        }
+        let mut deleted = Vec::new();
+        for path in ["d/a.txt", "d/sub/b.txt"] {
+            let id = insert_synced(&db, mapping_id, path, ItemKind::File).await;
+            ops::enqueue(conn, id, Operation::DeleteRemote, None, 1)
+                .await
+                .unwrap();
+            deleted.push(id);
+        }
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        std::fs::create_dir_all(root.join("e")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("b.txt"), "x").unwrap();
+        for link in ["e/a.txt", "e/sub"] {
+            std::os::unix::fs::symlink(&outside, root.join(link)).unwrap();
+        }
+        let (from, to) = (root.join("d"), root.join("e"));
+        local_event(WatchEvent::Renamed { from, to }, &db, mapping_id, &root).await;
+        for id in deleted {
+            let is_queued = ops::is_queued(conn, id, Operation::DeleteRemote).await;
+            assert!(is_queued.unwrap(), "{id:?}");
+        }
+    }
+
     /// `d` holds links that replaced a file and a folder. The start-up scan misses all of it, as
     /// it is renamed to `e` meanwhile.
     #[cfg(unix)]
@@ -1921,20 +1953,13 @@ mod tests {
             }
             let (from, to) = (root.join("d"), root.join("moved"));
             local_event(WatchEvent::Renamed { from, to }, &db, mapping_id, &root).await;
-            for renamed in [vec!["linked/gone.txt"], vec!["linked", "moved"]] {
+            for renamed in [vec!["linked/gone.txt"], vec!["linked/b.txt", "moved"]] {
                 let renamed = renamed.into_iter().map(|path| root.join(path)).collect();
                 compare_renamed(&renamed, &db, mapping_id, &root, &[], SymlinkPolicy::Skip)
                     .await
                     .unwrap();
             }
 
-            let kept = row("linked/b.txt").await;
-            assert_eq!(kept.state, ItemState::PendingLocal);
-            assert!(
-                ops::is_queued(conn, kept.id, Operation::Download)
-                    .await
-                    .unwrap()
-            );
             row("moved/a.txt").await;
             // The scan took what was moved for new: Drive has nothing for the rows it made.
             let mut deleted = Vec::new();
@@ -1945,6 +1970,18 @@ mod tests {
                 }
             }
             assert_eq!(deleted, [gone]);
+
+            let renamed = [root.join("linked")].into();
+            compare_renamed(&renamed, &db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+                .await
+                .unwrap();
+            let kept = row("linked/b.txt").await;
+            assert_eq!(kept.state, ItemState::PendingLocal);
+            assert!(
+                ops::is_queued(conn, kept.id, Operation::Download)
+                    .await
+                    .unwrap()
+            );
         }
     }
 

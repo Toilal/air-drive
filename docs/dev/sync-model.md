@@ -702,8 +702,9 @@ the version of Drive, and nothing is read, written or deleted through the link.
   an `upload` without an answer created one, the poll that reports it finds a new file. The
   type of a Google Doc is told by the extension of its shortcut.
   The comparison of what was [renamed during the scan](#startup-catch-up) does the same, and
-  leaves out a path below such a link. A rename cancels the deletions queued for what a link
-  replaced in the renamed folder: the scan may have queued them as it missed the link.
+  leaves out a path below such a link. It first cancels the deletions queued for what a
+  link replaced there: the scan may have queued them as it missed the link. A file really
+  deleted before then comes back. Once the daemon runs, a rename leaves such a deletion queued.
 - **An event of the watcher** below the link is about what the link leads to, and is dropped. A
   move from there is a creation, and a move to there a deletion.
 - **An `upload`** queued before the link took the place of the file sends nothing, and neither
