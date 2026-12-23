@@ -1,4 +1,5 @@
-//! A synced folder found empty when the daemon starts, as when its disk is not mounted.
+//! A synced folder that holds none of its files when the daemon starts, as when its disk is
+//! not mounted.
 //!
 //! A mount is stood for by a folder renamed over the empty one: the path then leads to
 //! another inode, all of its content at once.
@@ -19,6 +20,8 @@ use common::{
 
 /// Longer than the shortest poll interval of the daemon.
 const SEVERAL_POLLS: Duration = Duration::from_secs(12);
+/// Longer than the interval at which the files are looked for, the start included.
+const LOOKED_AT_AGAIN: Duration = Duration::from_secs(35);
 /// Longer than the interval at which the folder is looked at again.
 const T_BACK: Duration = Duration::from_secs(45);
 const T_SYNC: Duration = Duration::from_secs(30);
@@ -140,8 +143,11 @@ async fn an_empty_folder_stops_everything_until_the_files_are_back() {
     assert_eq!(status["state"], "blocked");
     assert_eq!(status["pid"], daemon.pid());
     let message = status["last_error"]["message"].as_str().unwrap();
-    assert!(message.contains("is empty"), "{message}");
-    assert!(message.contains("deleted on purpose"), "{message}");
+    assert!(
+        message.contains("holds none of the files synced"),
+        "{message}"
+    );
+    assert!(message.contains("deleted or moved on purpose"), "{message}");
     assert_eq!(s.requests().await, requests);
     assert_eq!(std::fs::read_dir(&s.fx.local_dir).unwrap().count(), 0);
     assert_eq!(s.on_drive(), 2);
@@ -160,6 +166,27 @@ async fn an_empty_folder_stops_everything_until_the_files_are_back() {
     assert!(watched, "a change made after the mount is not seen");
     assert_eq!(s.on_drive(), 2);
     assert!(daemon.shutdown().await.success());
+}
+
+/// Neither what is at the mount point at start, nor what appears there while the daemon is
+/// blocked, stands for the synced files.
+#[tokio::test]
+async fn files_never_synced_do_not_stand_for_the_missing_ones() {
+    let s = Synced::new().await;
+    s.unmount();
+    let strays = ["d/c.txt", "stray.txt"];
+    s.fx.populate_local(&[(strays[0], b"stray"), (strays[1], b"stray")]);
+    let requests = s.requests().await;
+
+    let daemon = s.launch();
+    assert!(s.is_blocked().await, "{}", s.status());
+    s.fx.populate_local(&[("late.txt", b"late")]);
+    tokio::time::sleep(LOOKED_AT_AGAIN).await;
+    let status = s.status();
+    assert_eq!(status["last_error"]["kind"], "mapping", "{status}");
+    assert_eq!(status["pid"], daemon.pid());
+    assert_eq!((s.requests().await, s.on_drive()), (requests, 2));
+    daemon.shutdown().await;
 }
 
 #[tokio::test]
@@ -202,11 +229,22 @@ async fn in_a_terminal_the_user_tells_whether_the_files_were_deleted() {
         (keyboard, Stdio::from(pty.slave))
     };
 
+    // Not asked when the disk does not tell: a link to itself fails with ELOOP.
+    let unreadable = s.fx.local_dir.join("d");
+    std::os::unix::fs::symlink("d", &unreadable).unwrap();
+    let (_keyboard, terminal) = answer("y\n");
+    let out = s.start_once(Some(terminal));
+    assert!(!out.status.success(), "{out:?}");
+    let told = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(told.contains("cannot look for the synced files"), "{told}");
+    assert_eq!(s.on_drive(), 2);
+    std::fs::remove_file(&unreadable).unwrap();
+
     let (_keyboard, terminal) = answer("n\n");
     let out = s.start_once(Some(terminal));
     assert!(out.status.success(), "{out:?}");
     let asked = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(asked.contains("deleted on purpose"), "{asked}");
+    assert!(asked.contains("deleted or moved on purpose"), "{asked}");
     assert!(s.status()["last_error"].is_null());
     assert_eq!(s.on_drive(), 2);
 

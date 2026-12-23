@@ -133,7 +133,7 @@ state can be added as columns without breaking compat.
 | Column             | Type    | Notes                                          |
 | ------------------ | ------- | ---------------------------------------------- |
 | `id`               | INTEGER | PK, `CHECK (id = 1)`.                           |
-| `blocked_kind`     | TEXT    | `auth` \| `remote` \| `mapping` \| `transient` (nullable). `transient` is recoverable (auto-cleared on the next successful Drive call); the others are terminal, `mapping` being cleared by the daemon once the synced folder holds something. |
+| `blocked_kind`     | TEXT    | `auth` \| `remote` \| `mapping` \| `transient` (nullable). `transient` is recoverable (auto-cleared on the next successful Drive call); the others are terminal, `mapping` being cleared by the daemon once one of the synced files is back. |
 | `blocked_message`  | TEXT    | Human-readable block reason (nullable).        |
 | `blocked_at`       | INTEGER | Unix epoch (nullable).                          |
 | `last_sync_at`     | INTEGER | Unix epoch (nullable).                          |

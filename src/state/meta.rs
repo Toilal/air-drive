@@ -4,9 +4,9 @@
 //! - **blocked** — set by any worker (dispatcher, poller) when it hits an
 //!   error it can't make progress past. Terminal kinds need user action: an
 //!   OAuth refresh failure (`auth`, cleared on `air-drive link`), the watched
-//!   remote folder disappearing (`remote`), or the local folder found empty
-//!   although files were synced (`mapping`, cleared by the daemon once it holds
-//!   something, and at each start). The `transient` kind is **recoverable**:
+//!   remote folder disappearing (`remote`), or the local folder holding none
+//!   of the files synced (`mapping`, cleared by the daemon once one is back, and
+//!   at each start). The `transient` kind is **recoverable**:
 //!   it is set when Drive is unreachable (after the HTTP layer's own retries)
 //!   and cleared as soon as Drive answers, so
 //!   `air-drive status` can tell "blocked, act now" from "hiccup, recovered".
@@ -31,7 +31,7 @@ pub enum BlockedKind {
     Auth,
     /// Watched remote folder disappeared.
     Remote,
-    /// Watched local folder empty at start-up although files were synced: its disk is
+    /// Watched local folder holding none of the files synced at start-up: its disk is
     /// probably not mounted.
     Mapping,
     /// Drive temporarily unreachable (network / 5xx surviving the HTTP retry
@@ -130,7 +130,7 @@ pub async fn set_transient(conn: &Connection, message: &str, at: i64) -> Result<
     set_unless_terminal(conn, BlockedKind::Transient, message, at).await
 }
 
-/// Mark the synced folder as empty. Any other terminal block stays, and so does the time
+/// Mark the synced folder as holding none of its files. Any other terminal block stays, and so does the time
 /// of this one when it is already set.
 pub async fn set_mapping(conn: &Connection, message: &str, at: i64) -> Result<()> {
     set_unless_terminal(conn, BlockedKind::Mapping, message, at).await
@@ -309,7 +309,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_folder_leaves_the_other_terminal_blocks() {
+    async fn missing_files_leave_the_other_terminal_blocks() {
         let (_tmp, db) = open_temp().await;
         let conn = db.connection();
         for (before, during, after) in [

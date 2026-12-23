@@ -20,7 +20,7 @@ use crate::drive::http::DriveHttp;
 use crate::drive::metadata;
 use crate::drive::root::RemoteRoot;
 use crate::error::{Error, Result};
-use crate::reconcile;
+use crate::reconcile::{self, Look};
 use crate::state::cursor;
 use crate::state::mapping::FolderMapping;
 use crate::state::{Db, accounts, mapping, meta, unix_now};
@@ -29,8 +29,8 @@ use crate::state::{Db, accounts, mapping, meta, unix_now};
 /// instead of detaching again (which would recurse).
 const DETACHED_CHILD_ENV: &str = "AIR_DRIVE_DETACHED_CHILD";
 
-/// How often an empty synced folder is looked at again.
-const EMPTY_ROOT_RECHECK: Duration = Duration::from_secs(30);
+/// How often a synced folder that holds none of its files is looked at again.
+const MISSING_FILES_RECHECK: Duration = Duration::from_secs(30);
 
 /// Run the `start` subcommand. Honours the `--remote-poll-interval` override.
 pub async fn run(
@@ -111,7 +111,7 @@ pub async fn run(
     ensure_local_root(&local_root, cfg.watch.auto_create_root)?;
     // Before anything reads or writes either side.
     if !ensure_local_files(&db, cfg, &mapping_row, &local_root, do_initial).await? {
-        tracing::info!("synced folder left empty; not starting the daemon");
+        tracing::info!("files left missing; not starting the daemon");
         return Ok(ExitCode::Ok);
     }
     // Remote-side counterpart: probe that `remote_folder_id` still resolves to
@@ -300,12 +300,12 @@ fn ensure_local_root(path: &Path, auto_create: bool) -> Result<()> {
     }
 }
 
-/// Make sure that a synced folder found empty although files were synced is not one whose
-/// disk is missing: every file would be taken for deleted. Returns `false` when the daemon
-/// must not start.
+/// Make sure that a synced folder that holds none of the files synced is not one whose disk
+/// is missing: every file would be taken for deleted. Returns `false` when the daemon must not
+/// start.
 ///
 /// - On an interactive stdin (TTY): ask the user.
-/// - Otherwise: set the `mapping` block and wait until the folder holds something. No signal
+/// - Otherwise: set the `mapping` block and wait until one of the files is back. No signal
 ///   handler is installed yet, so SIGTERM and SIGINT end the process at once.
 async fn ensure_local_files(
     db: &Db,
@@ -314,52 +314,72 @@ async fn ensure_local_files(
     local_root: &Path,
     do_initial: bool,
 ) -> Result<bool> {
-    if !reconcile::is_empty_root(local_root)?
-        || !reconcile::expects_local_files(db, mapping_row.id, &cfg.watch.ignore_patterns).await?
-    {
+    let conn = db.connection();
+    let root = local_root.display();
+    let ignored = &cfg.watch.ignore_patterns;
+    let missing = reconcile::missing_files(db, mapping_row.id, local_root, ignored).await?;
+    if missing.is_empty() {
         return Ok(true);
     }
-    let root = local_root.display();
-    if interactive::is_interactive() {
-        let question = if do_initial {
-            "Download the files again into it?"
-        } else {
-            "Were the files deleted on purpose, and must they be deleted on Drive too?"
-        };
-        return interactive::confirm(&format!(
-            "synced folder `{root}` is empty although files were synced. \
-             If its disk is not mounted, answer no. {question}"
-        ));
-    }
-
-    let conn = db.connection();
-    let otherwise = if do_initial {
-        "To download the files again into it, stop the daemon and run `air-drive start` in a \
-         terminal."
-    } else {
-        "If the files were deleted on purpose, stop the daemon and run `air-drive start` in a \
-         terminal to confirm it."
-    };
-    let message = format!(
-        "synced folder `{root}` is empty although files were synced: nothing is synced until \
-         it holds something. Mount its disk if it is on one. {otherwise}"
-    );
-    tracing::error!("{message}");
+    let mut told = String::new();
     loop {
+        let message = match reconcile::look_for(local_root, &missing) {
+            Look::Found => break,
+            Look::Unknown(why) => format!(
+                "cannot look for the synced files in `{root}`: nothing is synced until one is \
+                 found. {why}"
+            ),
+            Look::Absent if interactive::is_interactive() => {
+                return confirm_missing_files(local_root, do_initial);
+            }
+            Look::Absent => missing_files_message(local_root, do_initial),
+        };
+        if interactive::is_interactive() {
+            return Err(Error::Mapping(message));
+        }
+        if message != told {
+            tracing::error!("{message}");
+            meta::clear_if_mapping(conn, unix_now()).await?;
+        }
         // Set again each time: `air-drive link` clears any block.
         if let Err(e) = meta::set_mapping(conn, &message, unix_now()).await {
             tracing::warn!(error = %e, "failed to persist mapping block");
         }
-        tokio::time::sleep(EMPTY_ROOT_RECHECK).await;
-        match reconcile::is_empty_root(local_root) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(e) => tracing::warn!(error = %e, "cannot read the synced folder"),
-        }
+        told = message;
+        tokio::time::sleep(MISSING_FILES_RECHECK).await;
     }
-    meta::clear_if_mapping(conn, unix_now()).await?;
-    tracing::info!("the synced folder holds something again — cleared mapping block");
+    if meta::clear_if_mapping(conn, unix_now()).await? {
+        tracing::info!("the synced files are back — cleared mapping block");
+    }
     Ok(true)
+}
+
+fn confirm_missing_files(local_root: &Path, do_initial: bool) -> Result<bool> {
+    let question = if do_initial {
+        "Download the files again into it?"
+    } else {
+        "Were the files deleted or moved on purpose, and must they be deleted on Drive too?"
+    };
+    interactive::confirm(&format!(
+        "synced folder `{}` holds none of the files synced. \
+         If its disk is not mounted, answer no. {question}",
+        local_root.display()
+    ))
+}
+
+fn missing_files_message(local_root: &Path, do_initial: bool) -> String {
+    let otherwise = if do_initial {
+        "To download the files again into it, stop the daemon and run `air-drive start` in a \
+         terminal."
+    } else {
+        "If the files were deleted or moved on purpose, stop the daemon and run \
+         `air-drive start` in a terminal to confirm it."
+    };
+    format!(
+        "synced folder `{}` holds none of the files synced: nothing is synced until one is \
+         back. Mount its disk if it is on one. {otherwise}",
+        local_root.display()
+    )
 }
 
 /// Verify the remote root recorded in `folder_mapping` still resolves to a

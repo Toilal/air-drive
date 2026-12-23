@@ -626,7 +626,7 @@ if it is transient or about the account: the dispatcher needs to know nothing of
 
 `blocked_kind` separates **terminal** failures that need user action — `auth`
 (re-link), `remote` (watched folder gone), `mapping`
-([synced folder empty](#an-empty-synced-folder)) — from
+([synced files missing](#none-of-the-synced-files-is-there)) — from
 the **recoverable** `transient` kind. When a `changes.list` poll, or an operation,
 fails past the HTTP layer's own retry budget (network / 5xx), the poller or the
 dispatcher flips to `transient` so `status` shows "Drive unreachable" instead of
@@ -676,23 +676,29 @@ Whenever the cached access token is stale the provider re-reads `tokens.json`,
 so the tokens written by `air-drive link` are picked up by a running daemon
 without a restart (`link` also clears the `auth` block).
 
-## An empty synced folder
+## None of the synced files is there
 
-A disk that is not mounted leaves an empty folder at its mount point, where the start-up
-scan would take every file for deleted. So before the daemon asks Drive anything, `start`
-(`ensure_local_files`) checks whether the folder holds nothing, `.air-drive-partial/` and a
-desktop trash left out, although a file is expected there
-(`reconcile::expects_local_files`): one that was synced, and
-whose deletion, or that of a folder above it, is queued on neither side.
-Rows of folders and of native Google Docs do not count, as the start-up scan keeps them when
-they are deleted while the daemon is stopped.
+A disk that is not mounted leaves a bare folder at its mount point, where the start-up scan
+would take every file for deleted. So before the daemon asks Drive anything, `start`
+(`ensure_local_files`) looks for the files that were synced (`reconcile::missing_files`), and
+stops at the first one it finds. When there is none, the disk is taken for missing, whatever
+else the folder holds: a stray file at the mount point tells nothing.
+
+Not looked for: a file whose deletion, or that of a folder above it, is queued on either side,
+one from Drive that was never written here, and one with an ignored name. Folders and native
+Google Docs are not either, as the start-up scan keeps their rows when they are deleted while
+the daemon is stopped. The local version of a file in [conflict](#conflicts), set aside, stands
+for that file.
 
 - In a terminal, the user is asked. On yes, the start goes on and the scan queues the
   deletions.
 - Otherwise the `mapping` block is set, and the start waits there: no first sync, scan, poll
-  or operation, nor control socket. The folder is looked at every 30 s. Once it holds
-  something, the block is cleared and the start goes on: the watcher is attached to what is
-  there then, since an inotify watch made before the mount would stay on the folder below it.
+  or operation, nor control socket. The files are looked for every 30 s. Once one is back, the
+  block is cleared and the start goes on: the watcher is attached to what is there then, since
+  an inotify watch made before the mount would stay on the folder below it.
+- When the disk answers with another error than "not found", the files are not taken for
+  deleted: the start waits in the same way, the block giving the error, and fails with it in a
+  terminal.
 
 `mapping` takes the place of a `transient` block, never of `auth` nor `remote`
 (`meta::set_mapping`), and clearing it leaves these in place (`meta::clear_if_mapping`). It is

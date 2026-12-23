@@ -1149,12 +1149,6 @@ impl FsFixture {
         }
     }
 
-    /// Leave in `local_dir` something that is never synced, so that a daemon started once
-    /// its files are deleted does not take it for the mount point of a missing disk.
-    pub fn never_empty(&self) {
-        std::os::unix::fs::symlink("nowhere", self.local_dir.join("dangling")).unwrap();
-    }
-
     /// Read the contents of every file under `local_dir`, returning `(rel_path, bytes)`
     /// sorted by path so tests can compare deterministically.
     pub fn walk_local(&self) -> Vec<(String, Vec<u8>)> {

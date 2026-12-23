@@ -19,6 +19,7 @@ pub mod fingerprint;
 pub mod shortcut;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +34,7 @@ use crate::engine::{BulkDownload, BulkUpload, SyncEngine};
 use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::clashes;
+use crate::state::conflicts;
 use crate::state::cursor;
 use crate::state::items::{self, ItemKind, ItemState, NewSyncItem, SyncItem};
 use crate::state::mapping::MappingId;
@@ -565,46 +567,76 @@ async fn deletion_is_to_queue(
         && !ops::is_queued(conn, item.id, Operation::DeleteRemote).await?)
 }
 
-/// Whether the synced folder has to hold a file: one that was synced, and whose deletion,
-/// or that of a folder above it, is queued on neither side. The rows of folders and of native Google Docs do not tell, as they stay when
-/// those are deleted while the daemon is stopped.
-pub async fn expects_local_files(
+/// The files the synced folder has to hold when it holds none of them: those that were
+/// synced, and whose deletion, or that of a folder above it, is queued on neither side. Empty
+/// as soon as one of them is found. The local version of a file in conflict, set aside, stands
+/// for it.
+///
+/// The rows of folders and of native Google Docs do not tell, as they stay when those are
+/// deleted while the daemon is stopped.
+pub async fn missing_files(
     db: &Db,
     mapping_id: MappingId,
+    local_root: &Path,
     ignore_patterns: &[String],
-) -> Result<bool> {
+) -> Result<Vec<String>> {
     let conn = db.connection();
     let ignore = crate::watch::build_ignore_matcher(ignore_patterns)?;
+    let mut set_aside: HashMap<i64, Vec<String>> = HashMap::new();
+    for conflict in conflicts::list_unresolved(conn).await? {
+        set_aside
+            .entry(conflict.sync_item_id.0)
+            .or_default()
+            .push(conflict.conflict_relative_path);
+    }
+    let mut missing = Vec::new();
     for item in items::list_for_mapping(conn, mapping_id).await? {
-        if item.remote_id.is_none()
-            || !deletion_is_to_queue(conn, &item, &ignore).await?
-            || clashes::is_leaving(conn, &item).await?
-        {
+        if item.kind != ItemKind::File || item.remote_id.is_none() {
             continue;
         }
-        let never_written =
-            item.is_import_pending() && ops::is_queued(conn, item.id, Operation::Download).await?;
-        if !never_written {
-            return Ok(true);
+        let mut paths = set_aside.remove(&item.id.0).unwrap_or_default();
+        paths.push(item.relative_path.clone());
+        let is_expected = deletion_is_to_queue(conn, &item, &ignore).await?
+            && !clashes::is_leaving(conn, &item).await?
+            && !(item.is_import_pending()
+                && ops::is_queued(conn, item.id, Operation::Download).await?);
+        if !is_expected {
+            continue;
         }
+        if matches!(look_for(local_root, &paths), Look::Found) {
+            return Ok(Vec::new());
+        }
+        missing.append(&mut paths);
     }
-    Ok(false)
+    Ok(missing)
 }
 
-/// Whether the synced folder holds nothing, the staging folder and a desktop trash left out.
-pub fn is_empty_root(root: &Path) -> Result<bool> {
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        if !is_left_out(&entry.path(), root) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+/// What [`look_for`] sees.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Look {
+    /// At least one of the files is there.
+    Found,
+    /// None is.
+    Absent,
+    /// None is seen, but the disk could not tell for all of them: why, for the first one.
+    Unknown(String),
 }
 
-fn is_left_out(path: &Path, root: &Path) -> bool {
-    path.file_name() == Some(crate::engine::staging::PARTIAL_DIR.as_ref())
-        || crate::trash::is_in_trash(path, root)
+/// Look for the files at `paths`, relative to `root`, until one is found.
+pub fn look_for(root: &Path, paths: &[String]) -> Look {
+    let mut unknown = None;
+    for path in paths {
+        let path = root.join(path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => return Look::Found,
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(e) => {
+                unknown.get_or_insert_with(|| format!("`{}`: {e}", path.display()));
+            }
+        }
+    }
+    unknown.map_or(Look::Absent, Look::Unknown)
 }
 
 /// Walk the local tree, returning every file and directory beneath `root` (excluding
@@ -628,7 +660,8 @@ fn collect_local(
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if is_left_out(&path, root) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == crate::engine::staging::PARTIAL_DIR || crate::trash::is_in_trash(&path, root) {
             continue;
         }
         let rel = path
@@ -948,9 +981,9 @@ mod tests {
                 .await
                 .unwrap();
             let expects = async || {
-                expects_local_files(&db, mapping_id, &["*.swp".to_owned()])
-                    .await
-                    .unwrap()
+                let ignored = ["*.swp".to_owned()];
+                let missing = missing_files(&db, mapping_id, tmp.path(), &ignored).await;
+                !missing.unwrap().is_empty()
             };
             record_synced_dir(&db, mapping_id, "d", "d").await.unwrap();
             record_synced_item(&db, mapping_id, "new.txt", None, 1, "m".into())
@@ -1000,23 +1033,76 @@ mod tests {
                 ops::enqueue(conn, item.unwrap().unwrap().id, op, None, 1)
                     .await
                     .unwrap();
-                let expects = expects_local_files(&db, mapping_id, &[]).await.unwrap();
-                assert_eq!(expects, expected, "{op:?} on {dir}");
+                let missing = missing_files(&db, mapping_id, tmp.path(), &[]).await;
+                assert_eq!(!missing.unwrap().is_empty(), expected, "{op:?} on {dir}");
             }
         }
     }
 
-    #[test]
-    fn a_root_with_only_staging_and_trash_is_empty() {
+    #[tokio::test]
+    async fn files_are_missing_until_one_of_them_is_found() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(is_empty_root(tmp.path()).unwrap());
-        for left_out in [crate::engine::staging::PARTIAL_DIR, ".Trash-1000/files"] {
-            std::fs::create_dir_all(tmp.path().join(left_out)).unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("a.txt")).unwrap();
+        for stray in ["stray.txt", ".a.swp", "d"] {
+            std::fs::write(root.join(stray), "stray").unwrap();
         }
-        assert!(is_empty_root(tmp.path()).unwrap());
-        std::fs::create_dir(tmp.path().join("d")).unwrap();
-        assert!(!is_empty_root(tmp.path()).unwrap());
-        assert!(is_empty_root(&tmp.path().join("missing")).is_err());
+        let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+            .await
+            .unwrap();
+        for path in ["a.txt", "d/b.txt"] {
+            record_synced_item(&db, mapping_id, path, Some(path.into()), 1, "m".into())
+                .await
+                .unwrap();
+        }
+        record_synced_item(&db, mapping_id, "stray.txt", None, 1, "m".into())
+            .await
+            .unwrap();
+        let missing = async || missing_files(&db, mapping_id, &root, &[]).await.unwrap();
+        assert_eq!(missing().await, ["a.txt", "d/b.txt"]);
+
+        let item = items::get_by_relative_path(conn, mapping_id, "a.txt").await;
+        let id = item.unwrap().unwrap().id;
+        conflicts::insert(conn, id, "a.txt", "a.conflict.txt", 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            missing().await,
+            ["a.conflict.txt", "a.txt", "d/b.txt"],
+            "nor is its copy there"
+        );
+        std::fs::write(root.join("a.conflict.txt"), "mine").unwrap();
+        assert!(missing().await.is_empty());
+        std::fs::remove_file(root.join("a.conflict.txt")).unwrap();
+
+        std::fs::remove_file(root.join("d")).unwrap();
+        std::fs::create_dir(root.join("d")).unwrap();
+        assert!(!missing().await.is_empty());
+        std::fs::write(root.join("d/b.txt"), "b").unwrap();
+        assert!(missing().await.is_empty());
+    }
+
+    #[test]
+    fn a_file_the_disk_does_not_tell_about_is_not_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A link to itself fails with ELOOP, whoever runs the tests.
+        std::os::unix::fs::symlink("loop", tmp.path().join("loop")).unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "a").unwrap();
+        let look = |paths: &[&str]| {
+            let paths: Vec<_> = paths.iter().map(|p| (*p).to_owned()).collect();
+            look_for(tmp.path(), &paths)
+        };
+        assert_eq!(look(&["gone.txt", "a.txt/b.txt"]), Look::Absent);
+        assert_eq!(look(&[]), Look::Absent);
+        let unknown = look(&["gone.txt", "loop/b.txt"]);
+        assert!(
+            matches!(&unknown, Look::Unknown(why) if why.contains("loop/b.txt")),
+            "{unknown:?}"
+        );
+        assert_eq!(look(&["loop/b.txt", "a.txt"]), Look::Found);
     }
 
     #[test]

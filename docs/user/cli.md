@@ -76,22 +76,22 @@ unexpected full download can be vetoed — and proceeds without prompting when
 stdin is not a TTY (systemd, scripts, CI). Declining at the prompt exits without
 starting.
 
-When the local folder is **empty although files were synced**, its disk is probably not
+When the local folder holds **none of the files that were synced**, its disk is probably not
 mounted (removable, encrypted or network disk), and air-drive does not take the files for
-deleted:
+deleted, whatever else is in the folder:
 
-- in a terminal, it asks whether you deleted them on purpose. Yes deletes them on Drive
-  too; no exits without starting. If the first synchronization was not over, it asks instead
-  whether to download the files again into the folder;
+- in a terminal, it asks whether you deleted or moved them on purpose. Yes deletes them on
+  Drive too; no exits without starting. If the first synchronization was not over, it asks
+  instead whether to download the files again into the folder;
 - otherwise (systemd, scripts, `--detached`), nothing is synced in either direction, and
-  [`air-drive status`](#status) tells why. The folder is looked at again every 30 seconds,
-  and the sync starts on its own once it holds something. If you did delete the files on
+  [`air-drive status`](#status) tells why. The files are looked for again every 30 seconds,
+  and the sync starts on its own once one of them is back. If you did delete the files on
   purpose, or want to download them again after an interrupted first synchronization, stop
   the daemon, run `air-drive start` in a terminal and answer yes.
 
-As the sync starts with the first file found, stop the daemon before you copy files back
-into the folder one by one, from a backup for example: those not copied yet would be taken
-for deleted.
+As the sync starts with the first of these files found, stop the daemon before you copy files
+back into the folder one by one, from a backup for example: those not copied yet would be
+taken for deleted.
 
 This check is made at start only. A folder that you empty while the daemon runs is emptied
 on Drive too.
@@ -114,7 +114,7 @@ air-drive resume
 ```
 
 Both exit `7` when no daemon is running, and when it does not sync yet: while it starts, or
-waits on an [empty folder](#start). Use [`air-drive stop`](#stop) in that case.
+waits for [missing files](#start). Use [`air-drive stop`](#stop) in that case.
 
 ### `stop`
 
@@ -131,8 +131,8 @@ air-drive stop
 Print the current daemon state (account, mapping, pending counters, failed
 changes, blocked state, unresolved conflicts, and any skipped items). When the daemon is
 `blocked`, a `blocked by` line gives the reason: `auth` (run `air-drive link`),
-`remote` (watched Drive folder removed), `mapping` (local folder empty although files were
-synced, see [`start`](#start)), or
+`remote` (watched Drive folder removed), `mapping` (none of the files synced is in the
+local folder, see [`start`](#start)), or
 `transient` (Drive unreachable; clears on its own, and the changes that waited are
 then sent).
 
