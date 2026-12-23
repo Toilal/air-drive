@@ -163,17 +163,17 @@ pub async fn apply_local(
                 {
                     let conn = db.connection();
                     renames::follow_local(conn, item.id, &to_rel, unix_now()).await?;
-                    // The start-up scan missed them at their former path.
+                    // The start-up scan missed them at their former path. What a link replaced
+                    // may have been deleted before, but nothing tells: it is kept.
                     for item in renames::with_queued_deletion(conn, mapping_id, &to_rel).await? {
-                        if links::is_below(local_root, &item.relative_path, symlinks) {
-                            continue;
-                        }
                         let found = classify_local(
                             &local_root.join(&item.relative_path),
                             local_root,
                             symlinks,
                         );
-                        if found.is_some_and(|found| same_kind(item.kind, found)) {
+                        if found.is_some_and(|found| same_kind(item.kind, found))
+                            || links::find(local_root, &item.relative_path, symlinks).is_some()
+                        {
                             ops::cancel_remote_delete(conn, &item).await?;
                         }
                     }
@@ -1833,31 +1833,48 @@ mod tests {
         }
     }
 
-    /// `e/link` leads to a file of the name of one deleted before the folder was renamed.
+    /// `d` holds links that replaced a file and a folder. The start-up scan misses all of it, as
+    /// it is renamed to `e` meanwhile.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_rename_does_not_cancel_the_deletion_of_what_a_link_leads_to() {
+    async fn links_in_a_folder_renamed_during_the_start_up_scan_delete_nothing() {
+        use crate::reconcile::{compare_renamed, startup_local_scan};
         let (tmp, db, mapping_id) = setup().await;
         let conn = db.connection();
-        for path in ["d", "d/link"] {
+        for path in ["d", "d/sub"] {
             insert_synced(&db, mapping_id, path, ItemKind::Dir).await;
         }
-        let deleted = insert_synced(&db, mapping_id, "d/link/a.txt", ItemKind::File).await;
-        ops::enqueue(conn, deleted, Operation::DeleteRemote, None, 1)
+        let mut files = Vec::new();
+        for path in ["d/a.txt", "d/sub/b.txt", "d/sub/c.txt"] {
+            files.push(insert_synced(&db, mapping_id, path, ItemKind::File).await);
+        }
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(outside.join(name), "x").unwrap();
+        }
+        startup_local_scan(&db, mapping_id, &root, &[], SymlinkPolicy::Skip)
             .await
             .unwrap();
-        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
-        std::fs::create_dir_all(root.join("e")).unwrap();
-        std::fs::create_dir(&outside).unwrap();
-        std::fs::write(outside.join("a.txt"), "x").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("e/link")).unwrap();
         let (from, to) = (root.join("d"), root.join("e"));
+        std::fs::create_dir(&to).unwrap();
+        std::os::unix::fs::symlink(outside.join("a.txt"), to.join("a.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, to.join("sub")).unwrap();
+        let renamed = [to.clone()].into();
         local_event(WatchEvent::Renamed { from, to }, &db, mapping_id, &root).await;
-        assert!(
-            ops::is_queued(conn, deleted, Operation::DeleteRemote)
-                .await
-                .unwrap()
-        );
+        compare_renamed(&renamed, &db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+            .await
+            .unwrap();
+        for file in files {
+            for (op, expected) in [
+                (Operation::DeleteRemote, false),
+                (Operation::Download, true),
+            ] {
+                let is_queued = ops::is_queued(conn, file, op).await.unwrap();
+                assert_eq!(is_queued, expected, "{op:?} of {file:?}");
+            }
+        }
     }
 
     /// The links are found by the start-up scan, or only by what follows it, as when they come
