@@ -7,13 +7,14 @@
 //! debouncer waits 200 ms after the *last* event for a path before forwarding
 //! its final state.
 //!
-//! Algorithm: a single tokio task owns a `HashMap<PathBuf, (event, deadline)>`.
+//! Algorithm: a single tokio task owns the pending events, by path, each with a deadline.
 //! On each incoming event, the entry's deadline is bumped to `now + window`.
 //! A `sleep_until` of the earliest deadline wakes the task to drain ready
 //! entries, in the order they happened. The deletion of a folder waits for the renames
 //! out of it, which stay open to a further one: the files are no longer in the folder.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -33,7 +34,7 @@ pub async fn run(
     tx: mpsc::Sender<WatchEvent>,
     window: Duration,
 ) {
-    let mut pending = Pending::new();
+    let mut pending = Pending::default();
     // No later than the earliest deadline, which is only looked for on waking up: thousands of
     // entries can be pending when the start-up scan ends.
     let mut wake_at: Option<Instant> = None;
@@ -46,45 +47,109 @@ pub async fn run(
                 match maybe_event {
                     Some(ev) => {
                         let deadline = Instant::now() + window;
-                        if let Some(ev) = combine(ev, &mut pending, deadline) {
-                            if let WatchEvent::Renamed { from, .. } = &ev {
-                                hold_deletion_above(from, deadline, &mut pending);
-                            }
-                            pending.insert(key_of(&ev), (ev, deadline));
-                        }
+                        take_in(ev, &mut pending, deadline);
                         wake_at.get_or_insert(deadline);
                     }
                     None => break,
                 }
             }
             _ = tokio::time::sleep_until(sleep_target) => {
-                let now = Instant::now();
-                let mut due: Vec<(Instant, bool, PathBuf)> = pending
-                    .iter()
-                    .filter(|(_, (_, d))| *d <= now)
-                    .map(|(k, (ev, d))| (*d, is_deletion(ev), k.clone()))
-                    .collect();
-                due.sort();
-                for (.., k) in due {
-                    if let Some((ev, _)) = pending.remove(&k) {
-                        if tx.send(ev).await.is_err() {
-                            return;
-                        }
+                for ev in pending.take_due(Instant::now()) {
+                    if tx.send(ev).await.is_err() {
+                        return;
                     }
                 }
-                wake_at = pending.values().map(|(_, d)| *d).min();
+                wake_at = pending.next_deadline();
             }
         }
     }
 }
 
-type Pending = HashMap<PathBuf, (WatchEvent, Instant)>;
+/// The events held back, by path (see [`key_of`]), with their deadlines.
+#[derive(Default)]
+struct Pending {
+    events: BTreeMap<PathBuf, (WatchEvent, Instant)>,
+    /// The source of each rename, with its key in `events`.
+    sources: BTreeSet<(PathBuf, PathBuf)>,
+}
+
+impl Pending {
+    fn get(&self, path: &Path) -> Option<&WatchEvent> {
+        self.events.get(path).map(|(ev, _)| ev)
+    }
+
+    fn insert(&mut self, ev: WatchEvent, deadline: Instant) {
+        let key = key_of(&ev);
+        self.remove(&key);
+        if let WatchEvent::Renamed { from, .. } = &ev {
+            self.sources.insert((from.clone(), key.clone()));
+        }
+        self.events.insert(key, (ev, deadline));
+    }
+
+    /// Report the deletion of `path`, unless something else is to be told about it.
+    fn insert_deletion(&mut self, path: PathBuf, deadline: Instant) {
+        if self.get(&path).is_none() {
+            self.insert(WatchEvent::Deleted(path), deadline);
+        }
+    }
+
+    fn remove(&mut self, path: &Path) -> Option<(WatchEvent, Instant)> {
+        let (key, (ev, deadline)) = self.events.remove_entry(path)?;
+        if let WatchEvent::Renamed { from, .. } = &ev {
+            self.sources.remove(&(from.clone(), key));
+        }
+        Some((ev, deadline))
+    }
+
+    /// The keys of what happened below `folder`, renames out of it included. Paths sort by
+    /// component: those below a folder follow it.
+    fn keys_below(&self, folder: &Path) -> BTreeSet<PathBuf> {
+        let after = (Bound::Excluded(folder), Bound::Unbounded);
+        let at = self.events.range::<Path, _>(after).map(|(key, _)| key);
+        let at = at.take_while(|key| key.starts_with(folder));
+        let from = self.sources.range((folder.to_path_buf(), PathBuf::new())..);
+        let from = from
+            .take_while(|(source, _)| source.starts_with(folder))
+            .filter(|(source, _)| source != folder)
+            .map(|(_, key)| key);
+        at.chain(from).cloned().collect()
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.events.values().map(|(_, deadline)| *deadline).min()
+    }
+
+    /// Take the events due at `now` out, in the order they happened.
+    fn take_due(&mut self, now: Instant) -> Vec<WatchEvent> {
+        let mut due: Vec<(Instant, bool, PathBuf)> = self
+            .events
+            .iter()
+            .filter(|(_, (_, deadline))| *deadline <= now)
+            .map(|(key, (ev, deadline))| (*deadline, is_deletion(ev), key.clone()))
+            .collect();
+        due.sort();
+        due.into_iter()
+            .filter_map(|(.., key)| self.remove(&key))
+            .map(|(ev, _)| ev)
+            .collect()
+    }
+}
+
+fn take_in(ev: WatchEvent, pending: &mut Pending, deadline: Instant) {
+    if let Some(ev) = combine(ev, pending, deadline) {
+        if let WatchEvent::Renamed { from, .. } = &ev {
+            hold_deletion_above(from, deadline, pending);
+        }
+        pending.insert(ev, deadline);
+    }
+}
 
 /// Combine `ev` with the renames still in `pending`, which must all reach the reconciler:
 /// they are what tells which item is at a new path. `None` when `ev` adds nothing.
 fn combine(ev: WatchEvent, pending: &mut Pending, deadline: Instant) -> Option<WatchEvent> {
     let source = match pending.get(ev.path()) {
-        Some((WatchEvent::Renamed { from, .. }, _)) => Some(from.clone()),
+        Some(WatchEvent::Renamed { from, .. }) => Some(from.clone()),
         _ => None,
     };
     match (&ev, source) {
@@ -92,9 +157,7 @@ fn combine(ev: WatchEvent, pending: &mut Pending, deadline: Instant) -> Option<W
             carry_along(from, to, pending, deadline);
             // Something else was renamed there just before, and is gone.
             if let Some(replaced) = source {
-                pending
-                    .entry(replaced.clone())
-                    .or_insert((WatchEvent::Deleted(replaced), deadline));
+                pending.insert_deletion(replaced, deadline);
             }
             Some(follow_rename(ev, pending))
         }
@@ -104,9 +167,7 @@ fn combine(ev: WatchEvent, pending: &mut Pending, deadline: Instant) -> Option<W
         // Both are gone: what was renamed, and what it may have replaced. An event at the
         // source is about what took its place, and wins.
         (WatchEvent::Deleted(_) | WatchEvent::DeletedIfDir(_), Some(source)) => {
-            pending
-                .entry(source.clone())
-                .or_insert((WatchEvent::Deleted(source), deadline));
+            pending.insert_deletion(source, deadline);
             Some(ev)
         }
     }
@@ -119,7 +180,7 @@ fn is_deletion(ev: &WatchEvent) -> bool {
 /// Make the pending deletion of a folder above `path`, if any, wait until `deadline`.
 fn hold_deletion_above(path: &Path, deadline: Instant, pending: &mut Pending) {
     for folder in path.ancestors().skip(1) {
-        if let Some((ev, due)) = pending.get_mut(folder)
+        if let Some((ev, due)) = pending.events.get_mut(folder)
             && is_deletion(ev)
         {
             *due = deadline;
@@ -130,18 +191,11 @@ fn hold_deletion_above(path: &Path, deadline: Instant, pending: &mut Pending) {
 /// Give what just happened in a folder its paths in the renamed one, to be reported after
 /// the rename.
 fn carry_along(from: &Path, to: &Path, pending: &mut Pending, deadline: Instant) {
-    let is_inside = |path: &Path| path != from && path.starts_with(from);
     let moved = |path: PathBuf| match path.strip_prefix(from) {
         Ok(rest) if !rest.as_os_str().is_empty() => to.join(rest),
         _ => path,
     };
-    let keys: Vec<PathBuf> = pending
-        .iter()
-        .filter(|(key, (ev, _))| {
-            is_inside(key) || matches!(ev, WatchEvent::Renamed { from, .. } if is_inside(from))
-        })
-        .map(|(key, _)| key.clone())
-        .collect();
+    let keys = pending.keys_below(from);
     let mut inside: Vec<_> = keys.iter().filter_map(|key| pending.remove(key)).collect();
     inside.sort_by_key(|(_, deadline)| *deadline);
     let mut deadline = deadline;
@@ -160,7 +214,7 @@ fn carry_along(from: &Path, to: &Path, pending: &mut Pending, deadline: Instant)
         if let WatchEvent::Renamed { from, .. } = &ev {
             hold_deletion_above(from, deadline, pending);
         }
-        pending.insert(key_of(&ev), (ev, deadline));
+        pending.insert(ev, deadline);
     }
 }
 
@@ -171,10 +225,10 @@ fn follow_rename(ev: WatchEvent, pending: &mut Pending) -> WatchEvent {
     let WatchEvent::Renamed { from: middle, to } = &ev else {
         return ev;
     };
-    let Some((WatchEvent::Renamed { from, .. }, _)) = pending.get(middle) else {
+    let Some(WatchEvent::Renamed { from, .. }) = pending.get(middle) else {
         return ev;
     };
-    if pending.contains_key(from) {
+    if pending.get(from).is_some() {
         return ev;
     }
     let (from, to) = (from.clone(), to.clone());
@@ -228,6 +282,27 @@ mod tests {
 
         drop(raw_tx);
         let _ = task.await;
+    }
+
+    /// Going through all of them for each one would take minutes.
+    #[tokio::test]
+    async fn tens_of_thousands_of_renames_come_out_in_seconds() {
+        const COUNT: usize = 30_000;
+        let (raw_tx, raw_rx) = mpsc::channel::<WatchEvent>(COUNT);
+        let (out_tx, mut out_rx) = mpsc::channel::<WatchEvent>(COUNT);
+        for n in 0..COUNT {
+            let ev = renamed(&format!("folder/a{n}"), &format!("folder/b{n}"));
+            raw_tx.send(ev).await.unwrap();
+        }
+        let task = tokio::spawn(run(raw_rx, out_tx, DEFAULT_WINDOW));
+        let all_out = async {
+            for _ in 0..COUNT {
+                out_rx.recv().await.unwrap();
+            }
+        };
+        let in_time = tokio::time::timeout(Duration::from_secs(30), all_out).await;
+        task.abort();
+        assert_eq!(in_time, Ok(()));
     }
 
     #[tokio::test]
