@@ -13,9 +13,9 @@ use tokio_rusqlite::Connection;
 use crate::engine::staging::PARTIAL_DIR;
 use crate::error::Result;
 use crate::state::conflicts;
-use crate::state::items::{ItemId, ItemKind, ItemState, SyncItem, row_to_item};
+use crate::state::items::{self, ItemId, ItemKind, ItemState, SyncItem, row_to_item};
 use crate::state::mapping::MappingId;
-use crate::state::ops::{self, OpId, Operation};
+use crate::state::ops::{self, Creation, OpId, Operation};
 
 pub(super) const ITEM: &str =
     "SELECT id, mapping_id, relative_path, kind, remote_id, size, md5, local_inode,
@@ -123,13 +123,13 @@ fn save_over(
         return Ok(false);
     }
     let Some(saved) = item_at(tx, item.mapping_id, path)?.filter(|there| {
-        is_file(there)
-            && there.remote_id.is_some()
-            && !there.is_import_pending()
-            && there.state != ItemState::Skipped
+        is_file(there) && !there.is_import_pending() && there.state != ItemState::Skipped
     }) else {
         return Ok(false);
     };
+    if saved.remote_id.is_none() && ops::creation_in(tx, saved.id)?.is_none() {
+        return Ok(false);
+    }
     // Its first upload may be running.
     replace(tx, item, now)?;
     tx.execute(
@@ -205,11 +205,24 @@ pub(super) fn replace(tx: &Transaction<'_>, item: &SyncItem, now: i64) -> rusqli
         "UPDATE sync_item SET trashed_at = ?1 WHERE id = ?2",
         params![now, item.id.0],
     )?;
+    // What an upload without an answer may have created is to be deleted too.
+    let payload = ops::creation_in(tx, item.id)?.map(|creation| {
+        ops::encode_payload(&ops::UploadPayload {
+            creates: Some(creation),
+            ..Default::default()
+        })
+    });
     tx.execute(
         "DELETE FROM pending_operation WHERE sync_item_id = ?1",
         [item.id.0],
     )?;
-    ops::insert(tx, item.id, Operation::DeleteRemote, None, now)?;
+    ops::insert(
+        tx,
+        item.id,
+        Operation::DeleteRemote,
+        payload.as_deref(),
+        now,
+    )?;
     Ok(())
 }
 
@@ -499,8 +512,32 @@ pub async fn link_remote(
     .map_err(Into::into)
 }
 
-/// Record that the file at `path` is a Drive file which already had that name. `false`, and
-/// nothing is done, when the item is no longer there: that file is not to follow its rename.
+/// Link `id` to the Drive file created for it, as Drive has it now (`size`, `md5`). Its base is
+/// that content when it is one of those sent, or else the only one that was.
+pub async fn link_creation(
+    conn: &Connection,
+    id: ItemId,
+    creation: &Creation,
+    size: Option<i64>,
+    md5: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    let sent = ops::maybe_sent(conn, id).await?;
+    let base = match (md5, sent.as_slice()) {
+        (Some(md5), sent) if sent.iter().any(|sent| sent == md5) => Some((size, md5)),
+        (_, [only]) => Some((None, only.as_str())),
+        _ => None,
+    };
+    link_remote(conn, id, &creation.id, &creation.path, now).await?;
+    if let Some((size, md5)) = base {
+        items::update_fingerprint(conn, id, size, Some(md5), now).await?;
+        items::mark_synced_if_pending(conn, id).await?;
+    }
+    Ok(())
+}
+
+/// Link the item at `path` to a Drive file which has that name already. `false`, and nothing
+/// is done, when either is another item's by now.
 pub async fn link_found(
     conn: &Connection,
     id: ItemId,
@@ -511,7 +548,8 @@ pub async fn link_found(
     conn.call(move |c| {
         Ok(c.execute(
             "UPDATE sync_item SET remote_id = ?1
-             WHERE id = ?2 AND relative_path = ?3 AND remote_id IS NULL",
+             WHERE id = ?2 AND relative_path = ?3 AND remote_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM sync_item WHERE remote_id = ?1)",
             params![remote_id, id.0, path],
         )? > 0)
     })

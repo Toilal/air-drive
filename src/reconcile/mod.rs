@@ -542,7 +542,10 @@ pub async fn startup_local_scan(
     // Files we had synced that vanished locally while down → Deleted events.
     for item in items::list_for_mapping(db.connection(), mapping_id).await? {
         let abs = local_root.join(&item.relative_path);
-        if item.remote_id.is_none() && std::fs::symlink_metadata(&abs).is_err() {
+        if item.remote_id.is_none()
+            && std::fs::symlink_metadata(&abs).is_err()
+            && ops::creation_of(db.connection(), item.id).await?.is_none()
+        {
             // Never sent, and there is nothing left to send.
             items::delete(db.connection(), item.id).await?;
             continue;

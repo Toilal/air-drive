@@ -31,7 +31,7 @@ use crate::daemon::moves;
 use crate::daemon::pause::PauseState;
 use crate::drive::changes::RemoteChange;
 use crate::drive::http::DriveHttp;
-use crate::drive::metadata;
+use crate::drive::metadata::{self, DriveFileMeta};
 use crate::drive::root::RemoteRoot;
 use crate::engine::http::parse_remote_file;
 use crate::engine::staging::{FileState, Staged, is_there};
@@ -43,7 +43,9 @@ use crate::state::clashes::{self, Settled};
 use crate::state::items;
 use crate::state::mapping::MappingId;
 use crate::state::meta::{self, BlockedKind};
-use crate::state::ops::{self, MAX_ATTEMPTS, OpId, Operation, PARKED_FOREVER, PendingOperation};
+use crate::state::ops::{
+    self, Creation, MAX_ATTEMPTS, OpId, Operation, PARKED_FOREVER, PendingOperation,
+};
 use crate::state::renames;
 use crate::state::unix_now;
 use crate::watch::{RENAME_CORRELATION_TTL, WatchEvent, debounce};
@@ -579,19 +581,21 @@ async fn execute(
                 )
                 .await?;
                 let new = NewFile {
+                    db,
+                    engine,
+                    http,
+                    local_root,
+                    in_flight,
+                    batch_gate,
                     item: &item,
-                    local: &local,
                     parent_id: &parent_id,
                     size,
                     md5: &md5,
                     sent: &maybe_sent,
                 };
-                match new
-                    .upload(db, engine, http, in_flight, batch_gate, op)
-                    .await?
-                {
+                match new.upload(op).await? {
                     FirstUpload::Settled => return ops::settle_uploads(conn, op).await,
-                    FirstUpload::Outdated => item = item_of(db, op).await?,
+                    FirstUpload::Linked => item = item_of(db, op).await?,
                 }
             }
             let Some(rid) = item.remote_id.as_deref() else {
@@ -649,6 +653,12 @@ async fn execute(
                 && keep_for_downloads(db, batch_gate, local_root, op).await?
             {
                 return Ok(());
+            }
+            // An upload without an answer may have created it.
+            if let Some(creation) = ops::creation_of(db.connection(), item.id).await?
+                && link_creation(db, http, item.id, &creation).await?
+            {
+                item = item_of(db, op).await?;
             }
             if let Some(rid) = &item.remote_id {
                 // Mark in-flight so the poller's `removed`/`trashed` echo doesn't
@@ -718,7 +728,7 @@ async fn execute(
                     Err(e) => return Err(e),
                 }
             } else {
-                // Never reached Drive — just drop the row.
+                // Not on Drive — just drop the row.
                 items::delete(db.connection(), item.id).await?;
             }
         }
@@ -859,8 +869,14 @@ async fn execute(
 
 /// A local file that is not linked to a Drive one yet, about to be uploaded.
 struct NewFile<'a> {
+    db: &'a Db,
+    engine: &'a Arc<dyn SyncEngine>,
+    http: &'a DriveHttp,
+    local_root: &'a Path,
+    in_flight: &'a InFlightOps,
+    batch_gate: &'a Mutex<()>,
     item: &'a items::SyncItem,
-    local: &'a Path,
+    /// The Drive folder it goes to.
     parent_id: &'a str,
     size: i64,
     md5: &'a str,
@@ -868,157 +884,162 @@ struct NewFile<'a> {
     sent: &'a [String],
 }
 
-/// What the first upload of a file came to. The item is linked to a Drive file either way.
+/// What the first upload of a file came to.
 enum FirstUpload {
-    /// Nothing is left to send.
+    /// It was created, or set aside for another file to keep its name.
     Settled,
-    /// Drive has the content of an earlier attempt, which the file is to replace.
-    Outdated,
+    /// It is linked to a file that Drive had already, to be updated like any other.
+    Linked,
 }
 
 impl NewFile<'_> {
     /// Create the file on Drive, unless an earlier attempt did, or its name was just taken
-    /// there: that one keeps it (see [`Self::take`]).
+    /// there.
     ///
-    /// The Drive id is chosen and recorded first, so that the file is created once whatever
-    /// happens to the answers.
-    async fn upload(
-        &self,
-        db: &Db,
-        engine: &Arc<dyn SyncEngine>,
-        http: &DriveHttp,
-        in_flight: &InFlightOps,
-        batch_gate: &Mutex<()>,
-        op: &PendingOperation,
-    ) -> Result<FirstUpload> {
-        let conn = db.connection();
-        let (id, path) = (self.item.id, &self.item.relative_path);
-        let (_, name) = split_parent(path);
-        let reserved = ops::reserved_id(conn, id).await?;
-        if let Some(remote_id) = &reserved
-            && let Some(created) = Created::find(http, remote_id).await?
-        {
-            return self.link_created(db, batch_gate, created).await;
-        }
-        if let Some(file) = self.namesake(db, http, name).await? {
-            let _linking = batch_gate.lock().await;
-            if !renames::link_found(conn, id, &file.id, path).await? {
-                return Err(Error::Mapping(format!("{path} was just renamed")));
+    /// What is created is recorded first, for it to be created once whatever happens to the
+    /// answers.
+    async fn upload(&self, op: &PendingOperation) -> Result<FirstUpload> {
+        let conn = self.db.connection();
+        let path = &self.item.relative_path;
+        let earlier = ops::creation_of(conn, self.item.id).await?;
+        if let Some(creation) = &earlier {
+            let linking = link_creation(self.db, self.http, self.item.id, creation);
+            if self.while_marked(&creation.id, linking).await? {
+                return Ok(FirstUpload::Linked);
             }
-            return self.take(db, file).await;
+        }
+        for file in self.namesakes().await? {
+            let taking = self.take(&file.id);
+            if let Some(taken) = self.while_marked(&file.id, taking).await? {
+                return Ok(taken);
+            }
         }
 
-        let remote_id = match reserved {
-            Some(remote_id) => remote_id,
-            None => {
-                let remote_id = metadata::generate_id(http).await?;
-                ops::reserve_id(conn, op.id, &remote_id).await?;
-                remote_id
-            }
+        let id = match earlier {
+            Some(creation) => creation.id,
+            None => metadata::generate_id(self.http).await?,
         };
+        let path = path.clone();
+        let creation = Creation { id, path };
+        ops::record_creation(conn, op.id, &creation).await?;
         ops::record_sending(conn, op.id, self.md5).await?;
-        let _guard = in_flight.mark(&remote_id);
-        let uploaded = engine
-            .upload(self.local, self.parent_id, name, &remote_id)
-            .await;
-        let file = match uploaded {
-            Err(e) if e.is_id_taken() => match Created::find(http, &remote_id).await? {
-                Some(created) => return self.link_created(db, batch_gate, created).await,
-                None => {
-                    ops::release_id(conn, id).await?;
-                    return Err(e);
+        self.while_marked(&creation.id, self.create(&creation))
+            .await
+    }
+
+    /// Run `work` about a Drive file, then apply the change of it that was read meanwhile.
+    async fn while_marked<T>(
+        &self,
+        remote_id: &str,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let guard = self.in_flight.mark(remote_id);
+        let done = work.await;
+        let _applying = self.batch_gate.lock().await;
+        if let Some(change) = guard.into_skipped() {
+            apply_skipped(self.db, self.item, self.local_root, self.in_flight, change).await;
+        }
+        done
+    }
+
+    async fn create(&self, creation: &Creation) -> Result<FirstUpload> {
+        let (conn, item) = (self.db.connection(), self.item.id);
+        let (_, name) = split_parent(&creation.path);
+        let local = self.local_root.join(&creation.path);
+        let uploading = self
+            .engine
+            .upload(&local, self.parent_id, name, &creation.id);
+        let file = match uploading.await {
+            Err(e) if e.is_id_taken() => {
+                if link_creation(self.db, self.http, item, creation).await? {
+                    return Ok(FirstUpload::Linked);
                 }
-            },
+                ops::forget_creation(conn, item).await?;
+                return Err(e);
+            }
             uploaded => uploaded?,
         };
-        renames::link_remote(conn, id, &file.id, path, unix_now()).await?;
+        renames::link_remote(conn, item, &file.id, &creation.path, unix_now()).await?;
         let (size, md5) = uploaded_fingerprint(file, self.size, self.md5.to_owned());
-        self.record(db, size, &md5).await?;
+        self.record(size, &md5).await?;
         Ok(FirstUpload::Settled)
     }
 
-    /// A Drive file of this name that no item is about, one with a content of ours first. The
-    /// others are waiting to be renamed or deleted there.
-    async fn namesake(&self, db: &Db, http: &DriveHttp, name: &str) -> Result<Option<RemoteFile>> {
-        let conn = db.connection();
-        let mut other = None;
-        for file in metadata::children_named(http, self.parent_id, name).await? {
-            let Some(md5) = file.md5 else {
-                continue;
-            };
-            if items::get_by_remote_id(conn, &file.id).await?.is_some()
-                || ops::is_id_reserved(conn, &file.id).await?
+    /// The Drive files of this name that no item is about, those with a content of ours first.
+    /// The others are waiting to be renamed or deleted there.
+    async fn namesakes(&self) -> Result<Vec<DriveFileMeta>> {
+        let conn = self.db.connection();
+        let (_, name) = split_parent(&self.item.relative_path);
+        let mut found = Vec::new();
+        for file in metadata::children_named(self.http, self.parent_id, name).await? {
+            if file.md5.is_some()
+                && items::get_by_remote_id(conn, &file.id).await?.is_none()
+                && ops::created_by(conn, &file.id).await?.is_none()
             {
-                continue;
-            }
-            let is_ours = md5 == self.md5 || self.sent.contains(&md5);
-            let file = RemoteFile {
-                id: file.id,
-                mime: file.mime_type,
-                size: file.size.unwrap_or(0),
-                md5: Some(md5),
-            };
-            if is_ours {
-                return Ok(Some(file));
-            }
-            other.get_or_insert(file);
-        }
-        Ok(other)
-    }
-
-    /// Link the item to the file an earlier attempt created, which is renamed on Drive if the
-    /// local one was meanwhile.
-    async fn link_created(
-        &self,
-        db: &Db,
-        batch_gate: &Mutex<()>,
-        created: Created,
-    ) -> Result<FirstUpload> {
-        let conn = db.connection();
-        let (id, path) = (self.item.id, &self.item.relative_path);
-        let _linking = batch_gate.lock().await;
-        if !created.is_at(self.parent_id, split_parent(path).1) {
-            ops::enqueue(conn, id, Operation::RenameRemote, None, unix_now()).await?;
-        }
-        renames::link_remote(conn, id, &created.file.id, path, unix_now()).await?;
-        self.take(db, created.file).await
-    }
-
-    /// Settle the item, just linked to `file`. One with a content that is not ours keeps its
-    /// name: its download sets the local file aside as a conflict (see [`place`]).
-    async fn take(&self, db: &Db, file: RemoteFile) -> Result<FirstUpload> {
-        match file.md5.as_deref() {
-            Some(md5) if md5 != self.md5 && !self.sent.iter().any(|sent| sent == md5) => {
-                fetch_version(db, self.item.id, file).await?;
-                Ok(FirstUpload::Settled)
-            }
-            Some(md5) if md5 != self.md5 => {
-                self.record(db, file.size, md5).await?;
-                Ok(FirstUpload::Outdated)
-            }
-            _ => {
-                self.record(db, self.size, self.md5).await?;
-                Ok(FirstUpload::Settled)
+                found.push(file);
             }
         }
+        found.sort_by_key(|file| !self.is_ours(file.md5.as_deref()));
+        Ok(found)
     }
 
-    async fn record(&self, db: &Db, size: i64, md5: &str) -> Result<()> {
-        let (conn, id) = (db.connection(), self.item.id);
+    /// Settle the item with a file that has its name on Drive: they are the same one when the
+    /// content is ours, else that file keeps the name. `None` when it is not there any more,
+    /// which a listing can be late to tell.
+    async fn take(&self, remote_id: &str) -> Result<Option<FirstUpload>> {
+        let path = &self.item.relative_path;
+        let there = OnDrive::find(self.http, remote_id).await?;
+        let Some(there) = there.filter(|f| f.is_at(self.parent_id, split_parent(path).1)) else {
+            return Ok(None);
+        };
+        let (file, id) = (there.file, self.item.id);
+        let _taking = self.batch_gate.lock().await;
+        let Some(md5) = file.md5.as_deref().filter(|md5| self.is_ours(Some(md5))) else {
+            conflict::give_name_to(self.db, self.local_root, id, path, &file).await?;
+            return Ok(Some(FirstUpload::Settled));
+        };
+        if !renames::link_found(self.db.connection(), id, &file.id, path).await? {
+            return Err(Error::Mapping(format!("{path} has just changed")));
+        }
+        self.record(file.size, md5).await?;
+        Ok(Some(FirstUpload::Linked))
+    }
+
+    fn is_ours(&self, md5: Option<&str>) -> bool {
+        md5.is_some_and(|md5| md5 == self.md5 || self.sent.iter().any(|sent| sent == md5))
+    }
+
+    async fn record(&self, size: i64, md5: &str) -> Result<()> {
+        let (conn, id) = (self.db.connection(), self.item.id);
         items::update_fingerprint(conn, id, Some(size), Some(md5), unix_now()).await?;
         items::mark_synced_if_pending(conn, id).await
     }
 }
 
-/// The Drive file that an earlier attempt of a first upload created.
-struct Created {
+/// Link an item to the file that an upload without an answer created. `false` when none did, or
+/// when it was deleted since.
+async fn link_creation(
+    db: &Db,
+    http: &DriveHttp,
+    item: items::ItemId,
+    creation: &Creation,
+) -> Result<bool> {
+    let Some(OnDrive { file, .. }) = OnDrive::find(http, &creation.id).await? else {
+        return Ok(false);
+    };
+    let (size, md5) = (Some(file.size), file.md5.as_deref());
+    renames::link_creation(db.connection(), item, creation, size, md5, unix_now()).await?;
+    Ok(true)
+}
+
+/// A file as Drive has it now, out of the trash.
+struct OnDrive {
     file: RemoteFile,
     name: String,
     parents: Vec<String>,
 }
 
-impl Created {
-    /// `None` when no attempt went through, or when the file was deleted since.
+impl OnDrive {
     async fn find(http: &DriveHttp, remote_id: &str) -> Result<Option<Self>> {
         let fields = "id,name,mimeType,size,md5Checksum,parents,trashed";
         let found = match metadata::get_file_raw(http, remote_id, fields).await {

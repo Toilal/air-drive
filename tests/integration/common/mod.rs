@@ -102,6 +102,10 @@ pub struct DriveState {
     pub creations: Creations,
     /// The status answered to a request for the metadata of these items.
     pub metadata_errors: HashMap<String, u16>,
+    /// How long the metadata of these items takes to arrive.
+    pub metadata_delays: HashMap<String, Duration>,
+    /// Trashed items that `files.list` still gives.
+    pub listed_late: Vec<String>,
     /// How many times `changes.list` was asked for.
     pub polls: usize,
 }
@@ -156,6 +160,8 @@ impl DriveState {
             creations: Creations::default(),
             my_drive: None,
             metadata_errors: HashMap::new(),
+            metadata_delays: HashMap::new(),
+            listed_late: Vec::new(),
             polls: 0,
         }
     }
@@ -669,7 +675,8 @@ impl Respond for FilesListResponder {
             Some(pid) => st
                 .children_of(&pid)
                 .into_iter()
-                .filter(|f| !f.trashed && name.as_ref().is_none_or(|name| f.name == *name))
+                .filter(|f| !f.trashed || st.listed_late.contains(&f.id))
+                .filter(|f| name.as_ref().is_none_or(|name| f.name == *name))
                 .map(file_to_value)
                 .collect(),
             None => st.files.values().map(file_to_value).collect(),
@@ -695,7 +702,9 @@ impl Respond for FileMetadataResponder {
             return ResponseTemplate::new(*status);
         }
         match st.files.get(&id) {
-            Some(f) => ResponseTemplate::new(200).set_body_json(file_to_value(f)),
+            Some(f) => ResponseTemplate::new(200)
+                .set_delay(st.metadata_delays.get(&id).copied().unwrap_or_default())
+                .set_body_json(file_to_value(f)),
             None => ResponseTemplate::new(404).set_body_json(json!({
                 "error": { "code": 404, "message": "File not found" }
             })),

@@ -6,12 +6,13 @@
 use rusqlite::{OptionalExtension, Transaction, params};
 use tokio_rusqlite::Connection;
 
+use crate::engine::RemoteFile;
 use crate::error::Result;
 use crate::state::conflicts;
 use crate::state::items::{ItemId, ItemKind, ItemState, SyncItem, row_to_item};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{
-    self, OpId, Operation, PendingOperation, RenamePayload, RenameRemotePayload,
+    self, DownloadPayload, OpId, Operation, PendingOperation, RenamePayload, RenameRemotePayload,
 };
 use crate::state::renames::{
     ITEM, delete, drop_queued, follow, has_op, is_below, is_replaced, item_at, replace, set_path,
@@ -66,6 +67,62 @@ pub async fn set_aside(
         }
         tx.commit()?;
         Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// The local file of `item` was renamed from `from` to `to` on disk, for a new Drive file to
+/// take its name: open their conflict, and queue the download of that file, on a row of its
+/// own. `false`, and nothing is done, when `item` is not a new file at `from` any more, or when
+/// the Drive file is another item's.
+pub async fn give_name_to(
+    conn: &Connection,
+    item: ItemId,
+    (from, to): (&str, &str),
+    file: &RemoteFile,
+    now: i64,
+) -> Result<bool> {
+    let (from, to, file) = (from.to_owned(), to.to_owned(), file.clone());
+    conn.call(move |c| {
+        let tx = c.transaction()?;
+        let mapping_id: Option<i64> = tx
+            .query_row(
+                "SELECT mapping_id FROM sync_item
+                 WHERE id = ?1 AND relative_path = ?2 AND remote_id IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM sync_item WHERE remote_id = ?3)",
+                params![item.0, from, file.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(mapping_id) = mapping_id else {
+            return Ok(false);
+        };
+        follow(&tx, item, &to, now)?;
+        tx.execute(
+            "INSERT INTO sync_item
+                (mapping_id, relative_path, kind, remote_id, size, md5, last_synced_at, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+            params![
+                mapping_id,
+                from,
+                ItemKind::File.as_sql(),
+                file.id,
+                file.size,
+                file.md5,
+                ItemState::PendingLocal.as_sql(),
+            ],
+        )?;
+        let keeper = ItemId(tx.last_insert_rowid());
+        let payload = ops::encode_payload(&DownloadPayload {
+            remote_id: file.id,
+            size: file.size,
+            md5: file.md5.unwrap_or_default(),
+        });
+        ops::insert(&tx, keeper, Operation::Download, Some(&payload), now)?;
+        conflicts::reopen(&tx, keeper, keeper, &from, &to, now)?;
+        tx.commit()?;
+        Ok(true)
     })
     .await
     .map_err(Into::into)
@@ -404,8 +461,8 @@ pub(super) fn is_already_there(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::items;
     use crate::state::renames::tests::State;
+    use crate::state::{items, renames};
 
     impl State {
         /// Whether `from` can be renamed to `to` as on Drive, those `gone` not being on
@@ -439,6 +496,39 @@ mod tests {
                 ));
             }
             out
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_file_only_gives_its_name_to_a_file_no_other_item_has() {
+        for (path, drive_id, expected) in [
+            ("new", "found", true),
+            ("new", "b", false),
+            ("before", "found", false),
+        ] {
+            let s = State::new(&["b"]).await;
+            let item = s.add("new", None, ItemState::PendingLocal).await;
+            let conn = s.db.connection();
+            let before = s.rows().await;
+            let file = RemoteFile {
+                id: drive_id.to_owned(),
+                mime: String::new(),
+                size: 1,
+                md5: Some("theirs".to_owned()),
+            };
+            let given = give_name_to(conn, item, (path, "copy"), &file, 1).await;
+            assert_eq!(given.unwrap(), expected);
+            if expected {
+                assert_eq!(s.conflicts().await, ["new, copy, found"]);
+                let there = items::get_by_id(conn, s.id("new").await).await.unwrap();
+                assert!(there.unwrap().is_import_pending());
+                assert_eq!(s.id("copy").await, item);
+            } else {
+                assert_eq!(s.rows().await, before);
+                let linked = renames::link_found(conn, item, drive_id, path).await;
+                assert!(!linked.unwrap());
+                assert_eq!(s.rows().await, before);
+            }
         }
     }
 

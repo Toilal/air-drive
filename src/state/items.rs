@@ -30,7 +30,7 @@ pub enum ItemKind {
 }
 
 impl ItemKind {
-    fn as_sql(self) -> &'static str {
+    pub(super) fn as_sql(self) -> &'static str {
         match self {
             ItemKind::File => "file",
             ItemKind::Dir => "dir",
@@ -66,7 +66,7 @@ pub enum ItemState {
 }
 
 impl ItemState {
-    fn as_sql(self) -> &'static str {
+    pub(super) fn as_sql(self) -> &'static str {
         match self {
             ItemState::Synced => "synced",
             ItemState::PendingLocal => "pending_local",

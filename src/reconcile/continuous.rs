@@ -106,15 +106,9 @@ pub async fn apply_local(
                     // What was removed is something else, which was at this path before.
                     return Ok(());
                 }
-                if item.remote_id.is_some() {
-                    ops::enqueue(
-                        db.connection(),
-                        item.id,
-                        Operation::DeleteRemote,
-                        None,
-                        unix_now(),
-                    )
-                    .await?;
+                let conn = db.connection();
+                if item.remote_id.is_some() || ops::creation_of(conn, item.id).await?.is_some() {
+                    ops::enqueue(conn, item.id, Operation::DeleteRemote, None, unix_now()).await?;
                 } else {
                     renames::drop_never_sent(db.connection(), item.id, unix_now()).await?;
                 }
@@ -389,10 +383,15 @@ pub async fn apply_remote(
         tracing::debug!(file_id = %change.file_id, "skipping in-flight echo");
         return Ok(());
     }
-    // The upload that creates it looks at what Drive has when it is tried again.
-    if ops::is_id_reserved(db.connection(), &change.file_id).await? {
-        tracing::debug!(file_id = %change.file_id, "skipping a file being created");
-        return Ok(());
+    // Drive tells that the creation of a file went through before its upload does. If it is
+    // gone again, the upload creates another one.
+    if let Some((item, creation)) = ops::created_by(db.connection(), &change.file_id).await? {
+        let Some(file) = change.file.as_ref().filter(|file| !file.trashed) else {
+            tracing::debug!(file_id = %change.file_id, "skipping a file being created");
+            return Ok(());
+        };
+        let (size, md5) = (file.size, file.md5.as_deref());
+        renames::link_creation(db.connection(), item, &creation, size, md5, unix_now()).await?;
     }
 
     if change.removed {
