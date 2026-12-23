@@ -36,7 +36,7 @@ use crate::drive::root::RemoteRoot;
 use crate::engine::staging::{FileState, Staged, is_there};
 use crate::engine::{Deleted, RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
-use crate::reconcile::{conflict, continuous, fingerprint};
+use crate::reconcile::{conflict, continuous, fingerprint, links};
 use crate::state::Db;
 use crate::state::clashes::{self, Settled};
 use crate::state::items;
@@ -521,6 +521,9 @@ async fn execute(
     match op.op {
         Operation::Upload => {
             let local = local_root.join(&item.relative_path);
+            if links::find(local_root, &item.relative_path, symlinks).is_some() {
+                return settle_replaced(db, batch_gate, local_root, symlinks, op).await;
+            }
             if !local.is_file() {
                 if item.trashed_at.is_some() {
                     return Ok(());
@@ -644,7 +647,16 @@ async fn execute(
         Operation::Download => {
             let dl: ops::DownloadPayload = ops::decode_payload(&op.payload)?;
             let version = engine.download(&dl.remote_id, local_root).await?;
-            place(db, batch_gate, local_root, op, &dl.remote_id, &version).await?;
+            place(
+                db,
+                batch_gate,
+                local_root,
+                symlinks,
+                op,
+                &dl.remote_id,
+                &version,
+            )
+            .await?;
         }
 
         Operation::DeleteRemote => {
@@ -740,7 +752,8 @@ async fn execute(
             // never a tombstone.
             let tombstone = ops::decode_payload::<ops::DeleteLocalPayload>(&op.payload)?.tombstone;
             let local = local_root.join(&item.relative_path);
-            if let Err(e) = remove_local(local, item.kind, local_deletes).await {
+            let is_linked = links::find(local_root, &item.relative_path, symlinks).is_some();
+            if !is_linked && let Err(e) = remove_local(local, item.kind, local_deletes).await {
                 if item.kind == items::ItemKind::Dir && local_deletes == LocalDeleteMode::Permanent
                 {
                     settle_erased_below(db, local_root, &item, tombstone).await?;
@@ -782,7 +795,7 @@ async fn execute(
         }
 
         Operation::CreateDirLocal => {
-            create_dir_local(db, batch_gate, local_root, op).await?;
+            create_dir_local(db, batch_gate, local_root, symlinks, op).await?;
         }
 
         Operation::WriteShortcut => {
@@ -791,8 +804,7 @@ async fn execute(
             // shortcut lives. The item keeps `state = skipped` so the local watcher
             // never tries to upload the pointer, and `status` surfaces it.
             let body = ops::decode_payload::<ops::ShortcutPayload>(&op.payload)?.content;
-            let local = local_root.join(&item.relative_path);
-            crate::reconcile::shortcut::write(&local, &body).await?;
+            write_shortcut(db, batch_gate, local_root, symlinks, op, &body).await?;
         }
 
         Operation::RenameRemote => {
@@ -846,7 +858,7 @@ async fn execute(
                 return Ok(());
             }
             let is_settling = op.attempts < SETTLING_ATTEMPTS;
-            rename_on_disk(db, local_root, &item, &new_rel, is_settling).await?;
+            rename_on_disk(db, local_root, symlinks, &item, &new_rel, is_settling).await?;
             items::rename_subtree(
                 db.connection(),
                 item.mapping_id,
@@ -1121,6 +1133,7 @@ async fn create_dir_local(
     db: &Db,
     batch_gate: &Mutex<()>,
     local_root: &Path,
+    symlinks: SymlinkPolicy,
     op: &PendingOperation,
 ) -> Result<()> {
     once_rename_is_seen(db, local_root, item_of(db, op).await?).await?;
@@ -1129,10 +1142,60 @@ async fn create_dir_local(
     if item.trashed_at.is_some() {
         return Ok(());
     }
-    bring_back(db, local_root, item.mapping_id, &item.relative_path).await?;
-    let local = local_root.join(&item.relative_path);
+    let (mapping_id, path) = (item.mapping_id, &item.relative_path);
+    bring_back(db, local_root, mapping_id, path).await?;
+    links::move_aside(db, mapping_id, local_root, path, symlinks).await?;
+    let local = local_root.join(path);
     tokio::fs::create_dir_all(&local).await.map_err(Error::Io)?;
     items::set_state(db.connection(), item.id, items::ItemState::Synced).await
+}
+
+/// Settle the upload of a file that a link replaced: it is gone. Drive keeps the version it has,
+/// and a row that it has nothing for is dropped. If Drive got the file without telling, the poll
+/// that reports it finds a new one.
+async fn settle_replaced(
+    db: &Db,
+    batch_gate: &Mutex<()>,
+    local_root: &Path,
+    symlinks: SymlinkPolicy,
+    op: &PendingOperation,
+) -> Result<()> {
+    let _settling = batch_gate.lock().await;
+    let item = item_of(db, op).await?;
+    if links::find(local_root, &item.relative_path, symlinks).is_none() {
+        let path = item.relative_path;
+        return Err(Error::Mapping(format!("{path} was just renamed")));
+    }
+    if item.remote_id.is_some() {
+        return Ok(());
+    }
+    let conn = db.connection();
+    if ops::is_queued(conn, item.id, Operation::DeleteRemote).await? {
+        // It needs the row, and the id that this upload may have created the file with.
+        let path = item.relative_path;
+        return Err(Error::Mapping(format!("{path} is to be deleted")));
+    }
+    items::delete(conn, item.id).await
+}
+
+/// Write the shortcut of a native Google Doc where its row is.
+async fn write_shortcut(
+    db: &Db,
+    batch_gate: &Mutex<()>,
+    local_root: &Path,
+    symlinks: SymlinkPolicy,
+    op: &PendingOperation,
+    body: &str,
+) -> Result<()> {
+    let _writing = batch_gate.lock().await;
+    let item = item_of(db, op).await?;
+    if item.trashed_at.is_some() {
+        return Ok(());
+    }
+    let (mapping_id, path) = (item.mapping_id, &item.relative_path);
+    bring_back(db, local_root, mapping_id, path).await?;
+    links::move_aside(db, mapping_id, local_root, path, symlinks).await?;
+    crate::reconcile::shortcut::write(&local_root.join(path), body).await
 }
 
 /// Put the content just received from Drive for the file of `op` where its row is, unless
@@ -1146,6 +1209,7 @@ async fn place(
     db: &Db,
     batch_gate: &Mutex<()>,
     local_root: &Path,
+    symlinks: SymlinkPolicy,
     op: &PendingOperation,
     remote_id: &str,
     version: &Staged,
@@ -1157,6 +1221,7 @@ async fn place(
         if item.trashed_at.is_some() {
             return Ok(());
         }
+        make_way(db, batch_gate, local_root, symlinks, op, &item).await?;
         let local = local_root.join(&item.relative_path);
         let is_gone = is_missing(db, local_root, &item).await?;
         let state = FileState::read(&local);
@@ -1214,6 +1279,28 @@ async fn place(
         "the file of sync_item {} keeps changing",
         op.sync_item_id.0
     )))
+}
+
+/// Have a link that is not followed give its name to `item`, about to be written: what it leads
+/// to is not compared with the version of Drive.
+async fn make_way(
+    db: &Db,
+    batch_gate: &Mutex<()>,
+    local_root: &Path,
+    symlinks: SymlinkPolicy,
+    op: &PendingOperation,
+    item: &items::SyncItem,
+) -> Result<()> {
+    let (mapping_id, path) = (item.mapping_id, &item.relative_path);
+    if links::find(local_root, path, symlinks).is_none() {
+        return Ok(());
+    }
+    let _moving = batch_gate.lock().await;
+    if item_of(db, op).await? != *item {
+        return Ok(());
+    }
+    bring_back(db, local_root, mapping_id, path).await?;
+    links::move_aside(db, mapping_id, local_root, path, symlinks).await
 }
 
 async fn item_of(db: &Db, op: &PendingOperation) -> Result<items::SyncItem> {
@@ -1297,9 +1384,13 @@ async fn is_folder_missing(
 ///
 /// A folder deleted locally comes back for what was moved into it on Drive. What is already
 /// at `new_rel` is kept (see [`moves`]).
+///
+/// A link that is not followed at the path of the item, or above it, is not the item: it stays,
+/// and the item is downloaded where it goes.
 async fn rename_on_disk(
     db: &Db,
     local_root: &Path,
+    symlinks: SymlinkPolicy,
     item: &items::SyncItem,
     new_rel: &str,
     is_settling: bool,
@@ -1308,6 +1399,9 @@ async fn rename_on_disk(
     let new_local = local_root.join(new_rel);
     let conn = db.connection();
 
+    if links::is_below(local_root, new_rel, symlinks) {
+        links::move_aside(db, item.mapping_id, local_root, new_rel, symlinks).await?;
+    }
     let clash = clashes::settle_clashes(
         conn,
         item,
@@ -1329,7 +1423,23 @@ async fn rename_on_disk(
             }
         }
     }
-    let mut renamed = moves::rename(db, item.mapping_id, local_root, &old_local, &new_local).await;
+    if links::find(local_root, &item.relative_path, symlinks).is_some() {
+        let below = format!("{}/", item.relative_path);
+        let is_replaced =
+            |row: &items::SyncItem| row.id == item.id || row.relative_path.starts_with(&below);
+        return links::download_again(db, item.mapping_id, is_replaced).await;
+    }
+    let rename = || {
+        moves::rename(
+            db,
+            item.mapping_id,
+            local_root,
+            &old_local,
+            &new_local,
+            symlinks,
+        )
+    };
+    let mut renamed = rename().await;
     if is_not_found(&renamed) && is_there(&old_local) {
         let was_deleted = bring_back(db, local_root, item.mapping_id, new_rel).await?;
         if is_settling
@@ -1344,7 +1454,7 @@ async fn rename_on_disk(
         if let Some(folder) = new_local.parent() {
             tokio::fs::create_dir_all(folder).await.map_err(Error::Io)?;
         }
-        renamed = moves::rename(db, item.mapping_id, local_root, &old_local, &new_local).await;
+        renamed = rename().await;
     }
     if !is_not_found(&renamed) {
         return renamed;
@@ -2372,6 +2482,7 @@ mod tests {
                 &self.q.db,
                 &self.gate,
                 self.root.path(),
+                SymlinkPolicy::Skip,
                 &op,
                 "a.txt",
                 &version,
@@ -2627,7 +2738,7 @@ mod tests {
         let new = new_folder(&r, "d/more").await;
         tokio::join!(
             async {
-                create_dir_local(&r.q.db, &r.gate, r.root.path(), &new)
+                create_dir_local(&r.q.db, &r.gate, r.root.path(), SymlinkPolicy::Skip, &new)
                     .await
                     .unwrap();
             },
@@ -2659,7 +2770,7 @@ mod tests {
             drop(held);
         };
         let (created, kept, ()) = tokio::join!(
-            create_dir_local(db, &r.gate, root, &new),
+            create_dir_local(db, &r.gate, root, SymlinkPolicy::Skip, &new),
             keep_for_downloads(db, &r.gate, root, &deletion),
             rename
         );
@@ -2728,6 +2839,34 @@ mod tests {
         }
     }
 
+    /// The doc is renamed on Drive to the name of a link while its shortcut waits for the rows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shortcut_is_not_written_through_a_link_when_its_row_changes_meanwhile() {
+        let r = Received::new(None, None).await;
+        let (conn, root) = (r.q.db.connection(), r.root.path());
+        r.q.push("a.gdoc", Operation::WriteShortcut, 1).await;
+        let op = ops::next_due(conn, 1).await.unwrap().unwrap();
+        std::fs::write(root.join("target"), "private").unwrap();
+        std::os::unix::fs::symlink(root.join("target"), root.join("b.gdoc")).unwrap();
+        let rows = r.gate.lock().await;
+        let write = write_shortcut(&r.q.db, &r.gate, root, SymlinkPolicy::Skip, &op, "doc");
+        let rename = async {
+            tokio::task::yield_now().await;
+            items::set_relative_path(conn, op.sync_item_id, "b.gdoc")
+                .await
+                .unwrap();
+            drop(rows);
+        };
+        let (written, ()) = tokio::join!(write, rename);
+        written.unwrap();
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+        assert!(!root.join("b.gdoc").is_symlink());
+        assert_eq!(read("b.gdoc"), "doc");
+        assert_eq!(read("target"), "private");
+        assert!(!root.join("a.gdoc").exists());
+    }
+
     /// Rename `d/a.txt` to `f/b.txt`, both folders being known, with only `on_disk` there.
     async fn rename_with_on_disk(on_disk: &[&str], is_settling: bool) -> (bool, Vec<String>) {
         let q = Queue::new().await;
@@ -2744,7 +2883,15 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let renamed = rename_on_disk(&q.db, root.path(), &item, "f/b.txt", is_settling).await;
+        let renamed = rename_on_disk(
+            &q.db,
+            root.path(),
+            SymlinkPolicy::Skip,
+            &item,
+            "f/b.txt",
+            is_settling,
+        )
+        .await;
         let mut left = Vec::new();
         for folder in std::fs::read_dir(root.path()).unwrap() {
             for file in std::fs::read_dir(folder.unwrap().path()).unwrap() {
@@ -2779,6 +2926,95 @@ mod tests {
         }
     }
 
+    /// `d` was synced with `d/b.txt`, then moved out and linked. What the link leads to is not
+    /// in the way of a file that comes from elsewhere.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_is_not_moved_through_a_link() {
+        for name in ["a.txt", "b.txt"] {
+            let q = Queue::new().await;
+            for path in ["d/", "d/b.txt", "a.txt"] {
+                q.push(path, Operation::Upload, 1).await;
+            }
+            let (root, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (root, outside) = (root.path(), outside.path());
+            std::fs::write(outside.join("b.txt"), "private").unwrap();
+            std::fs::write(root.join("a.txt"), "mine").unwrap();
+            std::os::unix::fs::symlink(outside, root.join("d")).unwrap();
+            let conn = q.db.connection();
+            let row = async |path| items::get_by_relative_path(conn, q.mapping_id, path).await;
+            let synced = row("d/b.txt").await.unwrap().unwrap().id;
+            items::update_fingerprint(conn, synced, Some(7), Some("synced"), 1)
+                .await
+                .unwrap();
+            let item = row("a.txt").await.unwrap().unwrap();
+            let new_rel = format!("d/{name}");
+            rename_on_disk(&q.db, root, SymlinkPolicy::Skip, &item, &new_rel, true)
+                .await
+                .unwrap();
+            assert!(!root.join("d").is_symlink());
+            let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+            assert_eq!(read(&root.join(new_rel)), "mine");
+            assert_eq!(std::fs::read_dir(root.join("d")).unwrap().count(), 1);
+            assert_eq!(read(&outside.join("b.txt")), "private");
+            assert_eq!(std::fs::read_dir(outside).unwrap().count(), 1);
+        }
+    }
+
+    /// A link took the place of `d/a.txt`, renamed on Drive, or of `to/a.txt`, whose folder gets the
+    /// content of `d`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_is_neither_renamed_nor_replaced_as_the_item_it_replaced() {
+        for (link, renamed, new_rel, expected) in [
+            ("d/a.txt", "d/a.txt", "b.txt", "d/a.txt"),
+            ("to/a.txt", "d", "to", "to/a.conflict"),
+        ] {
+            let q = Queue::new().await;
+            let conn = q.db.connection();
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            for path in ["d", "to"] {
+                q.push(&format!("{path}/"), Operation::Upload, 1).await;
+                std::fs::create_dir(root.join(path)).unwrap();
+                let file = format!("{path}/a.txt");
+                q.push(&file, Operation::Upload, 1).await;
+                std::fs::write(root.join(&file), path).unwrap();
+                let row = items::get_by_relative_path(conn, q.mapping_id, &file).await;
+                let id = row.unwrap().unwrap().id;
+                items::update_fingerprint(conn, id, Some(1), Some(&md5_of(path)), 1)
+                    .await
+                    .unwrap();
+            }
+            let at = root.join(link);
+            std::fs::remove_file(&at).unwrap();
+            std::os::unix::fs::symlink("gone", &at).unwrap();
+            let item = items::get_by_relative_path(conn, q.mapping_id, renamed).await;
+            let item = item.unwrap().unwrap();
+            rename_on_disk(&q.db, root, SymlinkPolicy::Skip, &item, new_rel, true)
+                .await
+                .unwrap();
+
+            let mut links = Vec::new();
+            for folder in ["", "d", "to"] {
+                for entry in std::fs::read_dir(root.join(folder))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    if entry.path().is_symlink() {
+                        let path = entry.path();
+                        let path = path.strip_prefix(root).unwrap().to_str().unwrap();
+                        links.push(path.split("-20").next().unwrap().to_owned());
+                    }
+                }
+            }
+            assert_eq!(links, [expected]);
+            let queued = ops::all(conn).await.unwrap();
+            assert!(queued.iter().all(|op| op.op != Operation::RenameRemote));
+        }
+    }
+
     /// The local file is known, or the daemon has not seen it yet.
     #[tokio::test]
     async fn a_file_that_cannot_be_downloaded_does_not_hold_its_folder() {
@@ -2803,7 +3039,7 @@ mod tests {
 
             let folder = items::get_by_relative_path(conn, q.mapping_id, "d").await;
             let folder = folder.unwrap().unwrap();
-            rename_on_disk(&q.db, root, &folder, "e", true)
+            rename_on_disk(&q.db, root, SymlinkPolicy::Skip, &folder, "e", true)
                 .await
                 .unwrap();
             items::rename_subtree(conn, q.mapping_id, "d", "e")

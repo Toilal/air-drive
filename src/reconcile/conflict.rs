@@ -93,7 +93,7 @@ pub async fn open_conflict(
     unix_now: i64,
 ) -> Result<PathBuf> {
     let conflict_local = free_conflict_path(canonical_local, unix_now);
-    if canonical_local.exists() {
+    if is_there(canonical_local) {
         std::fs::rename(canonical_local, &conflict_local).map_err(|e| {
             Error::Mapping(format!(
                 "rename {} → {}: {e}",

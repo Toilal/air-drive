@@ -313,7 +313,9 @@ async fn ensure_local_files(
     let conn = db.connection();
     let root = local_root.display();
     let ignored = &cfg.watch.ignore_patterns;
-    let missing = reconcile::missing_files(db, mapping_row.id, local_root, ignored).await?;
+    let missing =
+        reconcile::missing_files(db, mapping_row.id, local_root, ignored, cfg.watch.symlinks)
+            .await?;
     if missing.is_empty() {
         return Ok(true);
     }

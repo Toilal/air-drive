@@ -21,7 +21,7 @@ use crate::config::SymlinkPolicy;
 use crate::daemon::in_flight::InFlightOps;
 use crate::drive::changes::{FileSnapshot, FolderRef, RemoteBatch, RemoteChange};
 use crate::error::{Error, Result};
-use crate::reconcile::{conflict, shortcut};
+use crate::reconcile::{conflict, links, shortcut};
 use crate::state::Db;
 use crate::state::cursor;
 use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem, SyncItem};
@@ -42,6 +42,10 @@ pub async fn apply_local(
 ) -> Result<()> {
     match event {
         WatchEvent::Created(p) | WatchEvent::Modified(p) => {
+            if links::find(local_root, &strip_root(&p, local_root)?, symlinks).is_some() {
+                // The watcher also reports what changes in the folder a link leads to.
+                return Ok(());
+            }
             if p.is_dir() {
                 let rel = strip_root(&p, local_root)?;
                 enqueue_local_dir(db, mapping_id, &rel).await?;
@@ -70,6 +74,9 @@ pub async fn apply_local(
 
         WatchEvent::Deleted(p) => {
             let rel = strip_root(&p, local_root)?;
+            if links::is_below(local_root, &rel, symlinks) {
+                return Ok(());
+            }
             let item = items::get_by_relative_path(db.connection(), mapping_id, &rel).await?;
             // A move out of the tree is reported about a second late: the path may
             // hold a new item by now, whose own event the debouncer may have merged
@@ -102,7 +109,9 @@ pub async fn apply_local(
                     // a folder above it: its rows are not settled yet.
                     return Ok(());
                 }
-                if item.is_import_pending() {
+                if item.is_import_pending()
+                    || ops::is_queued(db.connection(), item.id, Operation::WriteShortcut).await?
+                {
                     // What was removed is something else, which was at this path before.
                     return Ok(());
                 }
@@ -135,6 +144,17 @@ pub async fn apply_local(
         WatchEvent::Renamed { from, to } => {
             let from_rel = strip_root(&from, local_root)?;
             let to_rel = strip_root(&to, local_root)?;
+            let event = match (
+                links::is_below(local_root, &from_rel, symlinks),
+                links::is_below(local_root, &to_rel, symlinks),
+            ) {
+                (false, false) => None,
+                (true, _) => Some(WatchEvent::Created(to.clone())),
+                (false, true) => Some(WatchEvent::Deleted(from.clone())),
+            };
+            if let Some(event) = event {
+                return Box::pin(apply_local(event, db, mapping_id, local_root, symlinks)).await;
+            }
             let item = items::get_by_relative_path(db.connection(), mapping_id, &from_rel).await?;
             match item {
                 Some(item)
@@ -150,7 +170,9 @@ pub async fn apply_local(
                             local_root,
                             symlinks,
                         );
-                        if found.is_some_and(|found| same_kind(item.kind, found)) {
+                        if found.is_some_and(|found| same_kind(item.kind, found))
+                            && !links::is_below(local_root, &item.relative_path, symlinks)
+                        {
                             ops::cancel_remote_delete(conn, &item).await?;
                         }
                     }
@@ -422,7 +444,7 @@ async fn waits_for_its_path(
         return Ok(true);
     };
     Ok(row.remote_id.is_some()
-        && (row.trashed_at.is_some() && !exists(&local_root.join(&path))
+        && (row.trashed_at.is_some() && !is_created_again(db, local_root, &row).await?
             || ops::is_queued(conn, row.id, Operation::DeleteLocal).await?
             || ops::is_queued(conn, row.id, Operation::RenameLocal).await?))
 }
@@ -462,7 +484,7 @@ pub async fn apply_remote(
         if let Some(item) = items::get_by_remote_id(db.connection(), &change.file_id).await? {
             if item.trashed_at.is_none() {
                 enqueue_local_delete(db, item.id, false).await?;
-            } else if !exists(&local_root.join(&item.relative_path)) {
+            } else if !is_created_again(db, local_root, &item).await? {
                 // The local copy went when the file was trashed. A file recreated
                 // there since keeps the row, on which it is uploaded.
                 items::delete(db.connection(), item.id).await?;
@@ -703,8 +725,11 @@ pub async fn apply_remote(
             //     through to the Download so the remote keeps the canonical name
             //     (Q2: remote keeps canonical).
             //   - otherwise → local untouched, a pure remote update → Download.
+            // What a symlink leads to is only looked at by the Download, which knows whether
+            // links are followed.
             let canonical_local = local_root.join(&item.relative_path);
             if canonical_local.is_file()
+                && !links::is_linked(local_root, &item.relative_path)
                 && let Some(last_synced_md5) = item.md5.as_deref()
             {
                 match crate::reconcile::fingerprint::compute_local(&canonical_local).await {
@@ -864,7 +889,7 @@ async fn release_tombstoned_path(
 ) -> Result<()> {
     if let Some(item) = items::get_by_relative_path(db.connection(), mapping_id, rel).await?
         && item.trashed_at.is_some()
-        && !exists(&local_root.join(rel))
+        && !is_created_again(db, local_root, &item).await?
     {
         items::delete(db.connection(), item.id).await?;
     }
@@ -907,6 +932,15 @@ async fn revive_tombstone(
         _ => ItemState::PendingLocal,
     };
     items::revive(conn, item.id, state).await
+}
+
+/// Whether a file that is to be uploaded was created where the one of a tombstone was. A symlink
+/// is one only when it is followed: its upload is then queued.
+async fn is_created_again(db: &Db, local_root: &Path, tombstone: &SyncItem) -> Result<bool> {
+    let path = &tombstone.relative_path;
+    Ok(exists(&local_root.join(path))
+        && (!links::is_linked(local_root, path)
+            || ops::is_queued(db.connection(), tombstone.id, Operation::Upload).await?))
 }
 
 /// Whether something is at `path`, a dangling symlink included.
@@ -1142,6 +1176,79 @@ mod tests {
         .await;
         let counts = ops::count_by_op(db.connection()).await.unwrap();
         assert_eq!(counts.get(&Operation::DeleteRemote), Some(&1));
+    }
+
+    /// The daemon was stopped when the links took the place of `a.txt`, `doc.gdoc` and `d`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_event_about_a_link_or_what_it_leads_to_is_not_about_the_item_it_replaced() {
+        use std::os::unix::fs::symlink;
+        let (tmp, db, mapping_id) = setup().await;
+        let conn = db.connection();
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("private.txt"), "private").unwrap();
+        for path in ["a.txt", "d/b.txt", "d/private.txt"] {
+            insert_synced(&db, mapping_id, path, ItemKind::File).await;
+        }
+        insert_synced(&db, mapping_id, "d", ItemKind::Dir).await;
+        let doc = insert_synced(&db, mapping_id, "doc.gdoc", ItemKind::File).await;
+        items::set_state(conn, doc, ItemState::Skipped)
+            .await
+            .unwrap();
+        for link in ["a.txt", "doc.gdoc", "d"] {
+            symlink(&outside, root.join(link)).unwrap();
+        }
+        // The pattern is about files: it leaves the folder of that name synced.
+        let ignored = ["d".to_owned()];
+        crate::reconcile::startup_local_scan(&db, mapping_id, &root, &ignored, SymlinkPolicy::Skip)
+            .await
+            .unwrap();
+        let queued = ops::all(conn).await.unwrap();
+        assert_eq!(queued.len(), 5, "{queued:?}");
+
+        let (below, aside) = (root.join("d/b.txt"), root.join("aside.txt"));
+        std::fs::write(&aside, "mine").unwrap();
+        let through = root.join("d/private.txt");
+        for event in [
+            WatchEvent::Modified(through.clone()),
+            WatchEvent::Created(root.join("d/new.txt")),
+            WatchEvent::Deleted(below.clone()),
+            WatchEvent::Deleted(through),
+        ] {
+            local_event(event, &db, mapping_id, &root).await;
+        }
+        for link in ["a.txt", "doc.gdoc", "d"] {
+            std::fs::remove_file(root.join(link)).unwrap();
+            local_event(WatchEvent::Deleted(root.join(link)), &db, mapping_id, &root).await;
+        }
+        symlink(&outside, root.join("d")).unwrap();
+        insert_synced(&db, mapping_id, "d/synced.txt", ItemKind::File).await;
+        let event = WatchEvent::Deleted(root.join("d/synced.txt"));
+        local_event(event, &db, mapping_id, &root).await;
+        assert_eq!(ops::all(conn).await.unwrap(), queued);
+
+        let (from, to) = (below, aside);
+        local_event(WatchEvent::Renamed { from, to }, &db, mapping_id, &root).await;
+        let row = async |path| {
+            items::get_by_relative_path(conn, mapping_id, path)
+                .await
+                .unwrap()
+        };
+        assert!(row("d/b.txt").await.is_some());
+        let created = row("aside.txt").await.unwrap();
+        assert_eq!(created.remote_id, None);
+        assert!(
+            ops::is_queued(conn, created.id, Operation::Upload)
+                .await
+                .unwrap()
+        );
+        let (from, to) = (root.join("aside.txt"), root.join("d/aside.txt"));
+        std::fs::remove_file(&from).unwrap();
+        local_event(WatchEvent::Renamed { from, to }, &db, mapping_id, &root).await;
+        assert!(row("d/aside.txt").await.is_none());
+        assert!(row("aside.txt").await.is_none());
     }
 
     /// The debouncer may merge the creation into the late deletion, so the file
@@ -1722,6 +1829,159 @@ mod tests {
             .unwrap();
             let row = items::get_by_id(conn, id).await.unwrap().unwrap();
             assert_eq!((row.state, row.trashed_at), (expected, None));
+        }
+    }
+
+    /// They were deleted, then replaced by links, before the folder is renamed: `b.txt` has a
+    /// namesake where the link of its folder leads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rename_keeps_the_deletion_of_what_a_link_replaced_since() {
+        let (tmp, db, mapping_id) = setup().await;
+        let conn = db.connection();
+        for path in ["d", "d/sub"] {
+            insert_synced(&db, mapping_id, path, ItemKind::Dir).await;
+        }
+        let mut deleted = Vec::new();
+        for path in ["d/a.txt", "d/sub/b.txt"] {
+            let id = insert_synced(&db, mapping_id, path, ItemKind::File).await;
+            ops::enqueue(conn, id, Operation::DeleteRemote, None, 1)
+                .await
+                .unwrap();
+            deleted.push(id);
+        }
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        std::fs::create_dir_all(root.join("e")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("b.txt"), "x").unwrap();
+        for link in ["e/a.txt", "e/sub"] {
+            std::os::unix::fs::symlink(&outside, root.join(link)).unwrap();
+        }
+        let (from, to) = (root.join("d"), root.join("e"));
+        local_event(WatchEvent::Renamed { from, to }, &db, mapping_id, &root).await;
+        for id in deleted {
+            let is_queued = ops::is_queued(conn, id, Operation::DeleteRemote).await;
+            assert!(is_queued.unwrap(), "{id:?}");
+        }
+    }
+
+    /// `d` holds links that replaced a file and a folder. The start-up scan misses all of it, as
+    /// it is renamed to `e` meanwhile.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn links_in_a_folder_renamed_during_the_start_up_scan_delete_nothing() {
+        use crate::reconcile::{compare_renamed, startup_local_scan};
+        let (tmp, db, mapping_id) = setup().await;
+        let conn = db.connection();
+        for path in ["d", "d/sub"] {
+            insert_synced(&db, mapping_id, path, ItemKind::Dir).await;
+        }
+        let mut files = Vec::new();
+        for path in ["d/a.txt", "d/sub/b.txt", "d/sub/c.txt"] {
+            files.push(insert_synced(&db, mapping_id, path, ItemKind::File).await);
+        }
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(outside.join(name), "x").unwrap();
+        }
+        startup_local_scan(&db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+            .await
+            .unwrap();
+        let (from, to) = (root.join("d"), root.join("e"));
+        std::fs::create_dir(&to).unwrap();
+        std::os::unix::fs::symlink(outside.join("a.txt"), to.join("a.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, to.join("sub")).unwrap();
+        let renamed = [to.clone()].into();
+        local_event(WatchEvent::Renamed { from, to }, &db, mapping_id, &root).await;
+        compare_renamed(&renamed, &db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+            .await
+            .unwrap();
+        for file in files {
+            for (op, expected) in [
+                (Operation::DeleteRemote, false),
+                (Operation::Download, true),
+            ] {
+                let is_queued = ops::is_queued(conn, file, op).await.unwrap();
+                assert_eq!(is_queued, expected, "{op:?} of {file:?}");
+            }
+        }
+    }
+
+    /// The links are found by the start-up scan, or only by what follows it, as when they come
+    /// with a renamed folder. What was moved from there is followed all the same.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_is_no_deletion_for_what_is_compared_after_the_start_up_scan_either() {
+        use crate::reconcile::{compare_renamed, startup_local_scan};
+        for is_scanned in [true, false] {
+            let (tmp, db, mapping_id) = setup().await;
+            let conn = db.connection();
+            let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+            std::fs::create_dir_all(root.join("moved")).unwrap();
+            std::fs::create_dir(&outside).unwrap();
+            let content = "x";
+            std::fs::write(root.join("moved/a.txt"), content).unwrap();
+            std::fs::write(outside.join("gone.txt"), content).unwrap();
+            for path in ["d", "linked"] {
+                insert_synced(&db, mapping_id, path, ItemKind::Dir).await;
+                std::os::unix::fs::symlink(&outside, root.join(path)).unwrap();
+            }
+            let (size, md5) =
+                crate::reconcile::fingerprint::compute_local(&outside.join("gone.txt"))
+                    .await
+                    .unwrap();
+            for path in ["d/a.txt", "linked/b.txt", "linked/gone.txt"] {
+                let id = insert_synced(&db, mapping_id, path, ItemKind::File).await;
+                items::update_fingerprint(conn, id, Some(size), Some(&md5), 1)
+                    .await
+                    .unwrap();
+            }
+            let row = async |path| {
+                let row = items::get_by_relative_path(conn, mapping_id, path).await;
+                row.unwrap().unwrap()
+            };
+            let gone = row("linked/gone.txt").await.id;
+            ops::enqueue(conn, gone, Operation::DeleteRemote, None, 1)
+                .await
+                .unwrap();
+            if is_scanned {
+                startup_local_scan(&db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+                    .await
+                    .unwrap();
+            }
+            let (from, to) = (root.join("d"), root.join("moved"));
+            local_event(WatchEvent::Renamed { from, to }, &db, mapping_id, &root).await;
+            for renamed in [vec!["linked/gone.txt"], vec!["linked/b.txt", "moved"]] {
+                let renamed = renamed.into_iter().map(|path| root.join(path)).collect();
+                compare_renamed(&renamed, &db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+                    .await
+                    .unwrap();
+            }
+
+            row("moved/a.txt").await;
+            // The scan took what was moved for new: Drive has nothing for the rows it made.
+            let mut deleted = Vec::new();
+            for op in ops::all(conn).await.unwrap() {
+                let item = items::get_by_id(conn, op.sync_item_id).await.unwrap();
+                if op.op == Operation::DeleteRemote && item.unwrap().remote_id.is_some() {
+                    deleted.push(op.sync_item_id);
+                }
+            }
+            assert_eq!(deleted, [gone]);
+
+            let renamed = [root.join("linked")].into();
+            compare_renamed(&renamed, &db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+                .await
+                .unwrap();
+            let kept = row("linked/b.txt").await;
+            assert_eq!(kept.state, ItemState::PendingLocal);
+            assert!(
+                ops::is_queued(conn, kept.id, Operation::Download)
+                    .await
+                    .unwrap()
+            );
         }
     }
 

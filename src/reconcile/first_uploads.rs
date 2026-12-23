@@ -12,11 +12,12 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
+use crate::config::SymlinkPolicy;
 use crate::drive::http::DriveHttp;
 use crate::drive::metadata;
 use crate::engine::{RemoteFile, SyncEngine};
 use crate::error::{Error, Result};
-use crate::reconcile::{continuous, fingerprint, record_synced_item, split_parent};
+use crate::reconcile::{continuous, fingerprint, links, record_synced_item, split_parent};
 use crate::state::Db;
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Creation, UploadPayload};
@@ -43,6 +44,7 @@ pub(super) struct FirstUploads<'a> {
     pub db: &'a Db,
     pub mapping_id: MappingId,
     pub local_root: &'a Path,
+    pub symlinks: SymlinkPolicy,
     /// The ids of the folders of Drive when it was listed, by path. That of the synced folder
     /// is at `""`.
     pub folders: &'a HashMap<String, String>,
@@ -67,6 +69,11 @@ impl FirstUploads<'_> {
             while under_way.len() < AT_A_TIME
                 && let Some(path) = waiting.next()
             {
+                if links::find(self.local_root, &path, self.symlinks).is_some() {
+                    tracing::info!(relative_path = %path, "replaced by a link, not uploaded");
+                    done += 1;
+                    continue;
+                }
                 let (parent, _) = split_parent(&path);
                 let Some(parent_id) = self.folder_in_place(parent, &mut looked_up).await? else {
                     tracing::info!(relative_path = %path, "its folder has left its place on Drive, queued");
@@ -198,7 +205,9 @@ impl FirstUploads<'_> {
     /// Queue the upload of the file at `path`, if it is still there. `sent` is what Drive may
     /// have got.
     async fn queue(&self, path: &str, sent: Option<Sent>) -> Result<()> {
-        if !self.local_root.join(path).is_file() {
+        if !self.local_root.join(path).is_file()
+            || links::find(self.local_root, path, self.symlinks).is_some()
+        {
             return Ok(());
         }
         let payload = sent.map(|Sent { id, md5 }| {
@@ -396,6 +405,11 @@ mod tests {
                 std::fs::create_dir_all(local.parent().unwrap()).unwrap();
                 std::fs::write(local, "content").unwrap();
             }
+            self.upload(names.iter().map(|name| (*name).to_owned()).collect())
+                .await
+        }
+
+        async fn upload(&self, paths: Vec<String>) -> Result<()> {
             let folders = [
                 ("", "folder"),
                 ("d", "d"),
@@ -417,10 +431,10 @@ mod tests {
                 db: &self.db,
                 mapping_id: self.mapping_id,
                 local_root: self.dir.path(),
+                symlinks: SymlinkPolicy::Skip,
                 folders: &HashMap::from(folders),
             };
-            let paths = names.iter().map(|name| (*name).to_owned());
-            uploads.run(paths.collect()).await
+            uploads.run(paths).await
         }
 
         /// The paths queued for upload, each with the id it may have been created with.
@@ -504,6 +518,25 @@ mod tests {
         assert_eq!(paths, ["refused.txt", "unavailable.txt"]);
         assert!(f.row("a.txt").await.unwrap().remote_id.is_some());
         assert!(f.row("gone.txt").await.is_none());
+    }
+
+    /// The links took the place of a file and of a folder once the files were listed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_link_leads_to_is_not_uploaded() {
+        let f = Fixture::new(200, |_| Ok(Some("sent"))).await;
+        let outside = tempfile::tempdir().unwrap();
+        for (link, target) in [("a.txt", "private.txt"), ("gone", "")] {
+            std::fs::write(outside.path().join("private.txt"), "private").unwrap();
+            let target = outside.path().join(target);
+            std::os::unix::fs::symlink(target, f.dir.path().join(link)).unwrap();
+        }
+        let paths = ["a.txt", "gone/private.txt"].map(str::to_owned).to_vec();
+        f.upload(paths).await.unwrap();
+        assert!(f.queued().await.is_empty());
+        for path in ["a.txt", "gone/private.txt"] {
+            assert!(f.row(path).await.is_none(), "{path}");
+        }
     }
 
     #[tokio::test]

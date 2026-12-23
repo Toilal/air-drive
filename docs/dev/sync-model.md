@@ -28,7 +28,9 @@ watcher filter and the `reconcile` tree walkers. Under `skip` (default) a
 symlink is ignored; under `follow` it is resolved to its target (a file or
 directory), with two guards: a link whose target resolves **outside** the
 watched root is skipped, and directory-symlink cycles are broken by tracking
-visited canonical paths. See [configuration](../user/configuration.md#symlinks).
+visited canonical paths. See [configuration](../user/configuration.md#symlinks). What
+becomes of the items of Drive at the path of a link that is not followed is told in
+[Links in the place of synced items](#links-in-the-place-of-synced-items).
 
 When a **new directory** is created, a file dropped into it can land before
 `notify` registers the recursive watch on the new subdir, so the file's own
@@ -547,7 +549,12 @@ their files for deleted. The pass:
    one stays ignored. One that an interrupted pass had synced is still the same Drive file,
    which is renamed with it. A Drive file at the path of a local folder stays on Drive only, with a
    warning in the log.
-3. Writes a local shortcut + `skipped` row for each native Google Doc.
+   A [link that is not followed](#links-in-the-place-of-synced-items) at the path of a
+   folder of Drive is set aside too, and so is one above it.
+   A [link that is not followed](#links-in-the-place-of-synced-items) at the path of a
+   folder of Drive is set aside too, and so is one above it.
+3. Writes a local shortcut + `skipped` row for each native Google Doc. When a link is at its
+   path, only the row is recorded, and the start-up scan queues the writing (`write_shortcut`).
 4. Classifies every leaf as `local-only`, `remote-only`, or `both`, dropping any
    whose **name** matches a `[watch].ignore_patterns` glob — the same filter the
    continuous watcher applies, so a pattern means the same thing during bootstrap
@@ -673,6 +680,44 @@ applied to disk whose `sync_item` fingerprint isn't persisted yet (the change
 feed can hand the same entry back before the `Download` op records the new md5),
 so it is treated as a no-op rather than a spurious conflict.
 
+## Links in the place of synced items
+
+A symlink that is not followed (`links::find`: any link with `symlinks = "skip"`, one that is
+dangling or leads out of the synced folder with `follow`) can be at the path of an item of
+Drive, or of a folder above it. What it leads to is not that item: it is not compared with
+the version of Drive, and nothing is read, written or deleted through the link.
+
+- **Something of Drive is to be put there**: the link is renamed as the local version of a
+  [conflict](#conflicts) first (`links::move_aside`), and is not uploaded. This holds for
+  `download`, `create_dir_local`, `write_shortcut`, and for the destination of a
+  `rename_local`, whose folder is created again when a link has replaced it.
+- **The start-up scan** queues no deletion for a row that has such a link at its path or above.
+  What the row stands for is not on disk any more, so it is written again
+  (`links::download_again`): its `download`, `create_dir_local` or `write_shortcut` is queued,
+  and the row set back to `pending_local`, which is that of an item still to be written. The
+  link can then be removed, or renamed, without it being a deletion. The same is done for what
+  was synced in a folder when the link in its place is set aside. Left out: an item in the
+  trash of Drive, one whose deletion, or that of a folder above it, is queued on either side,
+  and a file with an ignored name. A row that is not linked to a file of Drive is dropped: if
+  an `upload` without an answer created one, the poll that reports it finds a new file. The
+  type of a Google Doc is told by the extension of its shortcut.
+  The comparison of what was [renamed during the scan](#startup-catch-up) does the same, and
+  leaves out a path below such a link. It first cancels the deletions queued for what a
+  link replaced there: the scan may have queued them as it missed the link. A file really
+  deleted before then comes back. Once the daemon runs, a rename leaves such a deletion queued.
+- **An event of the watcher** below the link is about what the link leads to, and is dropped. A
+  move from there is a creation, and a move to there a deletion.
+- **An `upload`** queued before the link took the place of the file sends nothing, and neither
+  do the uploads of the first sync. That of a new file drops its row,
+  unless its `delete_remote` is queued, which is then left to run.
+- **A `delete_local`** leaves the link, and settles the rows.
+- **A `rename_local`** of an item that has a link at its path or above leaves the link: only the
+  rows move, and the item is downloaded at its new path.
+
+While the daemon runs, a link that comes after the deletion of an item changes nothing to that
+deletion, which is sent to Drive like any other. One that replaces a file at once (`ln -sf`) is no
+deletion: the row stays `synced`, up to the next version of the file or the next start.
+
 ## Failure handling and back-off
 
 What happens to an operation that fails depends on what the failure is about:
@@ -765,7 +810,8 @@ else the folder holds: a stray file at the mount point tells nothing.
 
 A file whose creation on Drive was under way is looked for too, since the scan would delete it
 there. Not looked for: a file whose deletion, or that of a folder above it, is queued on
-either side, one from Drive that was never written here, and one with an ignored name. Folders
+either side, one from Drive that was never written here, one with an ignored name, and one
+below a symlink that is not followed, in the place of its folder. Folders
 and native Google Docs are not either, as the start-up scan keeps their rows when they are
 deleted while the daemon is stopped. The local version of a file in [conflict](#conflicts),
 set aside, stands for that file, and so does what is at the path of a rename queued by a
@@ -815,7 +861,8 @@ both sides:
   just before they [replace](#from-events-to-operations) or
   [delete](#a-new-version-on-drive-of-what-is-deleted-locally) it. A missing file whose
   `download` is queued is not taken for deleted: it is about to be written, and the local
-  version may have been set aside for a [conflict](#conflicts). The scan looks for missing
+  version may have been set aside for a [conflict](#conflicts). Nor is one that has
+  [a link in its place](#links-in-the-place-of-synced-items). The scan looks for missing
   files only: a folder deleted while the daemon was stopped, or during the initial
   reconciliation, stays on Drive, empty.
   The watcher is live before the scan starts. What changes meanwhile is applied from its events

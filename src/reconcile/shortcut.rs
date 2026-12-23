@@ -35,21 +35,36 @@ pub fn is_native(mime: &str) -> bool {
     mime.starts_with(NATIVE_PREFIX) && mime != FOLDER_MIME
 }
 
+/// The native types that have an extension of their own.
+const EXTENSIONS: [(&str, &str); 9] = [
+    ("application/vnd.google-apps.document", "gdoc"),
+    ("application/vnd.google-apps.spreadsheet", "gsheet"),
+    ("application/vnd.google-apps.presentation", "gslides"),
+    ("application/vnd.google-apps.drawing", "gdraw"),
+    ("application/vnd.google-apps.form", "gform"),
+    ("application/vnd.google-apps.script", "gscript"),
+    ("application/vnd.google-apps.site", "gsite"),
+    ("application/vnd.google-apps.jam", "gjam"),
+    ("application/vnd.google-apps.map", "gmap"),
+];
+
 /// File extension (without the leading dot) for a native doc's shortcut. Unknown
 /// native types fall back to the generic `glink`.
 pub fn extension(mime: &str) -> &'static str {
-    match mime {
-        "application/vnd.google-apps.document" => "gdoc",
-        "application/vnd.google-apps.spreadsheet" => "gsheet",
-        "application/vnd.google-apps.presentation" => "gslides",
-        "application/vnd.google-apps.drawing" => "gdraw",
-        "application/vnd.google-apps.form" => "gform",
-        "application/vnd.google-apps.script" => "gscript",
-        "application/vnd.google-apps.site" => "gsite",
-        "application/vnd.google-apps.jam" => "gjam",
-        "application/vnd.google-apps.map" => "gmap",
-        _ => "glink",
+    let known = EXTENSIONS.iter().find(|(known, _)| *known == mime);
+    known.map_or("glink", |(_, extension)| extension)
+}
+
+/// The mime type of the doc whose shortcut is at `path`, by its extension. A `glink` does not
+/// tell which one it is: [`web_url`] opens any with the unknown one. `None` when it is not the
+/// name of a shortcut.
+pub fn mime_of(path: &str) -> Option<&'static str> {
+    let (_, extension) = path.rsplit_once('.')?;
+    if extension == "glink" {
+        return Some("application/vnd.google-apps.unknown");
     }
+    let known = EXTENSIONS.iter().find(|(_, known)| *known == extension);
+    known.map(|(mime, _)| *mime)
 }
 
 /// Browser URL that opens the doc. Drive's web app uses a stable per-type path, so we
@@ -157,6 +172,19 @@ mod tests {
             "gslides"
         );
         assert_eq!(extension("application/vnd.google-apps.whatever"), "glink");
+    }
+
+    #[test]
+    fn the_type_of_a_doc_is_told_by_the_name_of_its_shortcut() {
+        for (known, _) in EXTENSIONS {
+            let path = format!("d.gsheet/a.{}", extension(known));
+            assert_eq!(mime_of(&path), Some(known));
+        }
+        let unknown = mime_of("a.glink").unwrap();
+        assert_eq!((extension(unknown), is_native(unknown)), ("glink", true));
+        for path in ["a.txt", "gdoc", "d.gdoc/a.txt"] {
+            assert_eq!(mime_of(path), None, "{path}");
+        }
     }
 
     #[test]

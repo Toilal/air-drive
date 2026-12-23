@@ -13,9 +13,10 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use crate::config::SymlinkPolicy;
 use crate::engine::staging::{FileState, is_there};
 use crate::error::{Error, Result};
-use crate::reconcile::{conflict, fingerprint};
+use crate::reconcile::{conflict, fingerprint, links};
 use crate::state::items::{self, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
@@ -28,9 +29,10 @@ pub(super) async fn rename(
     local_root: &Path,
     from: &Path,
     to: &Path,
+    symlinks: SymlinkPolicy,
 ) -> Result<()> {
     if from != to && is_there(from) && is_there(to) {
-        make_way(db, mapping_id, local_root, from, to).await?;
+        make_way(db, mapping_id, local_root, from, to, symlinks).await?;
     }
     match tokio::fs::rename(from, to).await {
         // The destination holds something: a local folder of the same name, or a child
@@ -41,7 +43,7 @@ pub(super) async fn rename(
                 ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists
             ) =>
         {
-            let merged = Box::pin(merge(db, mapping_id, local_root, from, to)).await;
+            let merged = Box::pin(merge(db, mapping_id, local_root, from, to, symlinks)).await;
             // `NotFound` would tell the caller that `from` itself is gone.
             merged.map_err(|e| Error::Mapping(format!("{} is not merged yet: {e}", from.display())))
         }
@@ -56,30 +58,43 @@ async fn merge(
     local_root: &Path,
     from: &Path,
     to: &Path,
+    symlinks: SymlinkPolicy,
 ) -> Result<()> {
     let mut entries = tokio::fs::read_dir(from).await?;
     while let Some(entry) = entries.next_entry().await? {
         let (from, to) = (entry.path(), to.join(entry.file_name()));
-        if entry.file_type().await?.is_dir() && to.is_dir() {
-            Box::pin(merge(db, mapping_id, local_root, &from, &to)).await?;
+        let is_merged = entry.file_type().await?.is_dir()
+            && to.is_dir()
+            && !is_link(local_root, &to, symlinks)?;
+        if is_merged {
+            Box::pin(merge(db, mapping_id, local_root, &from, &to, symlinks)).await?;
         } else {
-            Box::pin(rename(db, mapping_id, local_root, &from, &to)).await?;
+            Box::pin(rename(db, mapping_id, local_root, &from, &to, symlinks)).await?;
         }
     }
     Ok(tokio::fs::remove_dir(from).await?)
 }
 
 /// Keep the local file at `to`, about to be replaced by the one at `from`. A folder on either
-/// side is left: it is merged, or cannot be replaced.
+/// side is left: it is merged, or cannot be replaced. A link that is not followed is always set
+/// aside.
 async fn make_way(
     db: &Db,
     mapping_id: MappingId,
     local_root: &Path,
     from: &Path,
     to: &Path,
+    symlinks: SymlinkPolicy,
 ) -> Result<()> {
-    if is_folder(from).await? || is_folder(to).await? {
+    if is_folder(to).await? || (is_folder(from).await? && !is_link(local_root, to, symlinks)?) {
         return Ok(());
+    }
+    if is_link(local_root, to, symlinks)? {
+        let path = conflict::strip_root(to, local_root)?;
+        let below = format!("{path}/");
+        let is_replaced =
+            |item: &SyncItem| item.relative_path == path || item.relative_path.starts_with(&below);
+        links::download_again(db, mapping_id, is_replaced).await?;
     }
     let moved = row_at(db, mapping_id, local_root, from).await?;
     // A name that changes its case only, where the case does not tell two files apart.
@@ -101,6 +116,12 @@ async fn make_way(
     }
     conflict::move_aside(db, mapping_id, local_root, to, keeper).await?;
     Ok(())
+}
+
+/// Whether a link that is not followed is at `path`.
+fn is_link(local_root: &Path, path: &Path, symlinks: SymlinkPolicy) -> Result<bool> {
+    let path = conflict::strip_root(path, local_root)?;
+    Ok(links::find(local_root, &path, symlinks).is_some())
 }
 
 async fn is_folder(path: &Path) -> Result<bool> {
@@ -222,7 +243,15 @@ mod tests {
         async fn rename(&self, from: &str, to: &str) -> Result<()> {
             let root = self.root.path();
             let (old, new) = (root.join(from), root.join(to));
-            rename(&self.db, self.mapping_id, root, &old, &new).await?;
+            rename(
+                &self.db,
+                self.mapping_id,
+                root,
+                &old,
+                &new,
+                SymlinkPolicy::Skip,
+            )
+            .await?;
             items::rename_subtree(self.db.connection(), self.mapping_id, from, to).await
         }
 

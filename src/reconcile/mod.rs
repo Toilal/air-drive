@@ -18,6 +18,7 @@ pub mod continuous;
 mod downloads;
 pub mod fingerprint;
 mod first_uploads;
+pub mod links;
 pub mod shortcut;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -112,7 +113,9 @@ pub async fn initial(
         .collect();
     for folder in folders {
         let local = local_root.join(&folder.relative_path);
-        if classify_local(&local, local_root, symlinks) == Some(LocalKind::File) {
+        if classify_local(&local, local_root, symlinks) == Some(LocalKind::File)
+            && links::find(local_root, &folder.relative_path, symlinks).is_none()
+        {
             let entries = (&mut local_entries, remote_entries.as_mut_slice());
             give_name_to_folder(db, mapping_id, local_root, &folder, entries).await?;
         }
@@ -169,9 +172,11 @@ pub async fn initial(
                 created.id
             }
         };
+        // The conflict of a link that is set aside is held by the row.
+        record_synced_dir(db, mapping_id, dir, &remote_id).await?;
+        links::move_aside(db, mapping_id, local_root, dir, symlinks).await?;
         // Remote-only dir: materialise it locally (idempotent if already present).
         tokio::fs::create_dir_all(local_root.join(dir)).await?;
-        record_synced_dir(db, mapping_id, dir, &remote_id).await?;
     }
 
     // 1. Native Google Docs (no md5, `vnd.google-apps.*`) → write a local
@@ -189,9 +194,12 @@ pub async fn initial(
                 .await?
                 .is_none()
             {
-                let body = shortcut::content(&remote.mime_type, &remote.id);
-                shortcut::write(&local_root.join(&rel), &body).await?;
-                record_skipped_shortcut(db, mapping_id, &rel, &remote.id).await?;
+                let (mime, id) = (&remote.mime_type, &remote.id);
+                if links::find(local_root, &rel, symlinks).is_none() {
+                    shortcut::write(&local_root.join(&rel), &shortcut::content(mime, id)).await?;
+                }
+                // With a link there, the start-up scan queues the writing.
+                record_skipped_shortcut(db, mapping_id, &rel, id).await?;
             }
         } else {
             tracing::info!(
@@ -210,6 +218,7 @@ pub async fn initial(
         mapping_id,
         local_root,
         folder,
+        symlinks,
     };
     let mut to_download: Vec<&RemoteEntry> = Vec::new();
     let mut uploads: Vec<String> = Vec::new();
@@ -319,6 +328,7 @@ pub async fn initial(
         db,
         mapping_id,
         local_root,
+        symlinks,
         folders: &remote_folder_ids,
     };
     first_uploads.run(uploads).await?;
@@ -463,10 +473,20 @@ pub async fn compare_renamed(
     let mut tops = HashSet::new();
     for path in renamed {
         let rel = relative_path(local_root, path)?;
-        if is_at_or_below(&rel, &tops) || std::fs::symlink_metadata(path).is_err() {
+        if is_at_or_below(&rel, &tops)
+            || std::fs::symlink_metadata(path).is_err()
+            || links::is_below(local_root, &rel, symlinks)
+        {
             continue;
         }
         collect_entry(local_root, path, symlinks, &mut visited, &mut found)?;
+        // The scan may have queued them, as it missed the link that replaced them. One queued
+        // for what was really deleted before the link came is no different.
+        for item in renames::with_queued_deletion(db.connection(), mapping_id, &rel).await? {
+            if links::find(local_root, &item.relative_path, symlinks).is_some() {
+                ops::cancel_remote_delete(db.connection(), &item).await?;
+            }
+        }
         tops.insert(rel);
     }
     let entries = found.sorted().entries;
@@ -509,9 +529,20 @@ async fn compare(
         }
     }
 
+    // A link that is not followed is no deletion of what it took the place of.
+    let is_replaced = |path: &str| links::find(local_root, path, symlinks).is_some();
+    let is_compared = |path: &str| tops.is_none_or(|tops| is_at_or_below(path, tops));
+    let is_to_come = |item: &SyncItem| {
+        let path = &item.relative_path;
+        is_compared(path)
+            && is_replaced(path)
+            && (item.kind == ItemKind::Dir || !is_ignored(ignore, path))
+    };
+    links::download_again(db, mapping_id, is_to_come).await?;
+
     // Files we had synced that vanished locally while down → Deleted events.
     for item in items::list_for_mapping(db.connection(), mapping_id).await? {
-        if tops.is_some_and(|tops| !is_at_or_below(&item.relative_path, tops)) {
+        if !is_compared(&item.relative_path) {
             continue;
         }
         let abs = local_root.join(&item.relative_path);
@@ -525,6 +556,7 @@ async fn compare(
         }
         let conn = db.connection();
         if local_file_paths.contains(item.relative_path.as_str())
+            || is_replaced(&item.relative_path)
             || !deletion_is_to_queue(conn, &item, ignore).await?
         {
             continue;
@@ -614,9 +646,11 @@ async fn deletion_is_to_queue(
 
 /// The files the synced folder has to hold when it holds none of them: those that were
 /// synced, or that Drive may have got, and whose deletion, or that of a folder above it, is
-/// queued on neither side. Empty as soon as one of them is found. The local version of a file in conflict, set aside, stands
-/// for it. The rows can still be at their former path when a rename was queued by an earlier
-/// version (see [`resume_local_renames`]): the new one is looked at too.
+/// queued on neither side. Empty as soon as one of them is found. One below a symlink that is
+/// not followed, which took the place of its folder, is not expected. The local version of a
+/// file in conflict, set aside, stands for it. The rows can still be at their former path when a
+/// rename was queued by an earlier version (see [`resume_local_renames`]): the new one is looked
+/// at too.
 ///
 /// The rows of folders and of native Google Docs do not tell, as they stay when those are
 /// deleted while the daemon is stopped.
@@ -625,6 +659,7 @@ pub async fn missing_files(
     mapping_id: MappingId,
     local_root: &Path,
     ignore_patterns: &[String],
+    symlinks: SymlinkPolicy,
 ) -> Result<Vec<String>> {
     let conn = db.connection();
     let ignore = crate::watch::build_ignore_matcher(ignore_patterns)?;
@@ -653,10 +688,11 @@ pub async fn missing_files(
         if !is_expected {
             continue;
         }
-        if matches!(look_for(local_root, &paths), Look::Found) {
-            return Ok(Vec::new());
+        match look_for(local_root, &paths) {
+            Look::Found => return Ok(Vec::new()),
+            Look::Absent if links::is_below(local_root, &item.relative_path, symlinks) => {}
+            _ => missing.append(&mut paths),
         }
-        missing.append(&mut paths);
     }
     Ok(missing)
 }
@@ -1471,7 +1507,8 @@ mod tests {
                 .unwrap();
             let expects = async || {
                 let ignored = ["*.swp".to_owned()];
-                let missing = missing_files(&db, mapping_id, tmp.path(), &ignored).await;
+                let missing =
+                    missing_files(&db, mapping_id, tmp.path(), &ignored, SymlinkPolicy::Skip).await;
                 !missing.unwrap().is_empty()
             };
             record_synced_dir(&db, mapping_id, "d", "d").await.unwrap();
@@ -1522,7 +1559,8 @@ mod tests {
                 ops::enqueue(conn, item.unwrap().unwrap().id, op, None, 1)
                     .await
                     .unwrap();
-                let missing = missing_files(&db, mapping_id, tmp.path(), &[]).await;
+                let missing =
+                    missing_files(&db, mapping_id, tmp.path(), &[], SymlinkPolicy::Skip).await;
                 assert_eq!(!missing.unwrap().is_empty(), expected, "{op:?} on {dir}");
             }
         }
@@ -1550,7 +1588,11 @@ mod tests {
         record_synced_item(&db, mapping_id, "stray.txt", None, 1, "m".into())
             .await
             .unwrap();
-        let missing = async || missing_files(&db, mapping_id, &root, &[]).await.unwrap();
+        let missing = async || {
+            missing_files(&db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+                .await
+                .unwrap()
+        };
         assert_eq!(missing().await, ["a.txt", "d/b.txt"]);
 
         let item = items::get_by_relative_path(conn, mapping_id, "a.txt").await;
@@ -1592,7 +1634,7 @@ mod tests {
             .await
             .unwrap();
         let missing = async || {
-            missing_files(&db, mapping_id, tmp.path(), &[])
+            missing_files(&db, mapping_id, tmp.path(), &[], SymlinkPolicy::Skip)
                 .await
                 .unwrap()
         };
@@ -1655,7 +1697,9 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let missing = missing_files(&db, mapping_id, &root, &[]).await.unwrap();
+            let missing = missing_files(&db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+                .await
+                .unwrap();
             assert_eq!(missing.is_empty(), found, "{}", on_disk.display());
         }
     }

@@ -186,6 +186,10 @@ name = "startup_scan"
 path = "tests/integration/startup_scan.rs"
 
 [[test]]
+name = "symlinks"
+path = "tests/integration/symlinks.rs"
+
+[[test]]
 name = "sync_matrix"
 path = "tests/integration/sync_matrix.rs"
 
