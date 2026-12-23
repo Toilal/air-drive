@@ -472,7 +472,9 @@ files). The mime → extension/URL mapping lives in `reconcile/shortcut.rs`.
   remote doc, but **never uploaded back**. Their `sync_item` rows carry
   `state = skipped`, which both surfaces them in `air-drive status` (the `skipped`
   block) and tells `apply_local` to ignore the on-disk pointer instead of treating
-  it as a regular file to upload.
+  it as a regular file to upload. A pointer without a row, left by a folder that is no
+  longer mapped or copied by the user, is told by its content (`shortcut::is_shortcut`),
+  and stays local.
 - **Flow**: `apply_remote` (continuous) and the initial reconciliation pass detect
   a native doc, persist the `skipped` row, and write the pointer — the continuous
   path via a queued `write_shortcut` operation (the dispatcher renders the payload
@@ -486,7 +488,10 @@ files). The mime → extension/URL mapping lives in `reconcile/shortcut.rs`.
 The one-shot initial pass lives in `reconcile/mod.rs` and runs automatically on
 the first `start` of a mapping, i.e. when the Drive change cursor is empty (on an
 interactive terminal the daemon confirms first; see
-[CLI reference](../user/cli.md#start)). It:
+[CLI reference](../user/cli.md#start)). `air-drive map` empties the cursor when it changes
+the account or either folder, with everything that describes the former ones
+(`mapping::reset_sync_state`): rows of another folder would have the start-up scan take
+their files for deleted. The pass:
 
 1. Walks the local tree and the remote tree once.
 2. Reconciles directories on both sides (so empty folders propagate and every

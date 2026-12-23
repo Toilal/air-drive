@@ -13,7 +13,8 @@
 //! `sync_item` rows carry [`crate::state::items::ItemState::Skipped`], which both
 //! marks them for `air-drive status` and tells the local watcher path
 //! ([`crate::reconcile::continuous::apply_local`]) not to treat the on-disk pointer
-//! as a regular file to upload.
+//! as a regular file to upload. A shortcut without a row, such as one left by a folder that
+//! is no longer mapped, is told by its content ([`is_shortcut`]).
 //!
 //! This module holds only pure helpers (mime → extension / URL / path / body) plus a
 //! thin file writer; the reconciler decides *when* to call them and the dispatcher
@@ -97,6 +98,29 @@ pub fn content(mime: &str, id: &str) -> String {
     s
 }
 
+/// No shortcut is larger: its body only holds a Drive id, twice, and a mime type.
+const MAX_LEN: u64 = 4096;
+
+/// Whether the file at `path` is a shortcut the daemon wrote, whatever folder it was for.
+pub async fn is_shortcut(path: &Path) -> bool {
+    match tokio::fs::metadata(path).await {
+        Ok(meta) if meta.len() <= MAX_LEN => {}
+        _ => return false,
+    }
+    let Ok(body) = tokio::fs::read(path).await else {
+        return false;
+    };
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return false;
+    };
+    let (Some(mime), Some(id)) = (body["mime_type"].as_str(), body["doc_id"].as_str()) else {
+        return false;
+    };
+    is_native(mime)
+        && body["url"] == web_url(mime, id)
+        && path.extension().is_some_and(|ext| ext == extension(mime))
+}
+
 /// Write a shortcut file at `path`, creating parent directories as needed. Shared by
 /// the initial reconciliation pass (synchronous) and the dispatcher's
 /// `Operation::WriteShortcut` path.
@@ -161,6 +185,28 @@ mod tests {
             relative_path("sub/Budget", "application/vnd.google-apps.spreadsheet"),
             "sub/Budget.gsheet"
         );
+    }
+
+    #[tokio::test]
+    async fn only_what_the_daemon_wrote_is_a_shortcut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let doc = content("application/vnd.google-apps.document", "ABC");
+        let other_url = doc.replace("/d/ABC/", "/d/XYZ/");
+        let padded = format!("{doc}{}", " ".repeat(MAX_LEN as usize));
+        for (name, body, expected) in [
+            ("Notes.gdoc", doc.as_str(), true),
+            ("Notes.gsheet", &doc, false),
+            ("Notes.json", &doc, false),
+            ("Notes.gdoc", &other_url, false),
+            ("Notes.gdoc", &padded, false),
+            ("Notes.gdoc", "{}", false),
+            ("Notes.gdoc", "not JSON", false),
+        ] {
+            let path = tmp.path().join(name);
+            write(&path, body).await.unwrap();
+            assert_eq!(is_shortcut(&path).await, expected, "{name}: {body}");
+        }
+        assert!(!is_shortcut(&tmp.path().join("missing.gdoc")).await);
     }
 
     #[test]

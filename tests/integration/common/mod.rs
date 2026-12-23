@@ -941,7 +941,8 @@ fn file_to_value(f: &DriveFile) -> Value {
     if let Some(p) = &f.parent_id {
         v["parents"] = json!([p]);
     }
-    if !f.is_folder() {
+    // Drive gives neither for a folder or a native Google Doc.
+    if !f.mime_type.starts_with("application/vnd.google-apps.") {
         v["size"] = json!(f.content.len().to_string());
         v["md5Checksum"] = json!(f.md5);
     }

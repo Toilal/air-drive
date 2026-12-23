@@ -276,6 +276,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v9_records_the_account_of_the_mapping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(schema::BOOTSTRAP).unwrap();
+            for (idx, sql) in schema::MIGRATIONS.iter().take(8).enumerate() {
+                conn.execute_batch(sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_version (version, applied_at) VALUES (?1, 0)",
+                    params![(idx + 1) as i64],
+                )
+                .unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO account (id, email, created_at, linked_at) VALUES (1, 'a@x', 0, 0);
+                 INSERT INTO folder_mapping (id, account_id, local_path, remote_folder_id, created_at)
+                     VALUES (1, 1, '/l', 'root', 0);",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).await.unwrap();
+        let mapping = mapping::get_single(db.connection()).await.unwrap().unwrap();
+        assert_eq!(mapping.account_email.as_deref(), Some("a@x"));
+    }
+
+    #[tokio::test]
     async fn v8_promotes_remote_linked_pending_dirs_to_synced() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("state.db");
