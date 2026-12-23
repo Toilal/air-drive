@@ -333,10 +333,16 @@ async fn ensure_local_files(
     }
 
     let conn = db.connection();
+    let otherwise = if do_initial {
+        "To download the files again into it, stop the daemon and run `air-drive start` in a \
+         terminal."
+    } else {
+        "If the files were deleted on purpose, stop the daemon and run `air-drive start` in a \
+         terminal to confirm it."
+    };
     let message = format!(
         "synced folder `{root}` is empty although files were synced: nothing is synced until \
-         it holds something. Mount its disk if it is on one. If the files were deleted on \
-         purpose, stop the daemon and run `air-drive start` in a terminal to confirm it."
+         it holds something. Mount its disk if it is on one. {otherwise}"
     );
     tracing::error!("{message}");
     loop {

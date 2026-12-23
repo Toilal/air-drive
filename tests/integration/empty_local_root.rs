@@ -141,6 +141,7 @@ async fn an_empty_folder_stops_everything_until_the_files_are_back() {
     assert_eq!(status["pid"], daemon.pid());
     let message = status["last_error"]["message"].as_str().unwrap();
     assert!(message.contains("is empty"), "{message}");
+    assert!(message.contains("deleted on purpose"), "{message}");
     assert_eq!(s.requests().await, requests);
     assert_eq!(std::fs::read_dir(&s.fx.local_dir).unwrap().count(), 0);
     assert_eq!(s.on_drive(), 2);
@@ -171,6 +172,9 @@ async fn a_blocked_daemon_stops_at_once_and_its_block_does_not_outlive_it() {
     });
     let daemon = s.launch();
     assert!(s.is_blocked().await, "{}", s.status());
+    let status = s.status();
+    let message = status["last_error"]["message"].as_str().unwrap();
+    assert!(message.contains("download the files again"), "{message}");
     let stopping = std::time::Instant::now();
     daemon.shutdown().await;
     assert!(stopping.elapsed() < Duration::from_secs(2));

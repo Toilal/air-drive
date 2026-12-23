@@ -86,7 +86,8 @@ deleted:
 - otherwise (systemd, scripts, `--detached`), nothing is synced in either direction, and
   [`air-drive status`](#status) tells why. The folder is looked at again every 30 seconds,
   and the sync starts on its own once it holds something. If you did delete the files on
-  purpose, stop the daemon, run `air-drive start` in a terminal and answer yes.
+  purpose, or want to download them again after an interrupted first synchronization, stop
+  the daemon, run `air-drive start` in a terminal and answer yes.
 
 As the sync starts with the first file found, stop the daemon before you copy files back
 into the folder one by one, from a backup for example: those not copied yet would be taken
