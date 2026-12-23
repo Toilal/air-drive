@@ -169,6 +169,10 @@ name = "missing_local_root"
 path = "tests/integration/missing_local_root.rs"
 
 [[test]]
+name = "remap"
+path = "tests/integration/remap.rs"
+
+[[test]]
 name = "sync_matrix"
 path = "tests/integration/sync_matrix.rs"
 

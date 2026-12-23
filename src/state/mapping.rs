@@ -35,8 +35,8 @@ pub struct FolderMapping {
     pub created_at: i64,
 }
 
-/// Insert or update the singleton mapping row. Always operates on id = 1.
-#[allow(clippy::too_many_arguments)]
+/// Insert or update the singleton mapping row. Always operates on id = 1. The state of
+/// the sync is kept: use [`replace`] when the row held other folders.
 pub async fn upsert(
     conn: &Connection,
     account_id: AccountId,
@@ -46,12 +46,82 @@ pub async fn upsert(
     remote_folder_spec: Option<&str>,
     now: i64,
 ) -> Result<MappingId> {
+    write(
+        conn,
+        account_id,
+        local_path,
+        remote_folder_id,
+        remote_folder_name,
+        remote_folder_spec,
+        now,
+        false,
+    )
+    .await
+}
+
+/// Point the singleton mapping at other folders, and [`reset_sync_state`] in the same
+/// transaction.
+pub async fn replace(
+    conn: &Connection,
+    account_id: AccountId,
+    local_path: &str,
+    remote_folder_id: &str,
+    remote_folder_name: Option<&str>,
+    remote_folder_spec: Option<&str>,
+    now: i64,
+) -> Result<MappingId> {
+    write(
+        conn,
+        account_id,
+        local_path,
+        remote_folder_id,
+        remote_folder_name,
+        remote_folder_spec,
+        now,
+        true,
+    )
+    .await
+}
+
+/// Forget how far the sync of `mapping_id` went, so that the next start makes a first
+/// sync: the change cursor, the rows with their operations and conflicts, and the block
+/// set when the Drive folder was removed.
+pub fn reset_sync_state(c: &rusqlite::Connection, mapping_id: MappingId) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM drive_change_cursor WHERE mapping_id = ?1",
+        params![mapping_id.0],
+    )?;
+    // The queued operations and the conflicts go with their row (`ON DELETE CASCADE`).
+    c.execute(
+        "DELETE FROM sync_item WHERE mapping_id = ?1",
+        params![mapping_id.0],
+    )?;
+    c.execute(
+        "UPDATE state_meta SET blocked_kind = NULL, blocked_message = NULL, blocked_at = NULL
+         WHERE id = 1 AND blocked_kind = 'remote'",
+        [],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write(
+    conn: &Connection,
+    account_id: AccountId,
+    local_path: &str,
+    remote_folder_id: &str,
+    remote_folder_name: Option<&str>,
+    remote_folder_spec: Option<&str>,
+    now: i64,
+    reset: bool,
+) -> Result<MappingId> {
     let local_path = local_path.to_owned();
     let remote_folder_id = remote_folder_id.to_owned();
     let remote_folder_name = remote_folder_name.map(str::to_owned);
     let remote_folder_spec = remote_folder_spec.map(str::to_owned);
     conn.call(move |c| {
-        c.execute(
+        let tx = c.transaction()?;
+        tx.execute(
             "INSERT INTO folder_mapping
                 (id, account_id, local_path, remote_folder_id, remote_folder_name,
                  remote_folder_spec, created_at)
@@ -71,6 +141,10 @@ pub async fn upsert(
                 now
             ],
         )?;
+        if reset {
+            reset_sync_state(&tx, MappingId(1))?;
+        }
+        tx.commit()?;
         Ok(MappingId(1))
     })
     .await
@@ -131,8 +205,9 @@ pub async fn get_single(conn: &Connection) -> Result<Option<FolderMapping>> {
 mod tests {
     use super::*;
     use crate::state::Db;
-    use crate::state::accounts;
+    use crate::state::meta::BlockedKind;
     use crate::state::tests::open_temp;
+    use crate::state::{accounts, cursor, meta};
 
     async fn open_temp_with_account() -> (tempfile::TempDir, Db, AccountId) {
         let (tmp, db) = open_temp().await;
@@ -188,6 +263,67 @@ mod tests {
         assert_eq!(m.remote_folder_id, "new-id");
         assert_eq!(m.remote_folder_name.as_deref(), Some("name"));
         assert_eq!(m.remote_folder_spec.as_deref(), Some("path:new"));
+    }
+
+    #[tokio::test]
+    async fn only_replace_resets_the_state_of_the_sync() {
+        let (_tmp, db, account_id) = open_temp_with_account().await;
+        let conn = db.connection();
+        let id = upsert(conn, account_id, "/old", "old-id", None, None, 1)
+            .await
+            .unwrap();
+        conn.call(|c| {
+            c.execute_batch(
+                "INSERT INTO sync_item (id, mapping_id, relative_path, kind, last_synced_at, state)
+                     VALUES (1, 1, 'f', 'file', 0, 'synced');
+                 INSERT INTO pending_operation (sync_item_id, op, next_attempt_at, enqueued_at)
+                     VALUES (1, 'delete_remote', 0, 0);
+                 INSERT INTO conflict_record
+                     (sync_item_id, original_relative_path, conflict_relative_path, detected_at)
+                     VALUES (1, 'f', 'f2', 0);",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        cursor::set(conn, id, "token", 1).await.unwrap();
+        meta::set_blocked(conn, BlockedKind::Remote, "gone", 1)
+            .await
+            .unwrap();
+        let left = async || {
+            conn.call(|c| {
+                Ok(c.query_row(
+                    "SELECT (SELECT COUNT(*) FROM sync_item)
+                          + (SELECT COUNT(*) FROM pending_operation)
+                          + (SELECT COUNT(*) FROM conflict_record)
+                          + (SELECT COUNT(*) FROM drive_change_cursor)
+                          + (SELECT COUNT(blocked_kind) FROM state_meta)",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+        };
+
+        upsert(conn, account_id, "/old", "old-id", Some("name"), None, 2)
+            .await
+            .unwrap();
+        assert_eq!(left().await, 5);
+
+        replace(conn, account_id, "/new", "old-id", None, None, 3)
+            .await
+            .unwrap();
+        assert_eq!(left().await, 0);
+        assert_eq!(get_single(conn).await.unwrap().unwrap().local_path, "/new");
+
+        meta::set_blocked(conn, BlockedKind::Auth, "link again", 1)
+            .await
+            .unwrap();
+        replace(conn, account_id, "/new", "new-id", None, None, 4)
+            .await
+            .unwrap();
+        assert_eq!(left().await, 1, "the account is still to be linked again");
     }
 
     #[tokio::test]

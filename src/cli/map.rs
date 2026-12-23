@@ -2,24 +2,27 @@
 //!
 //! Canonicalises the local path (creating it if missing), resolves the remote folder
 //! argument (Drive ID / URL / `path:` notation) to a Drive ID, and writes the
-//! singleton `folder_mapping` row.
+//! singleton `folder_mapping` row. When it held other folders, the state of their sync is
+//! dropped with it, and the next start makes a first sync.
 //!
 //! Exit codes:
 //!
 //! - `0` — success.
 //! - `4` — local path doesn't exist *and* couldn't be created, or exists but is a file.
 //! - `5` — remote folder cannot be resolved.
+//! - `6` — the mapping would change while a daemon runs with it.
 
 use std::path::{Path, PathBuf};
 
 use crate::cli::interactive;
 use crate::cli::{ExitCode, runtime};
 use crate::config::Config;
+use crate::daemon::lock::Lock;
 use crate::drive::auth::AuthMode;
+use crate::drive::http::DriveHttp;
 use crate::drive::metadata;
 use crate::error::{Error, Result};
-use crate::state::accounts::AccountId;
-use crate::state::mapping;
+use crate::state::mapping::{self, FolderMapping};
 use crate::state::unix_now;
 
 /// Run the `map` subcommand.
@@ -82,15 +85,36 @@ pub async fn run(
         Ok(folder) => (folder.id, Some(folder.name)),
         Err(_) => (remote_id, None),
     };
-    persist_mapping(
-        &db,
-        account.id,
-        canonical.to_string_lossy().as_ref(),
-        &remote_id,
-        remote_name.as_deref(),
-        Some(remote_folder.trim()),
-    )
-    .await?;
+    let local = canonical.to_string_lossy();
+
+    // Held until the mapping is written, so that no daemon starts with the former one.
+    let lock = match Lock::acquire(paths.config()) {
+        Err(e) if !matches!(e, Error::Lock { .. }) => return Err(e),
+        lock => lock,
+    };
+    let changed = match mapping::get_single(db.connection()).await? {
+        Some(former) => {
+            former.account_id != account.id
+                || former.local_path != local
+                || !is_same_remote(&http, &former, &remote_id).await?
+        }
+        None => false,
+    };
+    if changed && let Err(Error::Lock { pid }) = &lock {
+        tracing::error!(
+            holder_pid = ?pid,
+            "cannot change the mapping while the daemon is running — run `air-drive stop` first"
+        );
+        return Ok(ExitCode::LockHeld);
+    }
+    let conn = db.connection();
+    let (name, spec) = (remote_name.as_deref(), Some(remote_folder.trim()));
+    if changed {
+        mapping::replace(conn, account.id, &local, &remote_id, name, spec, unix_now()).await?;
+        tracing::info!("the folders changed: the next start makes a first sync");
+    } else {
+        mapping::upsert(conn, account.id, &local, &remote_id, name, spec, unix_now()).await?;
+    }
     tracing::info!(
         local = %canonical.display(),
         remote = %remote_id,
@@ -139,23 +163,20 @@ fn canonicalise_local(local_path: &Path, auto_create: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
-async fn persist_mapping(
-    db: &crate::state::Db,
-    account_id: AccountId,
-    local_path: &str,
-    remote_folder_id: &str,
-    remote_folder_name: Option<&str>,
-    remote_folder_spec: Option<&str>,
-) -> Result<()> {
-    mapping::upsert(
-        db.connection(),
-        account_id,
-        local_path,
-        remote_folder_id,
-        remote_folder_name,
-        remote_folder_spec,
-        unix_now(),
-    )
-    .await?;
-    Ok(())
+/// Whether `remote_id` is the Drive folder of `former`. Either can be the alias of "My
+/// Drive".
+async fn is_same_remote(http: &DriveHttp, former: &FolderMapping, remote_id: &str) -> Result<bool> {
+    let ids = [former.remote_folder_id.as_str(), remote_id];
+    if ids[0] == ids[1] {
+        return Ok(true);
+    }
+    if !ids.contains(&metadata::ROOT_PLACEHOLDER) {
+        return Ok(false);
+    }
+    let my_drive = metadata::get_file(http, metadata::ROOT_PLACEHOLDER)
+        .await?
+        .id;
+    Ok(ids
+        .iter()
+        .all(|id| *id == metadata::ROOT_PLACEHOLDER || *id == my_drive))
 }

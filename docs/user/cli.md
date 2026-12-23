@@ -51,6 +51,14 @@ air-drive map <LOCAL_PATH> <REMOTE_FOLDER>
   - `path:My Drive/Sync` notation. Missing path segments are created when
     `[mapping].auto_create_remote_root = true`, otherwise you are prompted.
 
+Run it again to change either folder. What was known of the sync of the former ones is
+then dropped, with the changes still waiting to be sent or received, and the next `start`
+makes a first sync: what is missing on either side is copied, and nothing is deleted. With
+the same two folders, the sync goes on from where it was.
+
+The folders cannot be changed while the daemon runs: `map` then exits `6` and the mapping
+stays as it was. Run [`air-drive stop`](#stop) first.
+
 ### `start`
 
 Run the daemon in the foreground (the default), or in the background with
@@ -213,6 +221,6 @@ document in your browser instead of a text editor. `uninstall` removes it.
 | 3    | `NetworkError`          | Network failure during `link`.                                 |
 | 4    | `MapLocalInvalid`       | Local path supplied to `map` doesn't exist or isn't a directory. |
 | 5    | `MapRemoteUnresolvable` | Remote folder supplied to `map` cannot be resolved.           |
-| 6    | `LockHeld`              | Single-instance lock held by another live daemon.             |
+| 6    | `LockHeld`              | Single-instance lock held by another live daemon: `start` refused, or `map` with other folders. |
 | 7    | `NoDaemonRunning`       | `pause` / `resume` / `stop` invoked but no running daemon found. |
 | 8    | `UnlinkWhileRunning`    | `unlink` refused because the daemon is running.                |
