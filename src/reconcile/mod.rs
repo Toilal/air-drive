@@ -94,7 +94,7 @@ pub async fn initial(
     // What changes on Drive from here on is for the first poll to report.
     let token = start_page_token(http).await?;
     let folder = identity_of(local_root)?;
-    let mut local_entries = walk_local(local_root, symlinks)?;
+    let mut local_entries = walk_local(local_root, symlinks)?.into_complete()?;
     let mut remote_entries = walk_remote(http, remote_root_id).await?;
     forget_what_moved(
         http,
@@ -426,108 +426,51 @@ pub async fn resume_local_renames(db: &Db, mapping_id: MappingId, local_root: &P
 /// What it has is compared just before it is replaced or deleted ([`SyncEngine::update`],
 /// [`SyncEngine::delete_remote`]), so a concurrent remote edit is never overwritten.
 ///
-/// Runs on every daemon start. Returns the number of replayed events (for logging).
+/// Runs on every daemon start, once the watcher is live. What is gone when its turn comes is
+/// left to the events, along with what the caller finds of [`Scanned::gone`].
 pub async fn startup_local_scan(
     db: &Db,
     mapping_id: MappingId,
     local_root: &Path,
     ignore_patterns: &[String],
     symlinks: SymlinkPolicy,
-) -> Result<usize> {
+) -> Result<Scanned> {
     let ignore = crate::watch::build_ignore_matcher(ignore_patterns)?;
-    let local_entries = walk_local(local_root, symlinks)?;
-    let local_file_paths: HashSet<&str> = local_entries
+    let listing = walk_local(local_root, symlinks)?;
+    scan(listing, db, mapping_id, local_root, &ignore, symlinks).await
+}
+
+async fn scan(
+    listing: Listing,
+    db: &Db,
+    mapping_id: MappingId,
+    local_root: &Path,
+    ignore: &GlobSet,
+    symlinks: SymlinkPolicy,
+) -> Result<Scanned> {
+    let Listing { entries, unlisted } = listing;
+    let local_file_paths: HashSet<&str> = entries
         .iter()
         .filter(|e| !e.is_dir)
         .map(|e| e.relative_path.as_str())
         .collect();
 
-    let mut replayed = 0usize;
+    let mut scanned = Scanned {
+        replayed: 0,
+        gone: unlisted.iter().map(|dir| local_root.join(dir)).collect(),
+    };
 
     // New or modified local entries → Created / Modified events.
-    for entry in &local_entries {
-        if !entry.is_dir && is_ignored(&ignore, &entry.relative_path) {
+    for entry in &entries {
+        if !entry.is_dir && is_ignored(ignore, &entry.relative_path) {
             continue;
+        }
+        if scan_entry(entry, db, mapping_id, local_root, symlinks).await? {
+            scanned.replayed += 1;
         }
         let abs = local_root.join(&entry.relative_path);
-        let existing =
-            items::get_by_relative_path(db.connection(), mapping_id, &entry.relative_path).await?;
-
-        if entry.is_dir {
-            // A directory we don't track yet → propagate its creation (empty
-            // dirs included). A known dir needs nothing, unless its deletion is
-            // still queued.
-            if let Some(item) = existing {
-                if item.kind == ItemKind::Dir {
-                    ops::cancel_remote_delete(db.connection(), &item).await?;
-                }
-            } else {
-                continuous::apply_local(
-                    WatchEvent::Created(abs),
-                    db,
-                    mapping_id,
-                    local_root,
-                    symlinks,
-                )
-                .await?;
-                replayed += 1;
-            }
-            continue;
-        }
-
-        match existing {
-            // Shortcut pointer for a native Google Doc — never re-upload it.
-            Some(item) if item.state == ItemState::Skipped => {}
-            // A file at a tombstoned path was recreated while the daemon was down.
-            // Its remote is in the trash, so there is nothing to compare against.
-            Some(item) if item.trashed_at.is_some() => {
-                continuous::apply_local(
-                    WatchEvent::Created(abs),
-                    db,
-                    mapping_id,
-                    local_root,
-                    symlinks,
-                )
-                .await?;
-                replayed += 1;
-            }
-            // Tracked file: replay only if its content actually drifted from the
-            // last-synced fingerprint.
-            Some(item) => {
-                // Gone since it was listed: the watcher tells what became of it.
-                let Some((size, md5)) = fingerprint_if_there(&abs).await? else {
-                    continue;
-                };
-                let changed_locally =
-                    item.md5.as_deref() != Some(md5.as_str()) || item.size != Some(size);
-                let is_queued = ops::is_queued(db.connection(), item.id, Operation::Upload).await?;
-                if changed_locally && !is_queued {
-                    continuous::apply_local(
-                        WatchEvent::Modified(abs),
-                        db,
-                        mapping_id,
-                        local_root,
-                        symlinks,
-                    )
-                    .await?;
-                    replayed += 1;
-                } else if item.kind == ItemKind::File {
-                    // It can be back while its deletion is still queued.
-                    ops::cancel_remote_delete(db.connection(), &item).await?;
-                }
-            }
-            // Brand-new local file created while the daemon was down.
-            None => {
-                continuous::apply_local(
-                    WatchEvent::Created(abs),
-                    db,
-                    mapping_id,
-                    local_root,
-                    symlinks,
-                )
-                .await?;
-                replayed += 1;
-            }
+        if std::fs::symlink_metadata(&abs).is_err() {
+            scanned.gone.insert(abs);
         }
     }
 
@@ -544,7 +487,10 @@ pub async fn startup_local_scan(
         }
         let conn = db.connection();
         if local_file_paths.contains(item.relative_path.as_str())
-            || !deletion_is_to_queue(conn, &item, &ignore).await?
+            || unlisted
+                .iter()
+                .any(|dir| is_below(&item.relative_path, dir))
+            || !deletion_is_to_queue(conn, &item, ignore).await?
         {
             continue;
         }
@@ -561,10 +507,71 @@ pub async fn startup_local_scan(
             symlinks,
         )
         .await?;
-        replayed += 1;
+        scanned.replayed += 1;
     }
 
-    Ok(replayed)
+    Ok(scanned)
+}
+
+/// What [`startup_local_scan`] came to.
+#[derive(Debug)]
+pub struct Scanned {
+    /// How many changes it replayed.
+    pub replayed: usize,
+    /// What it could not compare: files and folders that left their path since they were
+    /// listed. A folder renamed meanwhile holds them, with changes that no event tells.
+    pub gone: BTreeSet<PathBuf>,
+}
+
+/// Replay the change made to a listed entry, if any. Returns whether there was one.
+async fn scan_entry(
+    entry: &LocalEntry,
+    db: &Db,
+    mapping_id: MappingId,
+    local_root: &Path,
+    symlinks: SymlinkPolicy,
+) -> Result<bool> {
+    let conn = db.connection();
+    let abs = local_root.join(&entry.relative_path);
+    let existing = items::get_by_relative_path(conn, mapping_id, &entry.relative_path).await?;
+    let event = match existing {
+        // A known dir needs nothing, unless its deletion is still queued.
+        Some(item) if entry.is_dir => {
+            if item.kind == ItemKind::Dir {
+                ops::cancel_remote_delete(conn, &item).await?;
+            }
+            return Ok(false);
+        }
+        // Shortcut pointer for a native Google Doc — never re-upload it.
+        Some(item) if item.state == ItemState::Skipped => return Ok(false),
+        // Tracked file: replay only if its content actually drifted from the
+        // last-synced fingerprint.
+        Some(item) if item.trashed_at.is_none() => {
+            let Some((size, md5)) = fingerprint_if_there(&abs).await? else {
+                return Ok(false);
+            };
+            let changed_locally =
+                item.md5.as_deref() != Some(md5.as_str()) || item.size != Some(size);
+            if !changed_locally || ops::is_queued(conn, item.id, Operation::Upload).await? {
+                if item.kind == ItemKind::File {
+                    // It can be back while its deletion is still queued.
+                    ops::cancel_remote_delete(conn, &item).await?;
+                }
+                return Ok(false);
+            }
+            WatchEvent::Modified(abs)
+        }
+        // New here, an empty dir included, or a file recreated at a tombstoned path: its
+        // remote is in the trash, so there is nothing to compare against.
+        _ => WatchEvent::Created(abs),
+    };
+    continuous::apply_local(event, db, mapping_id, local_root, symlinks).await?;
+    Ok(true)
+}
+
+fn is_below(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Whether the start-up scan has to delete `item` on Drive when it is missing here.
@@ -686,25 +693,67 @@ pub fn look_for(root: &Path, paths: &[String]) -> Look {
     unknown.map_or(Look::Absent, Look::Unknown)
 }
 
+/// What [`walk_local`] found.
+struct Listing {
+    entries: Vec<LocalEntry>,
+    /// The folders, among the entries, that were gone before their content was read.
+    unlisted: Vec<String>,
+}
+
+impl Listing {
+    /// The entries, or an error when a folder could not be listed.
+    fn into_complete(self) -> Result<Vec<LocalEntry>> {
+        match self.unlisted.first() {
+            None => Ok(self.entries),
+            Some(dir) => Err(Error::Mapping(format!(
+                "`{dir}` disappeared while the synced folder was listed"
+            ))),
+        }
+    }
+}
+
 /// Walk the local tree, returning every file and directory beneath `root` (excluding
 /// the root itself, any `.air-drive-partial/` staging artefacts and a desktop trash). `policy`
 /// decides how symlinks are treated ([`classify_local`]).
-fn walk_local(root: &Path, policy: SymlinkPolicy) -> Result<Vec<LocalEntry>> {
-    let mut out = Vec::new();
+fn walk_local(root: &Path, policy: SymlinkPolicy) -> Result<Listing> {
+    let mut found = Listing {
+        entries: Vec::new(),
+        unlisted: Vec::new(),
+    };
     let mut visited = HashSet::new();
-    collect_local(root, root, policy, &mut visited, &mut out)?;
-    out.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    Ok(out)
+    let children = std::fs::read_dir(root)?;
+    collect_local(root, children, policy, &mut visited, &mut found)?;
+    found
+        .entries
+        .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(found)
+}
+
+fn collect_folder(
+    root: &Path,
+    rel: String,
+    policy: SymlinkPolicy,
+    visited: &mut HashSet<PathBuf>,
+    found: &mut Listing,
+) -> Result<()> {
+    match std::fs::read_dir(root.join(&rel)) {
+        Ok(children) => collect_local(root, children, policy, visited, found),
+        Err(e) if is_gone(e.kind()) => {
+            found.unlisted.push(rel);
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn collect_local(
     root: &Path,
-    dir: &Path,
+    children: std::fs::ReadDir,
     policy: SymlinkPolicy,
     visited: &mut HashSet<PathBuf>,
-    out: &mut Vec<LocalEntry>,
+    found: &mut Listing,
 ) -> Result<()> {
-    for entry in std::fs::read_dir(dir)? {
+    for entry in children {
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -718,7 +767,7 @@ fn collect_local(
             .replace(std::path::MAIN_SEPARATOR, "/");
         match classify_local(&path, root, policy) {
             Some(LocalKind::Dir) => {
-                out.push(LocalEntry {
+                found.entries.push(LocalEntry {
                     relative_path: rel.clone(),
                     is_dir: true,
                 });
@@ -734,11 +783,11 @@ fn collect_local(
                     SymlinkPolicy::Skip => true,
                 };
                 if descend {
-                    collect_local(root, &path, policy, visited, out)?;
+                    collect_folder(root, rel, policy, visited, found)?;
                 }
             }
             Some(LocalKind::File) => {
-                out.push(LocalEntry {
+                found.entries.push(LocalEntry {
                     relative_path: rel,
                     is_dir: false,
                 });
@@ -1246,7 +1295,7 @@ mod tests {
 
         for replayed in [3, 0] {
             let scanned = startup_local_scan(&db, mapping_id, &root, &[], SymlinkPolicy::Skip);
-            assert_eq!(scanned.await.unwrap(), replayed);
+            assert_eq!(scanned.await.unwrap().replayed, replayed);
             let mut queued = Vec::new();
             for op in ops::all(conn).await.unwrap() {
                 let item = items::get_by_id(conn, op.sync_item_id).await.unwrap();
@@ -1260,6 +1309,49 @@ mod tests {
             ];
             assert_eq!(queued, expected.map(|(path, op)| (path.to_owned(), op)));
         }
+    }
+
+    #[tokio::test]
+    async fn a_folder_gone_before_it_is_listed_is_left_to_the_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut listing = walk_local(&root, SymlinkPolicy::Skip).unwrap();
+        let mut visited = HashSet::new();
+        let skip = SymlinkPolicy::Skip;
+        collect_folder(&root, "d".to_owned(), skip, &mut visited, &mut listing).unwrap();
+        assert_eq!(listing.unlisted, ["d"]);
+
+        let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+            .await
+            .unwrap();
+        for path in ["d/a.txt", "d2.txt"] {
+            let (id, md5) = (Some(path.to_owned()), "v0".to_owned());
+            record_synced_item(&db, mapping_id, path, id, 2, md5)
+                .await
+                .unwrap();
+        }
+        let ignore = crate::watch::build_ignore_matcher(&[]).unwrap();
+        let scanned = scan(listing, &db, mapping_id, &root, &ignore, skip).await;
+        assert_eq!(scanned.unwrap().gone, BTreeSet::from([root.join("d")]));
+        let queued = ops::all(conn).await.unwrap();
+        let deleted = items::get_by_id(conn, queued[0].sync_item_id).await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(deleted.unwrap().unwrap().relative_path, "d2.txt");
+    }
+
+    #[test]
+    fn a_synced_folder_that_is_gone_is_not_an_empty_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(walk_local(&tmp.path().join("root"), SymlinkPolicy::Skip).is_err());
+        let listing = Listing {
+            entries: Vec::new(),
+            unlisted: vec!["d".to_owned()],
+        };
+        assert!(listing.into_complete().is_err());
     }
 
     #[tokio::test]
@@ -1523,7 +1615,7 @@ mod tests {
         let partial = tmp.path().join(crate::engine::staging::PARTIAL_DIR);
         std::fs::create_dir_all(&partial).unwrap();
         std::fs::write(partial.join("op-1"), b"stale").unwrap();
-        let entries = walk_local(tmp.path(), SymlinkPolicy::Skip).unwrap();
+        let entries = walk_local(tmp.path(), SymlinkPolicy::Skip).unwrap().entries;
         let names: Vec<&str> = entries.iter().map(|e| e.relative_path.as_str()).collect();
         assert!(names.contains(&"real.txt"));
         assert!(
@@ -1541,7 +1633,7 @@ mod tests {
         let trash = tmp.path().join(".Trash-1000/files");
         std::fs::create_dir_all(&trash).unwrap();
         std::fs::write(trash.join("a.txt"), b"a").unwrap();
-        let entries = walk_local(tmp.path(), SymlinkPolicy::Skip).unwrap();
+        let entries = walk_local(tmp.path(), SymlinkPolicy::Skip).unwrap().entries;
         let names: Vec<&str> = entries.iter().map(|e| e.relative_path.as_str()).collect();
         assert_eq!(names, ["real.txt"]);
     }
@@ -1552,7 +1644,7 @@ mod tests {
         let nested = tmp.path().join("a/b/c");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("leaf.txt"), b"L").unwrap();
-        let entries = walk_local(tmp.path(), SymlinkPolicy::Skip).unwrap();
+        let entries = walk_local(tmp.path(), SymlinkPolicy::Skip).unwrap().entries;
         let paths: Vec<&str> = entries.iter().map(|e| e.relative_path.as_str()).collect();
         assert!(paths.contains(&"a/b/c/leaf.txt"), "got {paths:?}");
     }

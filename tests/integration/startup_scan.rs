@@ -51,7 +51,8 @@ struct Scan {
 }
 
 impl Scan {
-    /// A daemon that starts on the files `d/<n>.txt`, in sync, and on a few new ones.
+    /// A daemon that starts on the files `d/<n>.txt`, in sync but for the first one, edited
+    /// while it was stopped, and on a few new ones, one of them in `d`.
     ///
     /// The new ones out of `d` are only there for [`Moment::Listed`]: without them, the scan ends
     /// at once, and what it queued by mistake runs before a late event is applied.
@@ -99,6 +100,10 @@ impl Scan {
             }
             tx.commit().unwrap();
         });
+        std::fs::write(fx.local_dir.join("d/created-offline.txt"), "offline").unwrap();
+        if synced > 0 {
+            std::fs::write(fx.local_dir.join("d/0.txt"), "edited offline").unwrap();
+        }
         if moment == Moment::Listed {
             for name in [FIRST, LAST] {
                 std::fs::write(fx.local_dir.join(name), name).unwrap();

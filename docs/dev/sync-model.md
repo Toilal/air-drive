@@ -823,6 +823,8 @@ both sides:
   to them. No operation runs before: the scan can take a renamed file for one deleted and
   another created, and the event, which tells that it is the same one, then cancels its
   deletion.
+  A file or a folder that left its path since it was listed cannot be compared: it is looked for
+  where the renames took it, and what a folder holds is then queued like that of a new one.
 
 ## Safety net
 

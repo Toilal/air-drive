@@ -13,7 +13,9 @@ mod moves;
 pub mod pause;
 pub mod runtime;
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -127,7 +129,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     //     changes are recovered separately by the change poller from the
     //     persisted cursor.
     crate::reconcile::resume_local_renames(&ctx.db, ctx.mapping_id, &ctx.local_root).await?;
-    match crate::reconcile::startup_local_scan(
+    let gone = match crate::reconcile::startup_local_scan(
         &ctx.db,
         ctx.mapping_id,
         &ctx.local_root,
@@ -136,14 +138,23 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     )
     .await
     {
-        Ok(0) => {}
-        Ok(n) => tracing::info!(replayed = n, "startup scan: replayed local changes"),
-        Err(e) => tracing::warn!(error = %e, "startup local scan failed; continuing"),
-    }
-
+        Ok(scanned) => {
+            if scanned.replayed > 0 {
+                tracing::info!(
+                    replayed = scanned.replayed,
+                    "startup scan: replayed local changes"
+                );
+            }
+            scanned.gone
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "startup local scan failed; continuing");
+            BTreeSet::new()
+        }
+    };
     // Before any operation runs: the scan takes what was renamed meanwhile for deleted and
     // created, until its event tells.
-    catch_up(&ctx, &mut watcher_rx, &cancel).await;
+    catch_up(&ctx, &mut watcher_rx, gone, &cancel).await;
 
     // 2. Debounce.
     let raw_forwarder = forward_channel(watcher_rx, raw_tx, cancel.clone());
@@ -352,13 +363,17 @@ async fn join_until_deadline<T>(
 const CATCH_UP_LIMIT: Duration = Duration::from_secs(5);
 
 /// Apply what happened during the start-up scan, up to the first pause as long as the window
-/// of the debouncer.
+/// of the debouncer. `gone` is what the scan could not compare ([`Scanned::gone`]): it is
+/// looked for where the renames took it.
+///
+/// [`Scanned::gone`]: crate::reconcile::Scanned::gone
 async fn catch_up(
     ctx: &DaemonContext,
     rx: &mut mpsc::UnboundedReceiver<WatchEvent>,
+    mut gone: BTreeSet<PathBuf>,
     cancel: &CancellationToken,
 ) {
-    if rx.is_empty() {
+    if rx.is_empty() && gone.is_empty() {
         return;
     }
     let mut events = Vec::new();
@@ -369,7 +384,13 @@ async fn catch_up(
     {
         events.push(ev);
     }
-    for ev in debounce::coalesce(events) {
+    for ev in &events {
+        if let WatchEvent::Renamed { from, to } = ev {
+            follow_rename(&mut gone, from, to);
+        }
+    }
+    let found = gone.into_iter().map(WatchEvent::Created);
+    for ev in debounce::coalesce(events).into_iter().chain(found) {
         if cancel.is_cancelled() {
             return;
         }
@@ -377,6 +398,22 @@ async fn catch_up(
             continuous::apply_local(ev, &ctx.db, ctx.mapping_id, &ctx.local_root, ctx.symlinks);
         if let Err(e) = applied.await {
             tracing::warn!(error = %e, "apply_local failed");
+        }
+    }
+}
+
+/// Give the paths at or below `from` their place at or below `to`.
+fn follow_rename(paths: &mut BTreeSet<PathBuf>, from: &Path, to: &Path) {
+    let below = paths.range::<Path, _>((Bound::Included(from), Bound::Unbounded));
+    let moved: Vec<PathBuf> = below
+        .take_while(|path| path.starts_with(from))
+        .cloned()
+        .collect();
+    for path in moved {
+        paths.remove(&path);
+        if let Ok(rest) = path.strip_prefix(from) {
+            // Joining an empty path would add a separator.
+            paths.insert(to.join(rest).components().collect());
         }
     }
 }
@@ -425,5 +462,29 @@ async fn wait_for_shutdown_signal() {
     tokio::select! {
         _ = sigterm.recv() => {}
         _ = sigint.recv() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_follow_the_renames_of_what_is_above_them() {
+        let paths = |paths: &[&str]| -> BTreeSet<PathBuf> {
+            paths
+                .iter()
+                .map(|path| Path::new("/r").join(path))
+                .collect()
+        };
+        let mut gone = paths(&["d", "d/a", "d/sub/b", "d.txt", "e/a"]);
+        follow_rename(&mut gone, Path::new("/r/d"), Path::new("/r/k/m"));
+        assert_eq!(gone, paths(&["k/m", "k/m/a", "k/m/sub/b", "d.txt", "e/a"]));
+        follow_rename(&mut gone, Path::new("/r/k"), Path::new("/r/d"));
+        assert_eq!(gone, paths(&["d/m", "d/m/a", "d/m/sub/b", "d.txt", "e/a"]));
+        assert!(
+            gone.iter()
+                .all(|path| !path.to_str().unwrap().ends_with('/'))
+        );
     }
 }
