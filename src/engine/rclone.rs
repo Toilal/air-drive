@@ -335,8 +335,12 @@ impl SyncEngine for RcloneEngine {
         id: &str,
     ) -> Result<RemoteFile> {
         let mut source = tokio::fs::File::open(local).await?;
-        // Drive finds the type by itself when the name does not tell it.
-        let mime = mime_guess::from_path(name).first_raw().map(str::to_owned);
+        // Drive finds the type by itself when the name does not tell it. A `.gdoc` is a
+        // file like any other: with the type its name tells, Drive would make a document of it.
+        let mime = mime_guess::from_path(name)
+            .first_raw()
+            .filter(|mime| !crate::reconcile::shortcut::is_native(mime))
+            .map(str::to_owned);
         let mut metadata = content_metadata(&source, mime).await?;
         metadata.insert("id".to_owned(), id.into());
         metadata.insert("name".to_owned(), name.into());
@@ -783,6 +787,35 @@ mod tests {
         // No DELETE mock is mounted: if the engine issued one, wiremock would 404
         // and `delete_remote` would error. A clean return proves it PATCHed.
         engine.delete_remote("file-abc", None).await.unwrap();
+    }
+
+    /// Drive would make a Google document of a file sent with such a type.
+    #[tokio::test]
+    async fn upload_leaves_out_the_type_of_a_google_document() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let refused = ResponseTemplate::new(400);
+        let mock = Mock::given(method("POST")).respond_with(refused);
+        mock.mount(&server).await;
+        let token = Arc::new(StaticToken::new("t"));
+        let http = DriveHttp::with_bases(token.clone(), server.uri(), server.uri()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (root, mode) = (dir.path().to_owned(), RemoteDeleteMode::Trash);
+        let engine = RcloneEngine::new(dummy_binary(), token, None, None, root, http, mode);
+        let local = dir.path().join("local");
+        std::fs::write(&local, b"{}").unwrap();
+        for name in ["a.gdoc", "a.gsheet", "a.gslides"] {
+            engine
+                .upload(&local, "folder", name, "new")
+                .await
+                .unwrap_err();
+        }
+        for request in server.received_requests().await.unwrap() {
+            let body = String::from_utf8_lossy(&request.body).into_owned();
+            assert!(!body.contains("mimeType"), "{body}");
+        }
     }
 
     #[tokio::test]
