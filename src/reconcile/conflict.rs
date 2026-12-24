@@ -29,10 +29,11 @@
 //! `conflict_record`, or a folder above it, the row is removed and the file's sync
 //! proceeds normally.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::engine::RemoteFile;
-use crate::engine::staging::is_there;
+use crate::engine::staging::{is_there, rename_to_free_path};
 use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::conflicts;
@@ -143,7 +144,7 @@ pub async fn drop_unmade(db: &Db, local_root: &Path, item: &SyncItem) -> Result<
 /// is not that Drive item: its own row, and its Drive file if it has one, are renamed with it
 /// (see [`clashes::set_aside`]). Returns its new path.
 ///
-/// Nothing is changed when it fails.
+/// Nothing is changed when it fails, unless another file has taken the name meanwhile: both stay.
 pub async fn move_aside(
     db: &Db,
     mapping_id: MappingId,
@@ -169,7 +170,7 @@ pub async fn move_aside(
 /// Keep the new local file of `item` as the local version of a conflict with `file`, which was
 /// just created on Drive under that name and is downloaded there.
 ///
-/// Nothing is changed when it fails.
+/// Nothing is changed when it fails, unless another file has taken the name meanwhile: both stay.
 pub async fn give_name_to(
     db: &Db,
     local_root: &Path,
@@ -234,7 +235,7 @@ impl<'a> NotedRename<'a> {
     }
 
     async fn undo(&self) -> Result<()> {
-        tokio::fs::rename(&self.copy, self.original).await?;
+        rename_to_free_path(&self.copy, self.original)?;
         self.forget().await;
         Ok(())
     }
@@ -268,13 +269,16 @@ pub async fn undo_noted_renames(db: &Db, mapping_id: MappingId, local_root: &Pat
                 .await?
                 .is_none()
         {
-            if let Err(e) = tokio::fs::rename(&copy, &original).await {
-                tracing::warn!(error = %e, canonical = %from, conflict = %to,
-                    "could not give its name back to a file set aside before a stop");
-                continue;
+            match rename_to_free_path(&copy, &original) {
+                Ok(()) => tracing::info!(canonical = %from, conflict = %to,
+                    "gave its name back to a file set aside before a stop"),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, canonical = %from, conflict = %to,
+                        "could not give its name back to a file set aside before a stop");
+                    continue;
+                }
             }
-            tracing::info!(canonical = %from, conflict = %to,
-                "gave its name back to a file set aside before a stop");
         }
         conflicts::forget_rename(conn, mapping_id, &to).await?;
     }
@@ -641,6 +645,22 @@ mod tests {
                 assert_eq!(open, [], "{step}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_saved_while_another_is_set_aside_is_not_replaced() {
+        let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
+        let mapping = doc(&db, item).await.mapping_id;
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("doc.txt");
+        std::fs::write(&path, "mine").unwrap();
+        let made = NotedRename::make(&db, mapping, &root, &path, TS_FIXED).await;
+        let made = made.unwrap();
+        std::fs::write(&path, "saved").unwrap();
+        made.undo().await.unwrap_err();
+        let both = named(&[(&made.to, "mine"), ("doc.txt", "saved")]);
+        assert_eq!(files(&root), both);
     }
 
     /// Its name cannot be told by the state, so its rename is not noted either.
