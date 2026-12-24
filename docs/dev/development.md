@@ -70,6 +70,8 @@ cargo test --test rclone_drive -- --ignored  # e2e (needs real credentials)
   persisted SQLite state (constitution quality gate #5).
 - A mock server is started with `MockServer::builder().start()`. `MockServer::start()` hands over
   one that another test used, and a request of that test can still reach it: clippy refuses it.
+- A test of `tests/integration/continuous_sync.rs` that makes Drive unreachable gives the daemon
+  `T_DRIVE_BACK` to catch up: it can be waiting between two tries when Drive comes back.
 - The test harnesses set `XDG_DATA_HOME` to a folder of the fixture, so that the
   daemon under test never writes to your own desktop trash. Keep it that way in a new
   harness. `tests/integration/desktop_trash.rs` covers deletions coming from Drive.
