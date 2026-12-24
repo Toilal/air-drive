@@ -751,9 +751,16 @@ pub async fn apply_remote(
             )
             .await?;
             // Only once the Download is queued: without it, the start-up scan would take the
-            // file set aside for deleted.
-            if is_conflict {
-                conflict::open_conflict(db, &item, local_root, unix_now()).await?;
+            // file set aside for deleted. It opens the conflict itself when this fails, so the
+            // change is not to be read again, which would queue another one at each poll.
+            if is_conflict
+                && let Err(e) = conflict::open_conflict(db, &item, local_root, unix_now()).await
+            {
+                tracing::warn!(
+                    error = %e,
+                    path = %canonical_local.display(),
+                    "could not open a conflict; leaving it to the download"
+                );
             }
         }
         None => {
@@ -1831,6 +1838,28 @@ mod tests {
             }
         }
         assert_eq!(missing, []);
+    }
+
+    #[tokio::test]
+    async fn a_conflict_that_cannot_be_opened_is_left_to_a_single_download() {
+        let (tmp, db, mapping_id) = setup().await;
+        let conn = db.connection();
+        let id = insert_synced(&db, mapping_id, "a.txt", ItemKind::File).await;
+        items::update_fingerprint(conn, id, Some(2), Some("v0"), 1)
+            .await
+            .unwrap();
+        std::fs::write(tmp.path().join("a.txt"), b"mine").unwrap();
+        let change = restored("a.txt", "a.txt", "text/plain");
+        let sql = "CREATE TRIGGER stop BEFORE INSERT ON conflict_record
+                   BEGIN SELECT RAISE(ABORT, 'stopped'); END";
+        conn.call(move |c| Ok(c.execute_batch(sql)?)).await.unwrap();
+
+        poll(&db, mapping_id, tmp.path(), &change).await;
+
+        let token = cursor::get(conn, mapping_id).await.unwrap();
+        assert!(token.is_some(), "the change would be read again");
+        assert_eq!(queued(&db).await, [Operation::Download]);
+        assert_eq!(std::fs::read(tmp.path().join("a.txt")).unwrap(), b"mine");
     }
 
     /// A folder and a file, with the operation that creates each on Drive.

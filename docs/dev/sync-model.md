@@ -659,7 +659,8 @@ the change is read is not sent over it, and queues that download itself.
 Either way the `download` is queued before the conflict is opened, so the file set aside is not
 taken for deleted at the next start if the daemon stops there. It is not left to the `download`
 alone: the file can be deleted on Drive before that has run, and the edit would go with the
-local file.
+local file. When the conflict cannot be opened, as in a read-only folder, it is left to the
+`download`, which is tried again.
 
 The record is written before the file is renamed, and removed if the rename fails. After a stop
 between the two, the file still has its name, and the conflict is opened again. The record
