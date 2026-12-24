@@ -670,7 +670,7 @@ mod tests {
         drive: Arc<Mutex<FakeDrive>>,
         batches: mpsc::Receiver<RemoteBatch>,
         applied: Applied,
-        cancel: CancellationToken,
+        poller: tokio::task::JoinHandle<Result<()>>,
         _server: MockServer,
     }
 
@@ -757,15 +757,14 @@ mod tests {
             let token = Arc::new(StaticToken::new("t"));
             let http = DriveHttp::with_bases(token, server.uri(), server.uri()).unwrap();
             let (tx, batches) = mpsc::channel(1);
-            let cancel = CancellationToken::new();
-            tokio::spawn(run(
+            let poller = tokio::spawn(run(
                 http,
                 db.clone(),
                 mapping_id,
                 Arc::new(RemoteRoot::new("top".to_owned())),
                 tx,
                 Duration::from_millis(1),
-                cancel.clone(),
+                CancellationToken::new(),
             ));
             Self {
                 _tmp: tmp,
@@ -774,7 +773,7 @@ mod tests {
                 drive,
                 batches,
                 applied: Applied::default(),
-                cancel,
+                poller,
                 _server: server,
             }
         }
@@ -835,8 +834,9 @@ mod tests {
     }
 
     impl Drop for Polled {
+        /// A request tried again later could reach the server of another test, on the same port.
         fn drop(&mut self) {
-            self.cancel.cancel();
+            self.poller.abort();
         }
     }
 
