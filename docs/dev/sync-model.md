@@ -691,8 +691,8 @@ again if there is still one. This comes before the [look for the synced
 files](#none-of-the-synced-files-is-there), and again when they are found after a wait. Nothing is
 renamed when another file has the former path, or when the row of the file has followed it since:
 the copy is then a file like any other. When neither path is on disk, as when it is not mounted,
-the rename stays noted. If the user renamed a folder above the copy meanwhile, it is synced as a
-new file.
+the rename stays noted. If the user renamed a folder above the copy meanwhile, or if the path is
+not UTF-8, which the state cannot tell exactly, the copy is synced as a new file.
 
 The two paths **follow the renames** of either file, or of a folder above it, made locally
 or on Drive, in the transaction that moves the rows (`conflicts::follow`). The user settles

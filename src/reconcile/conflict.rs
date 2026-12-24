@@ -195,11 +195,13 @@ pub async fn give_name_to(
 }
 
 /// The rename of a local file to its conflict name, noted in the state until the conflict is
-/// recorded: after a stop between the two, [`undo_noted_renames`] undoes it.
+/// recorded: after a stop between the two, [`undo_noted_renames`] undoes it. That of a file
+/// whose path is not UTF-8 is not noted, as the state does not tell its exact name.
 struct NotedRename<'a> {
     db: &'a Db,
     mapping_id: MappingId,
-    local_root: &'a Path,
+    original: &'a Path,
+    copy: PathBuf,
     from: String,
     to: String,
 }
@@ -208,20 +210,23 @@ impl<'a> NotedRename<'a> {
     async fn make(
         db: &'a Db,
         mapping_id: MappingId,
-        local_root: &'a Path,
-        path: &Path,
+        local_root: &Path,
+        original: &'a Path,
         now: i64,
     ) -> Result<Self> {
-        let aside = free_conflict_path(path, now);
+        let copy = free_conflict_path(original, now);
         let made = Self {
             db,
             mapping_id,
-            local_root,
-            from: strip_root(path, local_root)?,
-            to: strip_root(&aside, local_root)?,
+            from: strip_root(original, local_root)?,
+            to: strip_root(&copy, local_root)?,
+            original,
+            copy,
         };
-        conflicts::note_rename(db.connection(), mapping_id, &made.from, &made.to).await?;
-        if let Err(e) = tokio::fs::rename(path, &aside).await {
+        if original.to_str().is_some() {
+            conflicts::note_rename(db.connection(), mapping_id, &made.from, &made.to).await?;
+        }
+        if let Err(e) = tokio::fs::rename(original, &made.copy).await {
             made.forget().await;
             return Err(e.into());
         }
@@ -229,8 +234,7 @@ impl<'a> NotedRename<'a> {
     }
 
     async fn undo(&self) -> Result<()> {
-        let (from, to) = (&self.from, &self.to);
-        tokio::fs::rename(self.local_root.join(to), self.local_root.join(from)).await?;
+        tokio::fs::rename(&self.copy, self.original).await?;
         self.forget().await;
         Ok(())
     }
@@ -637,6 +641,26 @@ mod tests {
                 assert_eq!(open, [], "{step}");
             }
         }
+    }
+
+    /// Its name cannot be told by the state, so its rename is not noted either.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_file_whose_name_is_not_utf8_gets_it_back_as_it_was() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
+        let (conn, mapping) = (db.connection(), doc(&db, item).await.mapping_id);
+        let path = tmp.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt"));
+        std::fs::write(&path, "mine").unwrap();
+        let made = NotedRename::make(&db, mapping, tmp.path(), &path, TS_FIXED).await;
+        let made = made.unwrap();
+        assert!(!is_there(&path));
+        let noted = conflicts::noted_renames(conn, mapping).await.unwrap();
+        assert_eq!(noted, []);
+        made.undo().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+        assert!(!is_there(&made.copy));
     }
 
     #[test]
