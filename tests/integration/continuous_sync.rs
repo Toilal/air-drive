@@ -5100,12 +5100,18 @@ const MINE: Option<&[u8]> = Some(b"mine");
 impl Synced {
     /// The local version of the only open conflict, about `original`.
     async fn wait_copy(&self, original: &str) -> String {
-        let opened = wait_until(T_REMOTE_TO_LOCAL, || async { !self.conflicts().is_empty() });
-        assert!(opened.await, "a conflict should be open");
-        let conflicts = self.conflicts();
-        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
-        assert_eq!(conflicts[0].0, original);
-        conflicts[0].1.clone()
+        let mut conflicts = Vec::new();
+        let opened = wait_until(T_REMOTE_TO_LOCAL, || {
+            conflicts = self.conflicts();
+            let is_open = matches!(conflicts.as_slice(), [(path, _)] if path == original);
+            async move { is_open }
+        });
+        let is_open = opened.await;
+        assert!(
+            is_open,
+            "{original} alone should be in conflict: {conflicts:?}"
+        );
+        conflicts.remove(0).1
     }
 
     /// Give a local file a content of its own, and wait until it is on Drive.
