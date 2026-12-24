@@ -1374,11 +1374,13 @@ async fn us1_14_file_created_here_with_the_content_of_its_namesake_is_linked_to_
     let delay = std::time::Duration::from_secs(3);
     let daemon = launch_until_asked(&fx, &mock, &id, delay).await;
     fx.populate_local(&[("notes.txt", b"same" as &[u8])]);
+    // The cursor tells that the first sync is over: before that, its row precedes its download.
     let is_linked = common::wait_until(T_SETTLED, || async {
         with_state_db(&fx, |c| {
             let linked = "SELECT EXISTS (SELECT 1 FROM sync_item WHERE relative_path = \
                           'notes.txt' AND remote_id = ?1 AND md5 = ?2) \
-                          AND NOT EXISTS (SELECT 1 FROM pending_operation)";
+                          AND NOT EXISTS (SELECT 1 FROM pending_operation) \
+                          AND EXISTS (SELECT 1 FROM drive_change_cursor)";
             let row = (&id, hex_md5(b"same"));
             c.query_row(linked, row, |r| r.get::<_, bool>(0)).unwrap()
         })
