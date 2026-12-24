@@ -24,9 +24,10 @@
 //!
 //! The user resolves a conflict by deleting one of the two files (or by
 //! merging into one and deleting the other). [`cleanup_on_local_delete`] is
-//! called from the watcher path on `Deleted` events: if the deleted path
-//! is either side of an open `conflict_record`, or a folder above it, the row is
-//! removed and the file's sync proceeds normally.
+//! called from the watcher path on `Deleted` events, and once a deletion made on Drive
+//! has removed the local copy: if the deleted path is either side of an open
+//! `conflict_record`, or a folder above it, the row is removed and the file's sync
+//! proceeds normally.
 
 use std::path::{Path, PathBuf};
 
@@ -228,9 +229,10 @@ pub async fn set_aside(
             || ops::is_queued(db.connection(), item, Operation::Download).await?))
 }
 
-/// Watcher-driven cleanup: when either side of a `conflict_record` is deleted
-/// locally, by itself or with a folder above it, remove the record. Called from
-/// `apply_local` on Deleted events. Silent no-op when the path isn't part of any open conflict.
+/// When either side of a `conflict_record` is deleted locally, by itself or with a folder
+/// above it, remove the record. Called from `apply_local` on Deleted events, and by the
+/// dispatcher for a deletion made on Drive, which no event follows when the file was not on
+/// disk. Silent no-op when the path isn't part of any open conflict.
 pub async fn cleanup_on_local_delete(db: &Db, relative_path: &str) -> Result<()> {
     let is_gone = |path: &str| {
         path.strip_prefix(relative_path)
@@ -243,7 +245,7 @@ pub async fn cleanup_on_local_delete(db: &Db, relative_path: &str) -> Result<()>
             tracing::info!(
                 cleared = relative_path,
                 conflict_id = row.id.0,
-                "conflict resolved — user deleted one side"
+                "conflict resolved — one side was deleted"
             );
         }
     }
