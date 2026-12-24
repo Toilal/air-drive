@@ -1805,6 +1805,23 @@ mod tests {
                 .unwrap();
         }
 
+        /// An operation that fails from now on, unless given up, is not tried again before the
+        /// test makes it due, however long the dispatcher runs.
+        async fn hold_retries(&self) {
+            let sql = format!(
+                "CREATE TRIGGER hold_retries AFTER UPDATE OF next_attempt_at ON pending_operation
+                 WHEN NEW.next_attempt_at NOT IN (1, {PARKED_FOREVER})
+                 BEGIN
+                     UPDATE pending_operation SET next_attempt_at = unixepoch() + 3600
+                     WHERE id = NEW.id;
+                 END"
+            );
+            let conn = self.q.db.connection();
+            conn.call(move |c| Ok(c.execute_batch(&sql)?))
+                .await
+                .unwrap();
+        }
+
         async fn queued(&self) -> Vec<PendingOperation> {
             ops::all(self.q.db.connection()).await.unwrap()
         }
@@ -2162,6 +2179,7 @@ mod tests {
         })
         .await;
         d.push("a.txt", Operation::RenameRemote).await;
+        d.hold_retries().await;
         for tried in 1..=MAX_ATTEMPTS as usize {
             assert!(ops::given_up(d.q.db.connection()).await.unwrap().is_empty());
             d.set("next_attempt_at", 1).await;
