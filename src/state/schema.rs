@@ -13,7 +13,7 @@
 //! `specs/001-minimal-sync-daemon/data-model.md`.
 
 /// Latest schema version this binary knows how to apply.
-pub const LATEST_VERSION: i64 = 9;
+pub const LATEST_VERSION: i64 = 10;
 
 /// Unconditional bootstrap: ensures `schema_version` exists so the migration runner can
 /// always read it. Idempotent.
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS schema_version (
 /// migrations only carry the **schema additions** of their version.
 pub const MIGRATIONS: &[&str] = &[
     V1_SCHEMA, V2_SCHEMA, V3_SCHEMA, V4_SCHEMA, V5_SCHEMA, V6_SCHEMA, V7_SCHEMA, V8_SCHEMA,
-    V9_SCHEMA,
+    V9_SCHEMA, V10_SCHEMA,
 ];
 
 // `LATEST_VERSION` must equal the number of migrations: the runner derives each
@@ -233,6 +233,17 @@ const V9_SCHEMA: &str = r#"
 ALTER TABLE folder_mapping ADD COLUMN account_email TEXT;
 UPDATE folder_mapping
 SET account_email = (SELECT email FROM account WHERE account.id = folder_mapping.account_id);
+"#;
+
+/// v10 — `conflict_rename`, the local files being renamed for a conflict that is recorded
+/// after the rename. A row left there tells the next start of a rename to undo.
+const V10_SCHEMA: &str = r#"
+CREATE TABLE conflict_rename (
+    mapping_id             INTEGER NOT NULL REFERENCES folder_mapping(id) ON DELETE CASCADE,
+    original_relative_path TEXT NOT NULL,
+    conflict_relative_path TEXT NOT NULL,
+    PRIMARY KEY (mapping_id, conflict_relative_path)
+);
 "#;
 
 /// v3 — persist the original `<remote-folder>` CLI spec on the mapping row.

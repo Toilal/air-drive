@@ -20,7 +20,7 @@ use crate::drive::http::DriveHttp;
 use crate::drive::metadata;
 use crate::drive::root::RemoteRoot;
 use crate::error::{Error, Result};
-use crate::reconcile::{self, Look};
+use crate::reconcile::{self, Look, conflict};
 use crate::state::cursor;
 use crate::state::mapping::FolderMapping;
 use crate::state::{Db, accounts, mapping, meta, unix_now};
@@ -313,6 +313,7 @@ async fn ensure_local_files(
     let conn = db.connection();
     let root = local_root.display();
     let ignored = &cfg.watch.ignore_patterns;
+    conflict::undo_noted_renames(db, mapping_row.id, local_root).await?;
     let missing =
         reconcile::missing_files(db, mapping_row.id, local_root, ignored, cfg.watch.symlinks)
             .await?;
@@ -322,7 +323,10 @@ async fn ensure_local_files(
     let mut told = String::new();
     loop {
         let message = match reconcile::look_for(local_root, &missing) {
-            Look::Found => break,
+            Look::Found => {
+                conflict::undo_noted_renames(db, mapping_row.id, local_root).await?;
+                break;
+            }
             Look::Unknown(why) => format!(
                 "cannot look for the synced files in `{root}`: nothing is synced until one is \
                  found. {why}"
@@ -345,6 +349,8 @@ async fn ensure_local_files(
         }
         told = message;
         tokio::time::sleep(MISSING_FILES_RECHECK).await;
+        // A file set aside is only looked for at its former path.
+        conflict::undo_noted_renames(db, mapping_row.id, local_root).await?;
     }
     if meta::clear_if_mapping(conn, unix_now()).await? {
         tracing::info!("the synced files are back — cleared mapping block");

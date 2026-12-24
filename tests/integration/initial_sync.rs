@@ -2303,6 +2303,26 @@ async fn us1_18_file_set_aside_by_an_interrupted_pass_is_not_set_aside_again() {
     assert_eq!(queued(&fx), 0);
 }
 
+#[tokio::test]
+async fn us1_18_file_renamed_by_a_pass_killed_before_its_conflict_is_recorded_is_set_aside() {
+    let mock = DriveMock::start().await;
+    let root_id = mock.insert_folder(None, "Sync");
+    let notes = mock.insert_folder(Some(&root_id), "notes");
+    mock.insert_file(Some(&notes), "in.txt", b"theirs");
+    let fx = fs_fixture();
+    let renamed = "notes.conflict-20260101T000000Z";
+    fx.populate_local(&[(renamed, b"mine" as &[u8])]);
+    seed(&fx, &root_id);
+    fx.note_rename("notes", renamed).await;
+
+    start(&fx, &mock);
+    let copy = copy_of(&fx, "notes");
+    let expected = sorted(&[("notes/in.txt", "theirs"), (&copy, "mine")]);
+    assert_eq!(fx.walk_local(), expected);
+    assert_eq!(on_drive(&mock, &root_id), expected);
+    assert_eq!(queued(&fx), 0);
+}
+
 /// Start again a first pass that had synced `notes`, now that Drive has a folder of that name
 /// too, and the file is `here` on the computer and `there` on Drive. Wait for the conflict copy,
 /// still that Drive file, to have the content `last` on both sides. When it `is_interrupted`,

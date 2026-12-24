@@ -168,6 +168,39 @@ async fn an_empty_folder_stops_everything_until_the_files_are_back() {
     assert!(daemon.shutdown().await.success());
 }
 
+/// The only file of the folder was set aside by a daemon killed before it recorded the conflict.
+#[tokio::test]
+async fn a_file_set_aside_before_a_stop_is_not_missing() {
+    for is_mounted in [true, false] {
+        let s = Synced::new().await;
+        std::fs::remove_dir_all(s.fx.local_dir.join("d")).unwrap();
+        with_state_db(&s.fx, |c| {
+            c.execute("DELETE FROM sync_item WHERE relative_path != 'a.txt'", [])
+                .unwrap()
+        });
+        let copy = "a.conflict-20260101T000000Z.txt";
+        s.fx.note_rename("a.txt", copy).await;
+        let path = |name: &str| s.fx.local_dir.join(name);
+        std::fs::rename(path("a.txt"), path(copy)).unwrap();
+        if !is_mounted {
+            s.unmount();
+        }
+
+        let daemon = s.launch();
+        if !is_mounted {
+            assert!(s.is_blocked().await, "{}", s.status());
+            s.mount();
+        }
+        let socket = s.fx.config_dir.join("runtime/control.sock");
+        let is_started = wait_until(T_BACK, || async { socket.exists() }).await;
+        assert!(is_started, "mounted: {is_mounted}, {}", s.status());
+        assert!(s.status()["last_error"].is_null());
+        assert_eq!(s.fx.walk_local(), [("a.txt".to_owned(), b"a".to_vec())]);
+        assert!(daemon.shutdown().await.success());
+        assert!(!s.mock.state.lock().unwrap().files[&s.ids[0]].trashed);
+    }
+}
+
 /// Neither what is at the mount point at start, nor what appears there while the daemon is
 /// blocked, stands for the synced files.
 #[tokio::test]

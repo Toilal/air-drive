@@ -65,6 +65,7 @@ pub async fn set_aside(
             let keeper = keeper.unwrap_or(holder);
             conflicts::reopen(&tx, holder, keeper, &from, &to, now)?;
         }
+        conflicts::forget_noted(&tx, mapping_id, &to)?;
         tx.commit()?;
         Ok(())
     })
@@ -121,6 +122,7 @@ pub async fn give_name_to(
         });
         ops::insert(&tx, keeper, Operation::Download, Some(&payload), now)?;
         conflicts::reopen(&tx, keeper, keeper, &from, &to, now)?;
+        conflicts::forget_noted(&tx, MappingId(mapping_id), &to)?;
         tx.commit()?;
         Ok(true)
     })
