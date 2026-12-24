@@ -684,7 +684,8 @@ taken the place of that one on the computer.
 The two paths **follow the renames** of either file, or of a folder above it, made locally
 or on Drive, in the transaction that moves the rows (`conflicts::follow`). The user settles
 a conflict by leaving a single file: it is closed when one of them is deleted, with its
-folder or not, or renamed over the other.
+folder or not, or renamed over the other. A `delete_local` closes it too, once it has removed
+the item: nothing is reported for a version from Drive trashed there before its `download`.
 
 Detection compares three fingerprints: the local file's **current** md5, the
 **last-synced** md5 (`sync_item`), and the **remote** md5. A conflict is opened

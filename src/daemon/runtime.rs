@@ -760,6 +760,7 @@ async fn execute(
                 }
                 return Err(e);
             }
+            conflict::cleanup_on_local_delete(db, &item.relative_path).await?;
             match item.kind {
                 items::ItemKind::Dir => {
                     items::settle_deleted_subtree(

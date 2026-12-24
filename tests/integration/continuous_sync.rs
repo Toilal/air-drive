@@ -3483,16 +3483,43 @@ async fn us2_20_edit_of_a_file_changed_then_deleted_on_drive_stays_on_disk() {
             });
         }
         s.wait_queued("delete_local", 1).await;
+        assert_eq!(s.conflicts().len(), 1, "removed: {is_removed}");
         s.release(Held::Paused);
         s.nothing_waits().await;
+        assert_eq!(s.conflicts(), [], "removed: {is_removed}");
         let left = s.fx.walk_local();
         let [(name, content)] = left.as_slice() else {
             panic!("removed: {is_removed}, {left:?}");
         };
         assert!(name.starts_with("a.conflict-"), "{name}");
         assert_eq!(content, b"mine");
+        let sent = (name.clone(), "new".to_owned(), Some(b"mine".to_vec()));
+        assert_eq!(s.live(), [sent], "removed: {is_removed}");
         s.stop().await;
     }
+}
+
+#[tokio::test]
+async fn us2_20_conflict_is_closed_with_its_folder_trashed_on_drive_not_with_another_file() {
+    let mut s = Synced::start_held(&["d/", "d/a.txt", "d/b.txt"], Held::Paused).await;
+    s.downloads(|d| d.failing = true);
+    let copy = s.open_conflict("d/a.txt").await;
+    let trash = |was: &str| {
+        let mut st = s.mock.state.lock().unwrap();
+        st.files.get_mut(&s.ids[was]).unwrap().trashed = true;
+        st.trash_below(&s.ids[was]);
+        s.report(&mut st, &s.ids[was]);
+    };
+    trash("d/b.txt");
+    s.wait_queued("delete_local", 1).await;
+    s.release(Held::Paused);
+    s.wait_queued("delete_local", 0).await;
+    assert!(!s.local("d/b.txt").exists());
+    assert_eq!(s.conflicts(), [("d/a.txt".to_owned(), format!("d/{copy}"))]);
+    trash("d");
+    s.wait_conflicts(&[]).await;
+    assert!(!s.local("d").exists());
+    s.stop().await;
 }
 
 // ---------------------------------------------------------------------------
