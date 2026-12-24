@@ -3227,7 +3227,7 @@ impl Synced {
         with_state_db(&self.fx, |c| {
             c.execute_batch(
                 "DROP TRIGGER hold_retries;
-                 UPDATE pending_operation SET next_attempt_at = 0",
+                 UPDATE pending_operation SET next_attempt_at = unixepoch()",
             )
         })
         .unwrap();
@@ -3701,9 +3701,17 @@ async fn us2_23_daemon_killed_during_a_creation_leaves_a_single_file() {
 async fn us2_23_new_file_under_the_former_name_of_one_whose_creation_got_no_answer() {
     let s = Synced::paused_after_a_creation_without_an_answer().await;
     s.rename_seen("a.txt", "b.txt").await;
-    s.retry_later("upload");
     s.write("a.txt", b"v1");
-    s.wait_row("a.txt").await;
+    s.wait_queued("upload", 2).await;
+    with_state_db(&s.fx, |c| {
+        c.execute(
+            "UPDATE pending_operation SET next_attempt_at = unixepoch() + 5
+             WHERE op = 'upload' AND sync_item_id =
+                   (SELECT id FROM sync_item WHERE relative_path = 'b.txt')",
+            [],
+        )
+    })
+    .unwrap();
     s.cli("resume");
     s.nothing_waits().await;
     assert_eq!(s.conflicts(), []);
