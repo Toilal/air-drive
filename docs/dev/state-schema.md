@@ -16,7 +16,7 @@ sibling `src/state/*.rs` files.
 - `MIGRATIONS` is a **forward-only** ladder: `MIGRATIONS[i]` moves the DB from
   version `i` to `i + 1`. Each migration carries only the schema additions of
   its version.
-- The current `LATEST_VERSION` is **9**.
+- The current `LATEST_VERSION` is **10**.
 
 | Version | Adds                                                                                  |
 | ------- | ------------------------------------------------------------------------------------- |
@@ -29,6 +29,7 @@ sibling `src/state/*.rs` files.
 | v7      | Data-only repair, no schema change. Promotes to `synced` every `pending_local` / `pending_remote` `sync_item` that is linked to Drive (`remote_id` set), has been transferred (`last_synced_at > 0`) and has no queued `pending_operation`. Rows created by continuous sync used to stay `pending_local` after a successful upload/download, so the shell overlay showed them as syncing forever. |
 | v8      | Data-only repair, no schema change. Promotes to `synced` every `pending_local` / `pending_remote` **folder** row (`kind = 'dir'`) linked to Drive with no queued `pending_operation`. Folders created locally stayed `pending_local` once created on Drive; v7 skipped them because folders keep `last_synced_at = 0`. |
 | v9      | `folder_mapping.account_email` — the account the folders were mapped with, filled with the linked one. The `account` row is updated in place when another account is linked, so `account_id` does not tell that it changed. |
+| v10     | `conflict_rename` — the local files being renamed for a conflict that is recorded after the rename, for the next start to undo a rename whose conflict was not. |
 
 To add a schema change: append a new `Vn_SCHEMA` constant, push it onto
 `MIGRATIONS`, and bump `LATEST_VERSION`. Never edit a shipped migration in place.
@@ -54,7 +55,7 @@ The linked Google Drive account.
 
 One local↔remote folder pair. When `air-drive map` changes the account or either folder, the
 transaction that writes the row also empties `drive_change_cursor`, `sync_item`,
-`pending_operation` and `conflict_record`, and lifts the `remote` or `mapping` block of `state_meta`.
+`pending_operation`, `conflict_record` and `conflict_rename`, and lifts the `remote` or `mapping` block of `state_meta`.
 
 | Column               | Type    | Notes                                                |
 | -------------------- | ------- | ---------------------------------------------------- |
@@ -113,6 +114,20 @@ One row per file modified on both sides.
 | `original_relative_path` | TEXT    | The path that diverged.                     |
 | `conflict_relative_path` | TEXT    | The renamed sibling preserving the loser.   |
 | `detected_at`            | INTEGER | Unix epoch.                                 |
+
+### `conflict_rename`
+
+(v10) One row per local file being renamed to its conflict name, written before the rename and
+removed in the transaction that records the conflict. One found at start is that of a rename to
+undo.
+
+| Column                   | Type    | Notes                                          |
+| ------------------------ | ------- | ---------------------------------------------- |
+| `mapping_id`             | INTEGER | FK → `folder_mapping(id)` `ON DELETE CASCADE`. |
+| `original_relative_path` | TEXT    | The path of the file.                          |
+| `conflict_relative_path` | TEXT    | The path it is renamed to.                     |
+
+Primary key on `(mapping_id, conflict_relative_path)`.
 
 ### `drive_change_cursor`
 

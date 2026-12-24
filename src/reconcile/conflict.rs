@@ -29,10 +29,11 @@
 //! `conflict_record`, or a folder above it, the row is removed and the file's sync
 //! proceeds normally.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::engine::RemoteFile;
-use crate::engine::staging::is_there;
+use crate::engine::staging::{is_there, rename_to_free_path};
 use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::conflicts;
@@ -143,7 +144,7 @@ pub async fn drop_unmade(db: &Db, local_root: &Path, item: &SyncItem) -> Result<
 /// is not that Drive item: its own row, and its Drive file if it has one, are renamed with it
 /// (see [`clashes::set_aside`]). Returns its new path.
 ///
-/// Nothing is changed when it fails.
+/// Nothing is changed when it fails, unless another file has taken the name meanwhile: both stay.
 pub async fn move_aside(
     db: &Db,
     mapping_id: MappingId,
@@ -152,12 +153,10 @@ pub async fn move_aside(
     keeper: Option<ItemId>,
 ) -> Result<String> {
     let now = unix_now();
-    let aside = free_conflict_path(path, now);
-    let from = strip_root(path, local_root)?;
-    let to = strip_root(&aside, local_root)?;
-    tokio::fs::rename(path, &aside).await?;
-    if let Err(e) = clashes::set_aside(db.connection(), mapping_id, keeper, &from, &to, now).await {
-        tokio::fs::rename(&aside, path).await?;
+    let made = NotedRename::make(db, mapping_id, local_root, path, now).await?;
+    let (from, to) = (&made.from, &made.to);
+    if let Err(e) = clashes::set_aside(db.connection(), mapping_id, keeper, from, to, now).await {
+        made.undo().await?;
         return Err(e);
     }
     tracing::warn!(
@@ -165,36 +164,124 @@ pub async fn move_aside(
         conflict = %to,
         "an item of Drive takes the name of a local file, which is kept as a conflict"
     );
-    Ok(to)
+    Ok(made.to)
 }
 
-/// Keep the new local file at `path`, that of `item`, as the local version of a conflict with
-/// `file`, which was just created on Drive under that name and is downloaded there.
+/// Keep the new local file of `item` as the local version of a conflict with `file`, which was
+/// just created on Drive under that name and is downloaded there.
 ///
-/// Nothing is changed when it fails.
+/// Nothing is changed when it fails, unless another file has taken the name meanwhile: both stay.
 pub async fn give_name_to(
     db: &Db,
     local_root: &Path,
-    item: ItemId,
-    path: &str,
+    item: &SyncItem,
     file: &RemoteFile,
 ) -> Result<()> {
     let now = unix_now();
+    let path = &item.relative_path;
     let local = local_root.join(path);
-    let aside = free_conflict_path(&local, now);
-    let to = strip_root(&aside, local_root)?;
-    tokio::fs::rename(&local, &aside).await?;
-    let given = clashes::give_name_to(db.connection(), item, (path, &to), file, now).await;
+    let made = NotedRename::make(db, item.mapping_id, local_root, &local, now).await?;
+    let given = clashes::give_name_to(db.connection(), item.id, (path, &made.to), file, now).await;
     if !matches!(given, Ok(true)) {
-        tokio::fs::rename(&aside, &local).await?;
+        made.undo().await?;
         given?;
         return Err(Error::Mapping(format!("{path} has just changed")));
     }
     tracing::warn!(
         canonical = %path,
-        conflict = %to,
+        conflict = %made.to,
         "a file just created on Drive has the name of a new local one, which is kept as a conflict"
     );
+    Ok(())
+}
+
+/// The rename of a local file to its conflict name, noted in the state until the conflict is
+/// recorded: after a stop between the two, [`undo_noted_renames`] undoes it. That of a file
+/// whose path is not UTF-8 is not noted, as the state does not tell its exact name.
+struct NotedRename<'a> {
+    db: &'a Db,
+    mapping_id: MappingId,
+    original: &'a Path,
+    copy: PathBuf,
+    from: String,
+    to: String,
+}
+
+impl<'a> NotedRename<'a> {
+    async fn make(
+        db: &'a Db,
+        mapping_id: MappingId,
+        local_root: &Path,
+        original: &'a Path,
+        now: i64,
+    ) -> Result<Self> {
+        let copy = free_conflict_path(original, now);
+        let made = Self {
+            db,
+            mapping_id,
+            from: strip_root(original, local_root)?,
+            to: strip_root(&copy, local_root)?,
+            original,
+            copy,
+        };
+        if original.to_str().is_some() {
+            conflicts::note_rename(db.connection(), mapping_id, &made.from, &made.to).await?;
+        }
+        if let Err(e) = tokio::fs::rename(original, &made.copy).await {
+            made.forget().await;
+            return Err(e.into());
+        }
+        Ok(made)
+    }
+
+    async fn undo(&self) -> Result<()> {
+        rename_to_free_path(&self.copy, self.original)?;
+        self.forget().await;
+        Ok(())
+    }
+
+    /// A note left behind does no harm: its copy is not there.
+    async fn forget(&self) {
+        let conn = self.db.connection();
+        if let Err(e) = conflicts::forget_rename(conn, self.mapping_id, &self.to).await {
+            tracing::warn!(error = %e, conflict = %self.to, "could not forget the rename of a file");
+        }
+    }
+}
+
+/// Give back their name to the files that [`move_aside`] or [`give_name_to`] renamed before the
+/// daemon was stopped, their conflict not being recorded. What set them aside is still to be
+/// done, and opens the conflict again if there is still one.
+///
+/// Must run before anything takes such a rename for one the user made. A file stays where it is
+/// when another one has its name, or once its row has followed it. When neither path is there,
+/// the disk may not be mounted: the rename stays noted.
+pub async fn undo_noted_renames(db: &Db, mapping_id: MappingId, local_root: &Path) -> Result<()> {
+    let conn = db.connection();
+    for (from, to) in conflicts::noted_renames(conn, mapping_id).await? {
+        let (original, copy) = (local_root.join(&from), local_root.join(&to));
+        let (is_original_there, is_copy_there) = (is_there(&original), is_there(&copy));
+        if !is_original_there && !is_copy_there {
+            continue;
+        }
+        if !is_original_there
+            && items::get_by_relative_path(conn, mapping_id, &to)
+                .await?
+                .is_none()
+        {
+            match rename_to_free_path(&copy, &original) {
+                Ok(()) => tracing::info!(canonical = %from, conflict = %to,
+                    "gave its name back to a file set aside before a stop"),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, canonical = %from, conflict = %to,
+                        "could not give its name back to a file set aside before a stop");
+                    continue;
+                }
+            }
+        }
+        conflicts::forget_rename(conn, mapping_id, &to).await?;
+    }
     Ok(())
 }
 
@@ -432,6 +519,168 @@ mod tests {
         let error = open_conflict(&db, &item, tmp.path(), TS_FIXED).await;
         let error = error.unwrap_err().to_string();
         assert!(error.contains("rename"), "{error}");
+    }
+
+    const COPY: &str = "doc.conflict-20260101T000000Z.txt";
+
+    /// What is in the folder `root`, with its content.
+    fn files(root: &Path) -> Vec<(String, String)> {
+        let entries = std::fs::read_dir(root).unwrap().map(|entry| entry.unwrap());
+        let mut files: Vec<_> = entries
+            .map(|entry| {
+                let name = entry.file_name().into_string().unwrap();
+                (name, std::fs::read_to_string(entry.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn named(files: &[(&str, &str)]) -> Vec<(String, String)> {
+        let owned = files.iter().map(|(n, c)| (n.to_string(), c.to_string()));
+        owned.collect()
+    }
+
+    #[tokio::test]
+    async fn a_noted_rename_is_undone_unless_its_name_is_taken_or_its_row_followed() {
+        const BACK: &[(&str, &str)] = &[("doc.txt", "mine")];
+        const ASIDE: &[(&str, &str)] = &[(COPY, "mine")];
+        const BOTH: &[(&str, &str)] = &[(COPY, "mine"), ("doc.txt", "other")];
+        for (before, has_row, after, is_noted) in [
+            (ASIDE, false, BACK, false),
+            (BACK, false, BACK, false),
+            (BOTH, false, BOTH, false),
+            (ASIDE, true, ASIDE, false),
+            (&[], false, &[], true),
+        ] {
+            let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
+            let (conn, mapping) = (db.connection(), doc(&db, item).await.mapping_id);
+            let root = tmp.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            for (name, content) in before {
+                std::fs::write(root.join(name), content).unwrap();
+            }
+            if has_row {
+                items::rename_subtree(conn, mapping, "f", COPY)
+                    .await
+                    .unwrap();
+            }
+            conflicts::note_rename(conn, mapping, "doc.txt", COPY)
+                .await
+                .unwrap();
+            undo_noted_renames(&db, mapping, &root).await.unwrap();
+            assert_eq!(files(&root), named(after), "{before:?} {has_row}");
+            let noted = conflicts::noted_renames(conn, mapping).await.unwrap();
+            assert_eq!(!noted.is_empty(), is_noted, "{before:?} {has_row}");
+        }
+    }
+
+    /// Set aside the file of `item`, at `f`, in one of the two ways.
+    async fn set_aside_as(db: &Db, root: &Path, item: ItemId, is_given: bool) -> Result<()> {
+        let item = items::get_by_id(db.connection(), item).await?.unwrap();
+        if is_given {
+            let file = RemoteFile {
+                id: "theirs".to_owned(),
+                mime: "text/plain".to_owned(),
+                size: 6,
+                md5: Some("md5".to_owned()),
+            };
+            return give_name_to(db, root, &item, &file).await;
+        }
+        let path = root.join("f");
+        move_aside(db, item.mapping_id, root, &path, None)
+            .await
+            .map(drop)
+    }
+
+    #[tokio::test]
+    async fn a_file_set_aside_leaves_no_rename_to_undo() {
+        for is_given in [false, true] {
+            let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
+            let mapping = doc(&db, item).await.mapping_id;
+            let root = tmp.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("f"), "mine").unwrap();
+            set_aside_as(&db, &root, item, is_given).await.unwrap();
+            let conn = db.connection();
+            let noted = conflicts::noted_renames(conn, mapping).await.unwrap();
+            assert_eq!(noted, []);
+            let open = conflicts::list_unresolved(conn).await.unwrap();
+            let [conflict] = open.as_slice() else {
+                panic!("{open:?}");
+            };
+            let copy = conflict.conflict_relative_path.as_str();
+            assert_eq!(files(&root), named(&[(copy, "mine")]));
+        }
+    }
+
+    /// At each step: the rename is noted, made, and its conflict recorded.
+    #[tokio::test]
+    async fn a_file_that_cannot_be_set_aside_keeps_its_name() {
+        for is_given in [false, true] {
+            for step in ["conflict_rename", "disk", "conflict_record"] {
+                let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
+                let mapping = doc(&db, item).await.mapping_id;
+                let root = tmp.path().join("root");
+                std::fs::create_dir(&root).unwrap();
+                let conn = db.connection();
+                let mut expected = named(&[]);
+                if step != "disk" {
+                    std::fs::write(root.join("f"), "mine").unwrap();
+                    expected = named(&[("f", "mine")]);
+                    let sql = format!(
+                        "CREATE TRIGGER stop BEFORE INSERT ON {step}
+                         BEGIN SELECT RAISE(ABORT, 'stopped'); END"
+                    );
+                    conn.call(move |c| Ok(c.execute_batch(&sql)?))
+                        .await
+                        .unwrap();
+                }
+                let error = set_aside_as(&db, &root, item, is_given).await;
+                assert!(error.is_err(), "{step}");
+                assert_eq!(files(&root), expected, "{step}");
+                let noted = conflicts::noted_renames(conn, mapping).await.unwrap();
+                assert_eq!(noted, [], "{step}");
+                let open = conflicts::list_unresolved(conn).await.unwrap();
+                assert_eq!(open, [], "{step}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_saved_while_another_is_set_aside_is_not_replaced() {
+        let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
+        let mapping = doc(&db, item).await.mapping_id;
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("doc.txt");
+        std::fs::write(&path, "mine").unwrap();
+        let made = NotedRename::make(&db, mapping, &root, &path, TS_FIXED).await;
+        let made = made.unwrap();
+        std::fs::write(&path, "saved").unwrap();
+        made.undo().await.unwrap_err();
+        let both = named(&[(&made.to, "mine"), ("doc.txt", "saved")]);
+        assert_eq!(files(&root), both);
+    }
+
+    /// Its name cannot be told by the state, so its rename is not noted either.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_file_whose_name_is_not_utf8_gets_it_back_as_it_was() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
+        let (conn, mapping) = (db.connection(), doc(&db, item).await.mapping_id);
+        let path = tmp.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt"));
+        std::fs::write(&path, "mine").unwrap();
+        let made = NotedRename::make(&db, mapping, tmp.path(), &path, TS_FIXED).await;
+        let made = made.unwrap();
+        assert!(!is_there(&path));
+        let noted = conflicts::noted_renames(conn, mapping).await.unwrap();
+        assert_eq!(noted, []);
+        made.undo().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+        assert!(!is_there(&made.copy));
     }
 
     #[test]

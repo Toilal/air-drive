@@ -86,8 +86,8 @@ pub async fn replace(
 }
 
 /// Forget how far the sync of `mapping_id` went, so that the next start makes a first
-/// sync: the change cursor, the rows with their operations and conflicts, and the block
-/// set when the Drive folder was removed or the synced files were missing.
+/// sync: the change cursor, the rows with their operations and conflicts, the renames made for
+/// a conflict not recorded yet, and the block set when the Drive folder was removed or the synced files were missing.
 pub fn reset_sync_state(c: &rusqlite::Connection, mapping_id: MappingId) -> rusqlite::Result<()> {
     c.execute(
         "DELETE FROM drive_change_cursor WHERE mapping_id = ?1",
@@ -96,6 +96,10 @@ pub fn reset_sync_state(c: &rusqlite::Connection, mapping_id: MappingId) -> rusq
     // The queued operations and the conflicts go with their row (`ON DELETE CASCADE`).
     c.execute(
         "DELETE FROM sync_item WHERE mapping_id = ?1",
+        params![mapping_id.0],
+    )?;
+    c.execute(
+        "DELETE FROM conflict_rename WHERE mapping_id = ?1",
         params![mapping_id.0],
     )?;
     c.execute(
@@ -285,7 +289,8 @@ mod tests {
                      VALUES (1, 'delete_remote', 0, 0);
                  INSERT INTO conflict_record
                      (sync_item_id, original_relative_path, conflict_relative_path, detected_at)
-                     VALUES (1, 'f', 'f2', 0);",
+                     VALUES (1, 'f', 'f2', 0);
+                 INSERT INTO conflict_rename VALUES (1, 'f', 'f2');",
             )?;
             Ok(())
         })
@@ -301,6 +306,7 @@ mod tests {
                     "SELECT (SELECT COUNT(*) FROM sync_item)
                           + (SELECT COUNT(*) FROM pending_operation)
                           + (SELECT COUNT(*) FROM conflict_record)
+                          + (SELECT COUNT(*) FROM conflict_rename)
                           + (SELECT COUNT(*) FROM drive_change_cursor)
                           + (SELECT COUNT(blocked_kind) FROM state_meta)",
                     [],
@@ -314,7 +320,7 @@ mod tests {
         upsert(conn, account_id, "/old", "old-id", Some("name"), None, 2)
             .await
             .unwrap();
-        assert_eq!(left().await, 5);
+        assert_eq!(left().await, 6);
 
         replace(conn, account_id, "/new", "old-id", None, None, 3)
             .await

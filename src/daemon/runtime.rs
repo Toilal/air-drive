@@ -1007,7 +1007,7 @@ impl NewFile<'_> {
         let (file, id) = (RemoteFile::from(there.meta), self.item.id);
         let _taking = self.batch_gate.lock().await;
         let Some(md5) = file.md5.as_deref().filter(|md5| self.is_ours(Some(md5))) else {
-            conflict::give_name_to(self.db, self.local_root, id, path, &file).await?;
+            conflict::give_name_to(self.db, self.local_root, self.item, &file).await?;
             return Ok(Some(FirstUpload::Settled));
         };
         if !renames::link_found(self.db.connection(), id, &file.id, path).await? {

@@ -681,6 +681,19 @@ new name if it was not on Drive (`clashes::set_aside`). That `rename_remote` lea
 in its folder on Drive, which may be shared, even when the renamed folder it comes with has
 taken the place of that one on the computer.
 
+In these cases the record comes after the rename, as it goes with changes of the rows. Both
+paths are written in `conflict_rename` before the rename, and removed with the transaction that
+records the conflict, or once the file has its name back after an error. After a stop between the
+two, the next start gives the file its name back (`conflict::undo_noted_renames`), as the scan
+would take the copy for a new file and the file for a deleted one. The operation that had set it
+aside is still queued, or the initial reconciliation still to be made, and opens the conflict
+again if there is still one. This comes before the [look for the synced
+files](#none-of-the-synced-files-is-there), and again when they are found after a wait. Nothing is
+renamed when another file has the former path, or when the row of the file has followed it since:
+the copy is then a file like any other. When neither path is on disk, as when it is not mounted,
+the rename stays noted. If the user renamed a folder above the copy meanwhile, or if the path is
+not UTF-8, which the state cannot tell exactly, the copy is synced as a new file.
+
 The two paths **follow the renames** of either file, or of a folder above it, made locally
 or on Drive, in the transaction that moves the rows (`conflicts::follow`). The user settles
 a conflict by leaving a single file: it is closed when one of them is deleted, with its

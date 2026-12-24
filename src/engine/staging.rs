@@ -54,6 +54,25 @@ pub fn is_there(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// Rename a file, and fail with [`AlreadyExists`](std::io::ErrorKind::AlreadyExists) when
+/// something is at `to`. Where the system cannot tell in the rename itself, it is looked at just
+/// before.
+pub fn rename_to_free_path(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use nix::errno::Errno;
+        use nix::fcntl::{RenameFlags, renameat2};
+        match renameat2(None, from, None, to, RenameFlags::RENAME_NOREPLACE) {
+            Err(Errno::EINVAL | Errno::ENOSYS) => {}
+            renamed => return Ok(renamed?),
+        }
+    }
+    if is_there(to) {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(from, to)
+}
+
 /// Which file is at a path, and when it was last written: it stays equal as long as the file
 /// is neither replaced nor edited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +247,23 @@ mod tests {
         assert!(p.parent().unwrap().is_dir());
         assert_eq!(p.parent().unwrap().file_name().unwrap(), PARTIAL_DIR);
         assert_eq!(p.file_name().unwrap(), "op-1");
+    }
+
+    #[test]
+    fn a_rename_to_a_free_path_replaces_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name);
+        std::fs::write(path("a"), "a").unwrap();
+        std::fs::write(path("b"), "b").unwrap();
+        std::os::unix::fs::symlink("gone", path("link")).unwrap();
+        for taken in ["b", "link"] {
+            let error = rename_to_free_path(&path("a"), &path(taken)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(std::fs::read(path("b")).unwrap(), b"b");
+        rename_to_free_path(&path("a"), &path("c")).unwrap();
+        assert_eq!(std::fs::read(path("c")).unwrap(), b"a");
+        assert!(!is_there(&path("a")));
     }
 
     #[tokio::test]

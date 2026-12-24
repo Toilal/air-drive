@@ -45,6 +45,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use air_drive::state::mapping::MappingId;
+use air_drive::state::{Db, conflicts};
 use assert_cmd::cargo::CommandCargoExt;
 use md5::{Digest, Md5};
 use serde_json::{Value, json};
@@ -1254,6 +1256,15 @@ impl FsFixture {
     /// Path to the state DB the binary uses under `config_dir`.
     pub fn state_db_path(&self) -> PathBuf {
         self.config_dir.join("state.db")
+    }
+
+    /// Note in the state that `path` is about to be renamed to `copy` for a conflict, as the
+    /// daemon does first.
+    pub async fn note_rename(&self, path: &str, copy: &str) {
+        let db = Db::open(&self.state_db_path()).await.unwrap();
+        conflicts::note_rename(db.connection(), MappingId(1), path, copy)
+            .await
+            .unwrap();
     }
 }
 

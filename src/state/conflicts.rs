@@ -1,4 +1,5 @@
-//! `conflict_record` table — open conflicts surfaced by the status command.
+//! `conflict_record` table — open conflicts surfaced by the status command — and
+//! `conflict_rename` table — the renames made for a conflict that is not recorded yet.
 
 use rusqlite::{Transaction, params};
 use tokio_rusqlite::Connection;
@@ -74,6 +75,66 @@ pub async fn list_unresolved(conn: &Connection) -> Result<Vec<ConflictRecord>> {
     })
     .await
     .map_err(Into::into)
+}
+
+/// Note that the local file at `original` is about to be renamed to `copy`, for a conflict
+/// recorded once it is.
+pub async fn note_rename(
+    conn: &Connection,
+    mapping_id: MappingId,
+    original: &str,
+    copy: &str,
+) -> Result<()> {
+    let (original, copy) = (original.to_owned(), copy.to_owned());
+    conn.call(move |c| {
+        c.execute(
+            "INSERT OR REPLACE INTO conflict_rename
+                (mapping_id, original_relative_path, conflict_relative_path)
+             VALUES (?1, ?2, ?3)",
+            params![mapping_id.0, original, copy],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// The renames noted whose conflict is not recorded: the path of each file and that of its copy.
+pub async fn noted_renames(
+    conn: &Connection,
+    mapping_id: MappingId,
+) -> Result<Vec<(String, String)>> {
+    conn.call(move |c| {
+        let mut stmt = c.prepare(
+            "SELECT original_relative_path, conflict_relative_path FROM conflict_rename
+             WHERE mapping_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([mapping_id.0], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Forget the rename noted to `copy`.
+pub async fn forget_rename(conn: &Connection, mapping_id: MappingId, copy: &str) -> Result<()> {
+    let copy = copy.to_owned();
+    conn.call(move |c| Ok(forget_noted(c, mapping_id, &copy)?))
+        .await
+        .map_err(Into::into)
+}
+
+/// [`forget_rename`], in the transaction that records the conflict.
+pub(super) fn forget_noted(
+    c: &rusqlite::Connection,
+    mapping_id: MappingId,
+    copy: &str,
+) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM conflict_rename WHERE mapping_id = ?1 AND conflict_relative_path = ?2",
+        params![mapping_id.0, copy],
+    )?;
+    Ok(())
 }
 
 /// Give the files of the open conflicts their new path when `from` is renamed to `to`: one

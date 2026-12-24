@@ -17,6 +17,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use air_drive::engine::RemoteFile;
+use air_drive::reconcile::conflict;
+use air_drive::state::Db;
+use air_drive::state::items::{self, SyncItem};
+use air_drive::state::mapping::MappingId;
 use common::{
     ChangeEntry, DaemonProcess, DriveMock, FsFixture, fs_fixture, wait_until, with_state_db,
 };
@@ -5942,6 +5947,125 @@ async fn us2_22_conflict_whose_opening_was_interrupted_is_closed_when_the_edit_i
     s.write("a.txt", b"v0");
     s.run().await;
     s.takes_the_version_from_drive().await;
+}
+
+/// Where a daemon that sets a local file aside is killed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Killed {
+    BeforeTheRename,
+    BeforeTheRecord,
+    AfterTheRecord,
+}
+
+const KILLED: [Killed; 3] = [
+    Killed::BeforeTheRename,
+    Killed::BeforeTheRecord,
+    Killed::AfterTheRecord,
+];
+
+/// The name that a file is given before the record.
+const RENAMED: &str = "a.conflict-20260101T000000Z.txt";
+
+impl Synced {
+    /// Set `a.txt` aside as a daemon killed there does, `record` being all that it does up to the
+    /// record included.
+    async fn killed_while_setting_aside(
+        &self,
+        killed: Killed,
+        record: impl AsyncFnOnce(&Db, SyncItem),
+    ) {
+        if killed == Killed::AfterTheRecord {
+            let db = Db::open(&self.fx.state_db_path()).await.unwrap();
+            let item = items::get_by_relative_path(db.connection(), MappingId(1), "a.txt").await;
+            record(&db, item.unwrap().unwrap()).await;
+            return;
+        }
+        self.fx.note_rename("a.txt", RENAMED).await;
+        if killed == Killed::BeforeTheRecord {
+            self.rename("a.txt", RENAMED);
+        }
+    }
+
+    /// `a.txt` is new here and its `upload` queued, the daemon being stopped.
+    async fn stopped_before_an_upload() -> Self {
+        let mut s = Self::start_held(&[], Held::Paused).await;
+        s.wait_first_poll().await;
+        s.write("a.txt", b"mine");
+        s.wait_queued("upload", 1).await;
+        s.stop().await;
+        s
+    }
+}
+
+#[tokio::test]
+async fn us2_22_synced_file_set_aside_for_a_rename_on_drive_before_a_stop_is_in_conflict() {
+    for killed in KILLED {
+        let mut s = Synced::start(&["a.txt", "b.txt"]).await;
+        s.wait_first_poll().await;
+        s.write_sent("a.txt", b"v1").await;
+        s.cli("pause");
+        s.move_on_drive("b.txt", "", "a.txt");
+        s.wait_queued("rename_local", 1).await;
+        s.stop().await;
+        let root = s.fx.local_dir.clone();
+        s.killed_while_setting_aside(killed, async |db, item| {
+            let keeper = items::get_by_relative_path(db.connection(), item.mapping_id, "b.txt");
+            let keeper = keeper.await.unwrap().map(|keeper| keeper.id);
+            conflict::move_aside(db, item.mapping_id, &root, &root.join("a.txt"), keeper)
+                .await
+                .unwrap();
+        })
+        .await;
+
+        s.run().await;
+        s.nothing_waits().await;
+        let copy = s.wait_copy("a.txt").await;
+        assert!(!s.is_trashed("a.txt"), "{killed:?}");
+        s.converges(&[(&copy, "a.txt", V1), ("a.txt", "b.txt", V0)])
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn us2_22_new_file_set_aside_for_one_of_drive_before_a_stop_is_in_conflict() {
+    for killed in KILLED {
+        let mut s = Synced::stopped_before_an_upload().await;
+        s.create_on_drive_unread("a.txt", b"theirs");
+        let root = s.fx.local_dir.clone();
+        let file = RemoteFile {
+            id: s.ids["a.txt"].clone(),
+            mime: "text/plain".to_owned(),
+            size: 6,
+            md5: Some(common::hex_md5(b"theirs")),
+        };
+        s.killed_while_setting_aside(killed, async |db, item| {
+            conflict::give_name_to(db, &root, &item, &file)
+                .await
+                .unwrap();
+        })
+        .await;
+
+        s.run().await;
+        s.nothing_waits().await;
+        s.report_again().await;
+        s.keeps_both_edits("a.txt").await;
+    }
+}
+
+#[tokio::test]
+async fn us2_22_file_put_in_the_place_of_one_set_aside_before_a_stop_stays_there() {
+    let mut s = Synced::stopped_before_an_upload().await;
+    s.killed_while_setting_aside(Killed::BeforeTheRecord, async |_, _| {})
+        .await;
+    s.write("a.txt", b"other");
+    s.run().await;
+    s.nothing_waits().await;
+    assert_eq!(s.conflicts(), []);
+    s.converges(&[
+        (RENAMED, "new", Some(b"mine")),
+        ("a.txt", "new", Some(b"other")),
+    ])
+    .await;
 }
 
 /// The local version is in the copy, and the one from Drive is not there yet.
