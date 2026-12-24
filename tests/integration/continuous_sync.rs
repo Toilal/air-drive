@@ -725,7 +725,7 @@ async fn us2_5_drop_and_recover_drains_queue() {
     // After the budget exhausts, ops should retry and succeed. We allow ample
     // time because exponential backoff (1 → 16 s with jitter) means even a
     // moderate failure run takes a while.
-    let drained = wait_until(T_RECOVERY, || async {
+    let drained = wait_until(T_DRIVE_BACK, || async {
         let st = mock.state.lock().unwrap();
         let names: Vec<String> = st
             .descendants(&root_id)
@@ -3090,7 +3090,7 @@ async fn us2_19_changes_wait_as_long_as_drive_is_unreachable() {
     assert_eq!(status["pending"]["downloads"], 1, "{status:#}");
 
     s.mock.lift_failures();
-    let recovered = wait_until(T_RECOVERY, || async {
+    let recovered = wait_until(T_DRIVE_BACK, || async {
         let status = s.status();
         status["last_error"].is_null() && status["state"] == "idle"
     });
@@ -5659,12 +5659,12 @@ impl Synced {
         self.rename("b.txt", "c.txt");
         self.mock.lift_failures();
         self.edit_on_drive("a.txt", b"v1");
-        let is_downloaded = wait_until(T_REMOTE_TO_LOCAL, || async {
+        let is_downloaded = wait_until(T_DRIVE_BACK, || async {
             std::fs::read(self.local("a.txt")).unwrap() == b"v1"
         });
         assert!(is_downloaded.await, "a.txt should be downloaded");
         assert_eq!(self.stored_root_and_block().0, self.root_id);
-        let is_renamed = wait_until(T_REMOTE_TO_LOCAL, || async {
+        let is_renamed = wait_until(T_DRIVE_BACK, || async {
             self.remote() == self.expect(&[("a.txt", "a.txt", false), ("b.txt", "c.txt", false)])
         });
         assert!(is_renamed.await, "{:?}", self.remote());
