@@ -4,7 +4,7 @@
 //!
 //! The continuous reconciler sees a remote change with a new md5. If our
 //! `sync_item` recorded fingerprint matches the new remote md5, the change is
-//! an echo of our own write — skipped. If it matches the local file's current
+//! an echo of our own write — skipped. If the local file still has the last-synced
 //! md5, it's a pure remote-side edit — straight Download. The third case is
 //! a conflict: both sides drifted from the last-synced fingerprint
 //! independently.
@@ -13,10 +13,12 @@
 //! makes the same comparison once the bytes have arrived, before it writes them.
 //!
 //! Per Q2 of the clarification round the remote version keeps
-//! the canonical name; the local version is renamed to
-//! `<stem>.conflict-YYYYMMDDTHHMMSSZ.<ext>` and a [`conflict_record`] row
-//! is inserted. Both files then flow through the normal pipelines (Download
-//! for the canonical, Upload for the renamed local).
+//! the canonical name; a [`conflict_record`] row is inserted, then the local version is
+//! renamed to `<stem>.conflict-YYYYMMDDTHHMMSSZ.<ext>`. Both files then flow through the
+//! normal pipelines (Download for the canonical, Upload for the renamed local).
+//!
+//! In both places the Download is queued before the conflict is opened. After a stop at any
+//! step, it runs again, and opens the conflict if the file was not renamed.
 //!
 //! ## Resolution
 //!
@@ -33,7 +35,7 @@ use crate::engine::staging::is_there;
 use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::conflicts;
-use crate::state::items::ItemId;
+use crate::state::items::{self, ItemId, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
 use crate::state::{clashes, unix_now};
@@ -77,57 +79,62 @@ pub fn original_name(name: &str) -> Option<String> {
     (is_time && (ext.is_empty() || ext.starts_with('.'))).then(|| format!("{stem}{ext}"))
 }
 
-/// Rename the canonical local file to its conflict path and record the pair
-/// in `conflict_record`. Returns the conflict path so the caller can also
-/// update the corresponding `sync_item` if needed.
+/// Record the conflict of the local file of `item` with its version of Drive, then rename that
+/// file to its conflict path, which is returned. In that order, a stop between the two leaves a
+/// record to drop (see [`drop_unmade`]), not a copy that no conflict tells of.
 ///
-/// Idempotent on the filesystem side: if the rename fails because the
-/// canonical doesn't exist (e.g. raced with another delete), we still insert
-/// the record — the user will see the conflict in `status` and can decide.
+/// The Download of the version of Drive has to be queued: it is what tells that the file is not
+/// deleted.
 pub async fn open_conflict(
     db: &Db,
-    item_id: ItemId,
-    canonical_local: &Path,
-    canonical_relative: &str,
+    item: &SyncItem,
     local_root: &Path,
     unix_now: i64,
 ) -> Result<PathBuf> {
-    let conflict_local = free_conflict_path(canonical_local, unix_now);
-    if is_there(canonical_local) {
-        std::fs::rename(canonical_local, &conflict_local).map_err(|e| {
-            Error::Mapping(format!(
-                "rename {} → {}: {e}",
-                canonical_local.display(),
-                conflict_local.display()
-            ))
-        })?;
-    } else {
-        tracing::warn!(
-            path = %canonical_local.display(),
-            "conflict raised but local file already gone — recording anyway"
-        );
+    drop_unmade(db, local_root, item).await?;
+    let conn = db.connection();
+    let canonical = item.relative_path.as_str();
+    let canonical_local = local_root.join(canonical);
+    let conflict_local = free_conflict_path(&canonical_local, unix_now);
+    let conflict_relative = strip_root(&conflict_local, local_root)?;
+    let record = conflicts::insert(conn, item.id, canonical, &conflict_relative, unix_now).await?;
+    if let Err(e) = std::fs::rename(&canonical_local, &conflict_local) {
+        if let Err(e) = conflicts::delete(conn, record).await {
+            tracing::warn!(error = %e, canonical, "could not remove the record of a conflict");
+        }
+        return Err(Error::Mapping(format!(
+            "rename {} → {}: {e}",
+            canonical_local.display(),
+            conflict_local.display()
+        )));
     }
-    let conflict_relative = strip_root(&conflict_local, local_root).unwrap_or_else(|_| {
-        conflict_local
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("conflict")
-            .to_owned()
-    });
-    conflicts::insert(
-        db.connection(),
-        item_id,
-        canonical_relative,
-        &conflict_relative,
-        unix_now,
-    )
-    .await?;
     tracing::warn!(
-        canonical = canonical_relative,
+        canonical,
         conflict = conflict_relative.as_str(),
         "opened conflict — both sides will sync, user resolves by deleting one"
     );
     Ok(conflict_local)
+}
+
+/// Drop the conflicts of `item` that [`open_conflict`] recorded before it was stopped, without
+/// having renamed the file.
+///
+/// A copy that was made has a row soon after, which stays until its rename or its deletion is
+/// seen, so one that has no row and is not on disk is taken as never made.
+pub async fn drop_unmade(db: &Db, local_root: &Path, item: &SyncItem) -> Result<()> {
+    let conn = db.connection();
+    for record in conflicts::list_unresolved(conn).await? {
+        let copy = &record.conflict_relative_path;
+        if record.sync_item_id == item.id
+            && !is_there(&local_root.join(copy))
+            && items::get_by_relative_path(conn, item.mapping_id, copy)
+                .await?
+                .is_none()
+        {
+            conflicts::delete(conn, record.id).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Keep the local file at `path` as the local version of a conflict, for `keeper` to take its
@@ -375,20 +382,54 @@ mod tests {
         }
     }
 
+    /// The row of `item`, at `doc.txt`.
+    async fn doc(db: &Db, item: ItemId) -> SyncItem {
+        let conn = db.connection();
+        let row = items::get_by_id(conn, item).await.unwrap().unwrap();
+        SyncItem {
+            relative_path: "doc.txt".to_owned(),
+            ..row
+        }
+    }
+
     #[tokio::test]
     async fn a_second_conflict_in_the_same_second_keeps_the_first_copy() {
         let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
         let root = tmp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        let item = doc(&db, item).await;
         let canonical = root.join("doc.txt");
         for content in ["first", "second"] {
             std::fs::write(&canonical, content).unwrap();
-            let copy = open_conflict(&db, item, &canonical, "doc.txt", &root, TS_FIXED)
-                .await
-                .unwrap();
+            let copy = open_conflict(&db, &item, &root, TS_FIXED).await.unwrap();
             assert_eq!(std::fs::read_to_string(copy).unwrap(), content);
         }
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_not_renamed_has_no_conflict() {
+        let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
+        let item = doc(&db, item).await;
+        open_conflict(&db, &item, tmp.path(), TS_FIXED)
+            .await
+            .unwrap_err();
+        let open = conflicts::list_unresolved(db.connection()).await.unwrap();
+        assert_eq!(open, []);
+    }
+
+    /// The reason of the failure is told, not that its record could not be removed.
+    #[tokio::test]
+    async fn a_conflict_whose_record_stays_tells_why_the_file_was_not_renamed() {
+        let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
+        let item = doc(&db, item).await;
+        let sql = "CREATE TRIGGER stop BEFORE DELETE ON conflict_record
+                   BEGIN SELECT RAISE(ABORT, 'stopped'); END";
+        let conn = db.connection();
+        conn.call(move |c| Ok(c.execute_batch(sql)?)).await.unwrap();
+        let error = open_conflict(&db, &item, tmp.path(), TS_FIXED).await;
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("rename"), "{error}");
     }
 
     #[test]
