@@ -213,7 +213,7 @@ async fn enqueue_local_dir(db: &Db, mapping_id: MappingId, rel: &str) -> Result<
             ops::cancel_remote_delete(db.connection(), &item).await?;
         }
     } else {
-        let new_id = items::insert(
+        items::insert_with_operation(
             db.connection(),
             &NewSyncItem {
                 mapping_id,
@@ -226,11 +226,6 @@ async fn enqueue_local_dir(db: &Db, mapping_id: MappingId, rel: &str) -> Result<
                 last_synced_at: 0,
                 state: ItemState::PendingLocal,
             },
-        )
-        .await?;
-        ops::enqueue(
-            db.connection(),
-            new_id,
             Operation::CreateDirRemote,
             None,
             unix_now(),
@@ -279,7 +274,7 @@ pub(super) async fn queue_new_file(
     rel: &str,
     payload: Option<&str>,
 ) -> Result<()> {
-    let new_id = items::insert(
+    items::insert_with_operation(
         db.connection(),
         &NewSyncItem {
             mapping_id,
@@ -292,11 +287,11 @@ pub(super) async fn queue_new_file(
             last_synced_at: 0,
             state: ItemState::PendingLocal,
         },
+        Operation::Upload,
+        payload,
+        unix_now(),
     )
-    .await?;
-    let op = Operation::Upload;
-    ops::enqueue(db.connection(), new_id, op, payload, unix_now()).await?;
-    Ok(())
+    .await
 }
 
 /// Walk every descendant of `dir` (a path under `local_root`), returning
@@ -550,7 +545,7 @@ pub async fn apply_remote(
             }
             None => {
                 // Brand-new folder → persist as kind='dir' and enqueue a local mkdir.
-                let new_id = items::insert(
+                items::insert_with_operation(
                     db.connection(),
                     &NewSyncItem {
                         mapping_id,
@@ -563,11 +558,6 @@ pub async fn apply_remote(
                         last_synced_at: 0,
                         state: ItemState::PendingLocal,
                     },
-                )
-                .await?;
-                ops::enqueue(
-                    db.connection(),
-                    new_id,
                     Operation::CreateDirLocal,
                     None,
                     unix_now(),
@@ -592,7 +582,8 @@ pub async fn apply_remote(
         // to upload the pointer and `status` can surface it.
         match items::get_by_remote_id(db.connection(), &change.file_id).await? {
             None => {
-                let new_id = items::insert(
+                let payload = shortcut_payload(&file.mime_type, &file.id);
+                items::insert_with_operation(
                     db.connection(),
                     &NewSyncItem {
                         mapping_id,
@@ -605,9 +596,11 @@ pub async fn apply_remote(
                         last_synced_at: 0,
                         state: ItemState::Skipped,
                     },
+                    Operation::WriteShortcut,
+                    Some(&payload),
+                    unix_now(),
                 )
                 .await?;
-                enqueue_write_shortcut(db, new_id, &file.mime_type, &file.id).await?;
             }
             Some(existing) if existing.trashed_at.is_some() => {
                 // Restored from trash → clear the tombstone and re-write the pointer.
@@ -805,7 +798,12 @@ pub(super) async fn import_file(
     size: i64,
     md5: &str,
 ) -> Result<()> {
-    let new_id = items::insert(
+    let payload = ops::encode_payload(&ops::DownloadPayload {
+        remote_id: remote_id.to_owned(),
+        size,
+        md5: md5.to_owned(),
+    });
+    items::insert_with_operation(
         db.connection(),
         &NewSyncItem {
             mapping_id,
@@ -818,16 +816,11 @@ pub(super) async fn import_file(
             last_synced_at: 0,
             state: ItemState::PendingLocal,
         },
+        Operation::Download,
+        Some(&payload),
+        unix_now(),
     )
-    .await?;
-    let payload = ops::encode_payload(&ops::DownloadPayload {
-        remote_id: remote_id.to_owned(),
-        size,
-        md5: md5.to_owned(),
-    });
-    let op = Operation::Download;
-    ops::enqueue(db.connection(), new_id, op, Some(&payload), unix_now()).await?;
-    Ok(())
+    .await
 }
 
 /// The local path of a live Drive item, or `None` when something else was renamed over
@@ -989,20 +982,8 @@ async fn enqueue_local_rename(
     Ok(())
 }
 
-/// Enqueue a [`Operation::WriteShortcut`] for a native Google Doc, rendering the
-/// pointer body into the op payload so the dispatcher only has to write bytes.
-async fn enqueue_write_shortcut(db: &Db, item_id: ItemId, mime: &str, id: &str) -> Result<()> {
-    ops::enqueue(
-        db.connection(),
-        item_id,
-        Operation::WriteShortcut,
-        Some(&shortcut_payload(mime, id)),
-        unix_now(),
-    )
-    .await?;
-    Ok(())
-}
-
+/// The payload of an [`Operation::WriteShortcut`]: the body of the pointer, rendered here so that
+/// the dispatcher only has to write bytes.
 fn shortcut_payload(mime: &str, id: &str) -> String {
     ops::encode_payload(&ops::ShortcutPayload {
         content: shortcut::content(mime, id),
@@ -1033,6 +1014,7 @@ fn file_name(rel: &str) -> &str {
 mod tests {
     use super::*;
     use crate::drive::changes::FileSnapshot;
+    use crate::reconcile::startup_local_scan;
     use crate::state::{accounts, mapping};
 
     const DOC_MIME: &str = "application/vnd.google-apps.document";
@@ -1789,6 +1771,128 @@ mod tests {
             let counts = ops::count_by_op(conn).await.unwrap();
             assert!(counts[&Operation::Download] >= 1, "{step}");
         }
+    }
+
+    /// Fail the queuing of any operation, as when the daemon is killed just before it.
+    async fn stop_queuing(db: &Db) {
+        let sql = "CREATE TRIGGER stop BEFORE INSERT ON pending_operation
+                   BEGIN SELECT RAISE(ABORT, 'stopped'); END";
+        db.connection()
+            .call(move |c| Ok(c.execute_batch(sql)?))
+            .await
+            .unwrap();
+    }
+
+    async fn queue_again(db: &Db) {
+        db.connection()
+            .call(|c| Ok(c.execute_batch("DROP TRIGGER stop")?))
+            .await
+            .unwrap();
+    }
+
+    async fn poll(db: &Db, mapping_id: MappingId, root: &Path, change: &RemoteChange) {
+        let batch = RemoteBatch {
+            changes: vec![change.clone()],
+            new_token: Some("next".to_owned()),
+        };
+        let (mut applied, in_flight) = (Applied::default(), InFlightOps::new());
+        apply_batch(batch, &mut applied, db, mapping_id, root, &in_flight).await;
+    }
+
+    async fn queued(db: &Db) -> Vec<Operation> {
+        let counts = ops::count_by_op(db.connection()).await.unwrap();
+        counts.into_keys().collect()
+    }
+
+    /// A file, a folder and a Google Doc, with the operation that brings each here.
+    fn new_on_drive() -> [(RemoteChange, Operation); 3] {
+        [
+            ("text/plain", Operation::Download),
+            (
+                "application/vnd.google-apps.folder",
+                Operation::CreateDirLocal,
+            ),
+            (DOC_MIME, Operation::WriteShortcut),
+        ]
+        .map(|(mime, op)| {
+            let name = format!("{op:?}");
+            (restored(&name, &name, mime), op)
+        })
+    }
+
+    #[tokio::test]
+    async fn what_is_new_on_drive_comes_after_its_queuing_was_interrupted() {
+        let mut missing = Vec::new();
+        for (change, op) in new_on_drive() {
+            let (tmp, db, mapping_id) = setup().await;
+            stop_queuing(&db).await;
+            poll(&db, mapping_id, tmp.path(), &change).await;
+            let token = cursor::get(db.connection(), mapping_id).await.unwrap();
+            assert_eq!(token, None, "{op:?}");
+            queue_again(&db).await;
+
+            poll(&db, mapping_id, tmp.path(), &change).await;
+            if queued(&db).await != [op] {
+                missing.push(op);
+            }
+        }
+        assert_eq!(missing, []);
+    }
+
+    /// A folder and a file, with the operation that creates each on Drive.
+    fn create_locally(root: &Path) -> [(std::path::PathBuf, Operation); 2] {
+        let (dir, file) = (root.join("dir"), root.join("file"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, b"new").unwrap();
+        [(dir, Operation::CreateDirRemote), (file, Operation::Upload)]
+    }
+
+    #[tokio::test]
+    async fn what_is_new_here_is_sent_after_its_queuing_was_interrupted() {
+        let (tmp, db, mapping_id) = setup().await;
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let created = create_locally(&root);
+        stop_queuing(&db).await;
+        for (path, _) in &created {
+            let event = WatchEvent::Created(path.clone());
+            apply_local(event, &db, mapping_id, &root, SymlinkPolicy::Skip)
+                .await
+                .unwrap_err();
+        }
+        queue_again(&db).await;
+
+        startup_local_scan(&db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+            .await
+            .unwrap();
+        let queued = queued(&db).await;
+        for (_, op) in created {
+            assert!(queued.contains(&op), "{op:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_item_whose_operation_is_not_queued_leaves_no_row() {
+        let (tmp, db, mapping_id) = setup().await;
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        stop_queuing(&db).await;
+        let mut left = Vec::new();
+        for (path, op) in create_locally(&root) {
+            let event = WatchEvent::Created(path.clone());
+            apply_local(event, &db, mapping_id, &root, SymlinkPolicy::Skip)
+                .await
+                .unwrap_err();
+            let rel = strip_root(&path, &root).unwrap();
+            let row = items::get_by_relative_path(db.connection(), mapping_id, &rel).await;
+            left.extend(row.unwrap().map(|_| op));
+        }
+        for (change, op) in new_on_drive() {
+            poll(&db, mapping_id, &root, &change).await;
+            let row = items::get_by_remote_id(db.connection(), &change.file_id).await;
+            left.extend(row.unwrap().map(|_| op));
+        }
+        assert_eq!(left, []);
     }
 
     #[tokio::test]
