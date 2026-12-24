@@ -1282,7 +1282,7 @@ mod tests {
                 "size": "2", "md5Checksum": "v0",
             }))
         };
-        let drive = wiremock::MockServer::start().await;
+        let drive = wiremock::MockServer::builder().start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .respond_with(is_file)
             .mount(&drive)

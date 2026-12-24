@@ -474,7 +474,7 @@ mod tests {
         use wiremock::matchers::{method, query_param_is_missing};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         // First page: a file + nextPageToken (no pageToken in the request yet).
         Mock::given(method("GET"))
             .and(query_param_is_missing("pageToken"))
@@ -512,7 +512,7 @@ mod tests {
         use wiremock::matchers::{method, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         let q = r"'parent' in parents and trashed = false and name = 'it\'s a\\b.txt'";
         Mock::given(method("GET"))
             .and(query_param("q", q))
@@ -539,7 +539,7 @@ mod tests {
         use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         // files.get?fields=parents → the file currently lives under two folders.
         Mock::given(method("GET"))
             .and(path("/drive/v3/files/shared-1"))
@@ -578,7 +578,7 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         // A file with no parents: nothing to remove, no PATCH should be issued.
         Mock::given(method("GET"))
             .and(path("/drive/v3/files/orphan"))

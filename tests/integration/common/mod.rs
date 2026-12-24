@@ -383,6 +383,8 @@ pub struct DriveMock {
     /// Always-on 401 flag (refresh-token revoked → daemon goes `blocked`).
     /// Higher wiremock priority than the 503 gate so when both fire, 401 wins.
     pub auth_failing: Arc<AtomicBool>,
+    /// Whether [`fail_next_n`](Self::fail_next_n) was called.
+    pub was_unreachable: AtomicBool,
 }
 
 impl DriveMock {
@@ -390,7 +392,7 @@ impl DriveMock {
     /// needs for the initial-sync user story. Continuous-sync endpoints are mounted as
     /// well so the same mock can be reused by continuous-sync tests.
     pub async fn start() -> Self {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         let state = Arc::new(Mutex::new(DriveState::new("alice@example.com")));
         let fail_budget = Arc::new(AtomicUsize::new(0));
         let auth_failing = Arc::new(AtomicBool::new(false));
@@ -543,6 +545,7 @@ impl DriveMock {
             state,
             fail_budget,
             auth_failing,
+            was_unreachable: AtomicBool::new(false),
         }
     }
 
@@ -550,6 +553,7 @@ impl DriveMock {
     /// Unavailable`. Subsequent requests fall through to the real handlers. Used to
     /// simulate a transient Drive outage.
     pub fn fail_next_n(&self, n: usize) {
+        self.was_unreachable.store(true, Ordering::Relaxed);
         self.fail_budget.store(n, Ordering::Relaxed);
     }
 

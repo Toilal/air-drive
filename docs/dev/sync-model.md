@@ -551,8 +551,6 @@ their files for deleted. The pass:
    warning in the log.
    A [link that is not followed](#links-in-the-place-of-synced-items) at the path of a
    folder of Drive is set aside too, and so is one above it.
-   A [link that is not followed](#links-in-the-place-of-synced-items) at the path of a
-   folder of Drive is set aside too, and so is one above it.
 3. Writes a local shortcut + `skipped` row for each native Google Doc. When a link is at its
    path, only the row is recorded, and the start-up scan queues the writing (`write_shortcut`).
 4. Classifies every leaf as `local-only`, `remote-only`, or `both`, dropping any

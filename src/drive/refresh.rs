@@ -298,7 +298,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_token_is_refreshed_and_persisted() {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .and(path("/token"))
             .and(body_string_contains("grant_type=refresh_token"))
@@ -342,7 +342,7 @@ mod tests {
 
     #[tokio::test]
     async fn token_endpoint_5xx_is_transient() {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(503))
             .mount(&server)
@@ -358,7 +358,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_grant_requires_relink() {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
                 "error": "invalid_grant",
@@ -390,7 +390,7 @@ mod tests {
 
     #[tokio::test]
     async fn relinked_tokens_are_picked_up_without_restart() {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
                 "error": "invalid_grant",

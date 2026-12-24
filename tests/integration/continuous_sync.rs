@@ -14,6 +14,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::{
@@ -25,6 +26,10 @@ const T_REMOTE_TO_LOCAL: Duration = Duration::from_secs(60);
 const T_RECOVERY: Duration = Duration::from_secs(60);
 /// The retries of the start, then those of the first poll.
 const T_OFFLINE_START: Duration = Duration::from_secs(120);
+
+/// Well over what the daemon can take to ask Drive again once it is back: up to 20 s between two
+/// tries of a request, and a minute for an operation put back just before.
+const T_DRIVE_BACK: Duration = Duration::from_secs(120);
 
 /// Longer than a deletion reported late (1 s) takes to be debounced and executed.
 const SETTLE: Duration = Duration::from_secs(3);
@@ -720,7 +725,7 @@ async fn us2_5_drop_and_recover_drains_queue() {
     // After the budget exhausts, ops should retry and succeed. We allow ample
     // time because exponential backoff (1 → 16 s with jitter) means even a
     // moderate failure run takes a while.
-    let drained = wait_until(T_RECOVERY, || async {
+    let drained = wait_until(T_DRIVE_BACK, || async {
         let st = mock.state.lock().unwrap();
         let names: Vec<String> = st
             .descendants(&root_id)
@@ -1880,6 +1885,14 @@ impl Synced {
         assert!(reached.await, "{count} {op} should be queued");
     }
 
+    /// `usual`, or longer once Drive was out of reach.
+    fn limit(&self, usual: Duration) -> Duration {
+        match self.mock.was_unreachable.load(Ordering::Relaxed) {
+            true => usual.max(T_DRIVE_BACK),
+            false => usual,
+        }
+    }
+
     async fn stop(&mut self) {
         self.daemon.take().unwrap().shutdown().await;
     }
@@ -1927,7 +1940,7 @@ impl Synced {
     /// Wait until Drive holds exactly these, the local database following.
     async fn wait_remote(&self, items: &[(&str, &str, bool)]) {
         let expected = self.expect(items);
-        let reached = wait_until(T_LOCAL_TO_REMOTE, || async {
+        let reached = wait_until(self.limit(T_LOCAL_TO_REMOTE), || async {
             self.remote() == expected
                 && items.iter().all(|(_, now, trashed)| {
                     item_state(&self.fx, now).as_deref() == (!trashed).then_some("synced")
@@ -1946,7 +1959,7 @@ impl Synced {
                 .map(|(_, path, _)| path)
                 .collect()
         };
-        let reached = wait_until(T_LOCAL_TO_REMOTE, || async {
+        let reached = wait_until(self.limit(T_LOCAL_TO_REMOTE), || async {
             new_items() == paths
                 && paths
                     .iter()
@@ -1983,7 +1996,7 @@ impl Synced {
 
     async fn wait_content(&self, was: &str, content: &[u8]) {
         let id = &self.ids[was];
-        let reached = wait_until(T_LOCAL_TO_REMOTE, || async {
+        let reached = wait_until(self.limit(T_LOCAL_TO_REMOTE), || async {
             self.mock.state.lock().unwrap().files[id].content == content
         });
         assert!(reached.await, "{was} should hold the new content on Drive");
@@ -2124,7 +2137,7 @@ async fn us2_13_renaming_back_while_the_deletion_runs_uploads_the_file_again() {
     s.wait_queued("delete_remote", 0).await;
     s.mock.lift_failures();
 
-    let uploaded_again = wait_until(T_LOCAL_TO_REMOTE, || async {
+    let uploaded_again = wait_until(s.limit(T_LOCAL_TO_REMOTE), || async {
         let st = s.mock.state.lock().unwrap();
         st.files[&s.ids["a.txt"]].trashed
             && st
@@ -2429,7 +2442,7 @@ impl Synced {
 
     /// Wait until nothing is queued, nor known without being on Drive.
     async fn nothing_waits(&self) {
-        let done = wait_until(T_LOCAL_TO_REMOTE, || async {
+        let done = wait_until(self.limit(T_LOCAL_TO_REMOTE), || async {
             let left: i64 = with_state_db(&self.fx, |c| {
                 c.query_row(
                     "SELECT (SELECT COUNT(*) FROM pending_operation)
@@ -2459,7 +2472,7 @@ impl Synced {
             .filter_map(|(path, _, content)| Some((path.clone(), content.clone()?)))
             .collect();
         let settled = || self.live() == expected && self.fx.walk_local() == on_disk;
-        let reached = wait_until(T_REMOTE_TO_LOCAL, || async { settled() }).await;
+        let reached = wait_until(self.limit(T_REMOTE_TO_LOCAL), || async { settled() }).await;
         assert!(reached, "{:?} != {expected:?}", self.live());
         tokio::time::sleep(SETTLE).await;
         assert!(settled(), "{:?} != {expected:?}", self.live());
@@ -2626,7 +2639,7 @@ async fn us2_15_item_deleted_while_it_waits_to_be_renamed_is_trashed() {
         std::fs::remove_file(s.local("y.txt")).unwrap();
         s.wait_queued("delete_remote", 3).await;
         s.release(held);
-        let trashed = wait_until(T_LOCAL_TO_REMOTE, || async {
+        let trashed = wait_until(s.limit(T_LOCAL_TO_REMOTE), || async {
             s.remote().len() == 3 && s.remote().iter().all(|(_, _, trashed)| *trashed)
         });
         assert!(trashed.await, "{:?}", s.remote());
@@ -3077,7 +3090,7 @@ async fn us2_19_changes_wait_as_long_as_drive_is_unreachable() {
     assert_eq!(status["pending"]["downloads"], 1, "{status:#}");
 
     s.mock.lift_failures();
-    let recovered = wait_until(T_RECOVERY, || async {
+    let recovered = wait_until(T_DRIVE_BACK, || async {
         let status = s.status();
         status["last_error"].is_null() && status["state"] == "idle"
     });
@@ -3193,6 +3206,31 @@ impl Synced {
         self.mock.state.lock().unwrap().files[&self.ids[was]]
             .content
             .clone()
+    }
+
+    /// An operation that fails from now on is not tried again before
+    /// [`release_retries`](Self::release_retries), however long the test takes to pause the sync.
+    fn hold_retries(&self) {
+        with_state_db(&self.fx, |c| {
+            c.execute_batch(
+                "CREATE TRIGGER hold_retries AFTER UPDATE OF next_attempt_at ON pending_operation
+                 BEGIN
+                     UPDATE pending_operation SET next_attempt_at = unixepoch() + 3600
+                     WHERE id = NEW.id;
+                 END",
+            )
+        })
+        .unwrap();
+    }
+
+    fn release_retries(&self) {
+        with_state_db(&self.fx, |c| {
+            c.execute_batch(
+                "DROP TRIGGER hold_retries;
+                 UPDATE pending_operation SET next_attempt_at = unixepoch()",
+            )
+        })
+        .unwrap();
     }
 
     /// Wait until an operation of this kind has failed with such an error.
@@ -3316,10 +3354,12 @@ async fn us2_20_edit_made_after_an_upload_whose_answer_was_lost_is_sent() {
         let s = Synced::start(&["a.txt"]).await;
         s.wait_first_poll().await;
         s.updates(|u| u.answer_lost = true);
+        s.hold_retries();
         s.write("a.txt", b"v1");
         s.wait_failed("upload", "HTTP 400").await;
         assert_eq!(s.content_on_drive("a.txt"), b"v1");
         s.cli("pause");
+        s.release_retries();
         s.updates(|u| u.answer_lost = false);
         s.write("a.txt", last);
         s.wait_queued("upload", 2).await;
@@ -3433,9 +3473,11 @@ impl Synced {
         let s = Self::start(synced).await;
         s.wait_first_poll().await;
         s.creations(|c| c.answer_lost = true);
+        s.hold_retries();
         s.write("a.txt", b"v0");
         s.wait_failed("upload", "HTTP 400").await;
         s.cli("pause");
+        s.release_retries();
         s.creations(|c| c.answer_lost = false);
         s
     }
@@ -3659,9 +3701,17 @@ async fn us2_23_daemon_killed_during_a_creation_leaves_a_single_file() {
 async fn us2_23_new_file_under_the_former_name_of_one_whose_creation_got_no_answer() {
     let s = Synced::paused_after_a_creation_without_an_answer().await;
     s.rename_seen("a.txt", "b.txt").await;
-    s.retry_later("upload");
     s.write("a.txt", b"v1");
-    s.wait_row("a.txt").await;
+    s.wait_queued("upload", 2).await;
+    with_state_db(&s.fx, |c| {
+        c.execute(
+            "UPDATE pending_operation SET next_attempt_at = unixepoch() + 5
+             WHERE op = 'upload' AND sync_item_id =
+                   (SELECT id FROM sync_item WHERE relative_path = 'b.txt')",
+            [],
+        )
+    })
+    .unwrap();
     s.cli("resume");
     s.nothing_waits().await;
     assert_eq!(s.conflicts(), []);
@@ -4336,7 +4386,9 @@ impl Synced {
     /// Wait until the version from Drive is at `a.txt` and the local edit in the copy of a
     /// conflict, on both sides. `was` is `"new"` for a file that was not there at the start.
     async fn keeps_both_edits(self, was: &str) {
-        let opened = wait_until(T_REMOTE_TO_LOCAL, || async { !self.conflicts().is_empty() });
+        let opened = wait_until(self.limit(T_REMOTE_TO_LOCAL), || async {
+            !self.conflicts().is_empty()
+        });
         assert!(opened.await, "a conflict should be open: {:?}", self.live());
         let conflicts = self.conflicts();
         let [(original, copy)] = conflicts.as_slice() else {
@@ -5056,12 +5108,18 @@ const MINE: Option<&[u8]> = Some(b"mine");
 impl Synced {
     /// The local version of the only open conflict, about `original`.
     async fn wait_copy(&self, original: &str) -> String {
-        let opened = wait_until(T_REMOTE_TO_LOCAL, || async { !self.conflicts().is_empty() });
-        assert!(opened.await, "a conflict should be open");
-        let conflicts = self.conflicts();
-        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
-        assert_eq!(conflicts[0].0, original);
-        conflicts[0].1.clone()
+        let mut conflicts = Vec::new();
+        let opened = wait_until(T_REMOTE_TO_LOCAL, || {
+            conflicts = self.conflicts();
+            let is_open = matches!(conflicts.as_slice(), [(path, _)] if path == original);
+            async move { is_open }
+        });
+        let is_open = opened.await;
+        assert!(
+            is_open,
+            "{original} alone should be in conflict: {conflicts:?}"
+        );
+        conflicts.remove(0).1
     }
 
     /// Give a local file a content of its own, and wait until it is on Drive.
@@ -5601,12 +5659,12 @@ impl Synced {
         self.rename("b.txt", "c.txt");
         self.mock.lift_failures();
         self.edit_on_drive("a.txt", b"v1");
-        let is_downloaded = wait_until(T_REMOTE_TO_LOCAL, || async {
+        let is_downloaded = wait_until(T_DRIVE_BACK, || async {
             std::fs::read(self.local("a.txt")).unwrap() == b"v1"
         });
         assert!(is_downloaded.await, "a.txt should be downloaded");
         assert_eq!(self.stored_root_and_block().0, self.root_id);
-        let is_renamed = wait_until(T_REMOTE_TO_LOCAL, || async {
+        let is_renamed = wait_until(T_DRIVE_BACK, || async {
             self.remote() == self.expect(&[("a.txt", "a.txt", false), ("b.txt", "c.txt", false)])
         });
         assert!(is_renamed.await, "{:?}", self.remote());

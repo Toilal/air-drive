@@ -427,7 +427,7 @@ mod tests {
 
         for (status, goes_on) in [(403, true), (404, true), (401, false)] {
             let fx = Fixture::new().await;
-            let drive = MockServer::start().await;
+            let drive = MockServer::builder().start().await;
             for (id, status) in [("bad", status), ("a", 200), ("b", 200)] {
                 Mock::given(path(format!("/files/{id}")))
                     .respond_with(ResponseTemplate::new(status).set_body_string(id))

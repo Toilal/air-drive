@@ -1,3 +1,7 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+[[disallowed-methods]]
+path = "wiremock::MockServer::start"
+reason = "it hands over a server another test used, which can still get a request of that test: use MockServer::builder().start()"

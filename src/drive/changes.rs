@@ -559,7 +559,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_changes_since_follows_next_page_token() {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         // Page 1 (pageToken=start): one change + a nextPageToken, NO newStartPageToken.
         Mock::given(method("GET"))
             .and(query_param("pageToken", "start"))
@@ -608,7 +608,7 @@ mod tests {
             .unwrap();
         cursor::set(conn, mapping_id, "1", 1).await.unwrap();
 
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(path("/files/root"))
             .respond_with(ResponseTemplate::new(400))
             .up_to_n_times(2)
@@ -670,7 +670,7 @@ mod tests {
         drive: Arc<Mutex<FakeDrive>>,
         batches: mpsc::Receiver<RemoteBatch>,
         applied: Applied,
-        cancel: CancellationToken,
+        poller: tokio::task::JoinHandle<Result<()>>,
         _server: MockServer,
     }
 
@@ -748,7 +748,7 @@ mod tests {
                     .collect(),
                 polls: 0,
             }));
-            let server = MockServer::start().await;
+            let server = MockServer::builder().start().await;
             let answering = drive.clone();
             Mock::given(method("GET"))
                 .respond_with(move |req: &wiremock::Request| answering.lock().unwrap().answer(req))
@@ -757,15 +757,14 @@ mod tests {
             let token = Arc::new(StaticToken::new("t"));
             let http = DriveHttp::with_bases(token, server.uri(), server.uri()).unwrap();
             let (tx, batches) = mpsc::channel(1);
-            let cancel = CancellationToken::new();
-            tokio::spawn(run(
+            let poller = tokio::spawn(run(
                 http,
                 db.clone(),
                 mapping_id,
                 Arc::new(RemoteRoot::new("top".to_owned())),
                 tx,
                 Duration::from_millis(1),
-                cancel.clone(),
+                CancellationToken::new(),
             ));
             Self {
                 _tmp: tmp,
@@ -774,7 +773,7 @@ mod tests {
                 drive,
                 batches,
                 applied: Applied::default(),
-                cancel,
+                poller,
                 _server: server,
             }
         }
@@ -835,8 +834,9 @@ mod tests {
     }
 
     impl Drop for Polled {
+        /// A request tried again later could reach the server of another test, on the same port.
         fn drop(&mut self) {
-            self.cancel.cancel();
+            self.poller.abort();
         }
     }
 
