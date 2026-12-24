@@ -1759,7 +1759,7 @@ mod tests {
             let dispatch = Self {
                 q: Queue::new().await,
                 engine: Arc::new(StubEngine(answer, Default::default())),
-                drive: wiremock::MockServer::start().await,
+                drive: wiremock::MockServer::builder().start().await,
                 root: tempfile::tempdir().unwrap(),
                 in_flight: InFlightOps::new(),
             };

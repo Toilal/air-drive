@@ -390,7 +390,7 @@ impl DriveMock {
     /// needs for the initial-sync user story. Continuous-sync endpoints are mounted as
     /// well so the same mock can be reused by continuous-sync tests.
     pub async fn start() -> Self {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         let state = Arc::new(Mutex::new(DriveState::new("alice@example.com")));
         let fail_budget = Arc::new(AtomicUsize::new(0));
         let auth_failing = Arc::new(AtomicBool::new(false));

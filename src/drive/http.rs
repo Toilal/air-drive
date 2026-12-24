@@ -827,7 +827,7 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         let session = Session::default();
         session.0.lock().unwrap().fail_at = fail_at;
         Mock::given(method("PATCH"))

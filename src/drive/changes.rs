@@ -559,7 +559,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_changes_since_follows_next_page_token() {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         // Page 1 (pageToken=start): one change + a nextPageToken, NO newStartPageToken.
         Mock::given(method("GET"))
             .and(query_param("pageToken", "start"))
@@ -608,7 +608,7 @@ mod tests {
             .unwrap();
         cursor::set(conn, mapping_id, "1", 1).await.unwrap();
 
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(path("/files/root"))
             .respond_with(ResponseTemplate::new(400))
             .up_to_n_times(2)
@@ -748,7 +748,7 @@ mod tests {
                     .collect(),
                 polls: 0,
             }));
-            let server = MockServer::start().await;
+            let server = MockServer::builder().start().await;
             let answering = drive.clone();
             Mock::given(method("GET"))
                 .respond_with(move |req: &wiremock::Request| answering.lock().unwrap().answer(req))

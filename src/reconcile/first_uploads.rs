@@ -330,7 +330,7 @@ mod tests {
         }
 
         async fn gated(about: u16, answer: Answer, gate: Option<Barrier>) -> Self {
-            let drive = MockServer::start().await;
+            let drive = MockServer::builder().start().await;
             let ids: Vec<_> = (0..IDS_PER_REQUEST).map(|i| format!("id-{i}")).collect();
             let folder = |id: &str, name: &str, parents: &[&str], trashed: bool| {
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({

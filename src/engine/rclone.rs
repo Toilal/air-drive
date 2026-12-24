@@ -668,7 +668,7 @@ mod tests {
         // (DriveHttp), bypassing the rclone subprocess — so they're testable
         // against a mock HTTP server without rclone present. The dummy binary
         // path below is never executed.
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .and(path("/files"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -714,7 +714,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         // Default (Trash) mode must PATCH `trashed=true` by id, never DELETE.
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(method("PATCH"))
             .and(path("/files/file-abc"))
             .and(body_json(serde_json::json!({ "trashed": true })))
@@ -747,7 +747,7 @@ mod tests {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         let refused = ResponseTemplate::new(400);
         let mock = Mock::given(method("POST")).respond_with(refused);
         mock.mount(&server).await;
@@ -775,7 +775,7 @@ mod tests {
         use wiremock::matchers::{body_partial_json, body_string, method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(method("GET"))
             .and(path("/files/file-abc"))
             .respond_with(
@@ -980,7 +980,7 @@ mod tests {
             let downloaded = engine.bulk_download(&[file], "root", root.path()).await;
             downloaded.unwrap_err()
         };
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         for (status, expected) in [
             (200, "rclone"),
             (404, "rclone"),

@@ -205,7 +205,7 @@ mod tests {
     /// The outcome of an update that may replace `v1` and `v2`, `answer` being what Drive
     /// tells of the file, and whether something was sent.
     async fn update(engine: usize, answer: ResponseTemplate) -> (Result<Updated>, bool) {
-        let drive = MockServer::start().await;
+        let drive = MockServer::builder().start().await;
         let session = format!("{}/session", drive.uri());
         let stored = serde_json::json!({ "id": "f", "md5Checksum": "mine", "size": "4" });
         let taken = ResponseTemplate::new(200)
@@ -274,7 +274,7 @@ mod tests {
     /// The outcome of the creation of a file, to which Drive answers `status`, with its
     /// requests.
     async fn upload(engine: usize, status: u16) -> (Result<RemoteFile>, Vec<wiremock::Request>) {
-        let drive = MockServer::start().await;
+        let drive = MockServer::builder().start().await;
         let stored = serde_json::json!({ "id": "new", "md5Checksum": "mine", "size": "4" });
         let session = format!("{}/session", drive.uri());
         let taken = ResponseTemplate::new(200).set_body_json(stored);
@@ -328,7 +328,7 @@ mod tests {
         answer: ResponseTemplate,
         versions: Option<&[String]>,
     ) -> (Result<Deleted>, String) {
-        let drive = MockServer::start().await;
+        let drive = MockServer::builder().start().await;
         let done = ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": "f" }));
         for (verb, answer) in [("GET", answer), ("PATCH", done)] {
             let mock = Mock::given(method(verb)).respond_with(answer);
