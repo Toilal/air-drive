@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::state::clashes;
 use crate::state::conflicts;
 use crate::state::mapping::MappingId;
-use crate::state::ops;
+use crate::state::ops::{self, Operation};
 use crate::state::renames;
 
 /// Strongly-typed primary key for a [`SyncItem`] row.
@@ -162,28 +162,58 @@ pub struct NewSyncItem {
 /// Insert a new row, returning its generated id.
 pub async fn insert(conn: &Connection, item: &NewSyncItem) -> Result<ItemId> {
     let item = item.clone();
+    conn.call(move |c| Ok(insert_row(c, &item)?))
+        .await
+        .map_err(Into::into)
+}
+
+/// Insert the row of a new item and queue its first operation, both or neither: a row without
+/// its operation is taken for a known item, and never synced.
+pub async fn insert_with_operation(
+    conn: &Connection,
+    item: &NewSyncItem,
+    op: Operation,
+    payload: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    tracing::debug!(
+        op = ?op,
+        relative_path = %item.relative_path,
+        payload = payload.unwrap_or("-"),
+        "enqueue op of a new item"
+    );
+    let item = item.clone();
+    let payload = payload.map(str::to_owned);
     conn.call(move |c| {
-        c.execute(
-            "INSERT INTO sync_item
-                (mapping_id, relative_path, kind, remote_id, size, md5, local_inode,
-                 last_synced_at, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                item.mapping_id.0,
-                item.relative_path,
-                item.kind.as_sql(),
-                item.remote_id,
-                item.size,
-                item.md5,
-                item.local_inode,
-                item.last_synced_at,
-                item.state.as_sql(),
-            ],
-        )?;
-        Ok(ItemId(c.last_insert_rowid()))
+        let tx = c.transaction()?;
+        let id = insert_row(&tx, &item)?;
+        ops::insert(&tx, id, op, payload.as_deref(), now)?;
+        tx.commit()?;
+        Ok(())
     })
     .await
     .map_err(Into::into)
+}
+
+fn insert_row(conn: &rusqlite::Connection, item: &NewSyncItem) -> rusqlite::Result<ItemId> {
+    conn.execute(
+        "INSERT INTO sync_item
+            (mapping_id, relative_path, kind, remote_id, size, md5, local_inode,
+             last_synced_at, state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            item.mapping_id.0,
+            item.relative_path,
+            item.kind.as_sql(),
+            item.remote_id,
+            item.size,
+            item.md5,
+            item.local_inode,
+            item.last_synced_at,
+            item.state.as_sql(),
+        ],
+    )?;
+    Ok(ItemId(conn.last_insert_rowid()))
 }
 
 /// Look up an item by (mapping, relative path) — the unique index.
