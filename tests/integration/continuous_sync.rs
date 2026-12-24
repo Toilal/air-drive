@@ -3208,6 +3208,31 @@ impl Synced {
             .clone()
     }
 
+    /// An operation that fails from now on is not tried again before
+    /// [`release_retries`](Self::release_retries), however long the test takes to pause the sync.
+    fn hold_retries(&self) {
+        with_state_db(&self.fx, |c| {
+            c.execute_batch(
+                "CREATE TRIGGER hold_retries AFTER UPDATE OF next_attempt_at ON pending_operation
+                 BEGIN
+                     UPDATE pending_operation SET next_attempt_at = unixepoch() + 3600
+                     WHERE id = NEW.id;
+                 END",
+            )
+        })
+        .unwrap();
+    }
+
+    fn release_retries(&self) {
+        with_state_db(&self.fx, |c| {
+            c.execute_batch(
+                "DROP TRIGGER hold_retries;
+                 UPDATE pending_operation SET next_attempt_at = 0",
+            )
+        })
+        .unwrap();
+    }
+
     /// Wait until an operation of this kind has failed with such an error.
     async fn wait_failed(&self, op: &str, error: &str) {
         let failed = wait_until(T_LOCAL_TO_REMOTE, || async {
@@ -3329,10 +3354,12 @@ async fn us2_20_edit_made_after_an_upload_whose_answer_was_lost_is_sent() {
         let s = Synced::start(&["a.txt"]).await;
         s.wait_first_poll().await;
         s.updates(|u| u.answer_lost = true);
+        s.hold_retries();
         s.write("a.txt", b"v1");
         s.wait_failed("upload", "HTTP 400").await;
         assert_eq!(s.content_on_drive("a.txt"), b"v1");
         s.cli("pause");
+        s.release_retries();
         s.updates(|u| u.answer_lost = false);
         s.write("a.txt", last);
         s.wait_queued("upload", 2).await;
@@ -3446,9 +3473,11 @@ impl Synced {
         let s = Self::start(synced).await;
         s.wait_first_poll().await;
         s.creations(|c| c.answer_lost = true);
+        s.hold_retries();
         s.write("a.txt", b"v0");
         s.wait_failed("upload", "HTTP 400").await;
         s.cli("pause");
+        s.release_retries();
         s.creations(|c| c.answer_lost = false);
         s
     }
