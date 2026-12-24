@@ -656,6 +656,18 @@ bytes of its [download](#from-events-to-operations) are there: the file may have
 edited while it waited, was tried again, or while the daemon was stopped. An edit made before
 the change is read is not sent over it, and queues that download itself.
 
+Either way the `download` is queued before the conflict is opened, so the file set aside is not
+taken for deleted at the next start if the daemon stops there. It is not left to the `download`
+alone: the file can be deleted on Drive before that has run, and the edit would go with the
+local file.
+
+The record is written before the file is renamed, and removed if the rename fails. After a stop
+between the two, the file still has its name, and the conflict is opened again. The record
+without a copy is dropped then, or by the `download` when there is no conflict any more
+(`conflict::drop_unmade`). It is told by its copy, which is neither on disk nor in `sync_item`.
+A copy that the user renamed before the daemon ever saw it looks the same: both files are then
+synced, but their conflict is not listed any more.
+
 A new local file whose name was just [taken on Drive](#from-events-to-operations) opens one too,
 as does each file that differs at the [initial reconciliation](#initial-reconciliation). The
 local file is one of its own there: its row goes with it. A local file that has the path of a

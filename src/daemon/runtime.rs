@@ -1245,6 +1245,7 @@ async fn place(
         }
         // It is on disk from here on, and neither it nor its folders are to leave Drive.
         bring_back(db, local_root, item.mapping_id, &item.relative_path).await?;
+        conflict::drop_unmade(db, local_root, &item).await?;
         let synced = item.synced_md5();
         let is_edited = found.is_some() && found.as_deref() != synced;
         if found.as_ref() == Some(&version.md5) {
@@ -1255,8 +1256,7 @@ async fn place(
         } else {
             let mut replaces = state;
             if is_edited {
-                let path = &item.relative_path;
-                conflict::open_conflict(db, item.id, &local, path, local_root, unix_now()).await?;
+                conflict::open_conflict(db, &item, local_root, unix_now()).await?;
                 replaces = None;
             }
             if let Some(parent) = local.parent() {
@@ -1602,6 +1602,7 @@ fn backoff_seconds(attempt: i64) -> i64 {
 mod tests {
     use super::*;
     use crate::engine::staging;
+    use crate::state::conflicts;
 
     #[test]
     fn backoff_climbs_then_caps() {
@@ -2491,6 +2492,14 @@ mod tests {
         }
 
         async fn place(&self) {
+            self.try_place().await.unwrap();
+            let conn = self.q.db.connection();
+            let item = items::get_by_id(conn, self.item).await.unwrap().unwrap();
+            assert_eq!(item.md5, Some(md5_of("theirs")));
+            assert_eq!(item.state, items::ItemState::Synced);
+        }
+
+        async fn try_place(&self) -> Result<()> {
             let conn = self.q.db.connection();
             let op = ops::next_due(conn, 2).await.unwrap().unwrap();
             let path = staging::stage_path(self.root.path(), "op").unwrap();
@@ -2506,10 +2515,33 @@ mod tests {
                 &version,
             )
             .await
-            .unwrap();
-            let item = items::get_by_id(conn, self.item).await.unwrap().unwrap();
-            assert_eq!(item.md5, Some(md5_of("theirs")));
-            assert_eq!(item.state, items::ItemState::Synced);
+        }
+
+        async fn sql(&self, sql: String) {
+            let conn = self.q.db.connection();
+            conn.call(move |c| Ok(c.execute_batch(&sql)?))
+                .await
+                .unwrap();
+        }
+
+        /// Record a conflict of the file with `copy`, without renaming anything.
+        async fn record_conflict(&self, copy: &str) {
+            conflicts::insert(self.q.db.connection(), self.item, "a.txt", copy, 1)
+                .await
+                .unwrap();
+        }
+
+        /// The copies of the open conflicts of the file.
+        async fn copies(&self) -> Vec<String> {
+            conflicts::list_unresolved(self.q.db.connection())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|c| {
+                    assert_eq!(c.original_relative_path, "a.txt");
+                    c.conflict_relative_path
+                })
+                .collect()
         }
 
         /// The files, those of a conflict under the name `<stem>.conflict`.
@@ -2566,6 +2598,159 @@ mod tests {
             assert_eq!(r.files(), named(files), "{on_disk:?} {synced:?}");
             assert!(!r.is_queued(Operation::Upload).await);
         }
+    }
+
+    impl Received {
+        /// Read from Drive the change to `theirs`.
+        async fn read_change(&self) -> Result<()> {
+            let change = RemoteChange {
+                file_id: "a.txt".into(),
+                removed: false,
+                file: Some(crate::drive::changes::FileSnapshot {
+                    id: "a.txt".into(),
+                    name: "a.txt".into(),
+                    mime_type: "text/plain".into(),
+                    size: Some(6),
+                    md5: Some(md5_of("theirs")),
+                    parents: vec!["root".into()],
+                    trashed: false,
+                }),
+                relative_path: Some("a.txt".into()),
+                folders: Vec::new(),
+            };
+            let (db, root, in_flight) = (&self.q.db, self.root.path(), InFlightOps::new());
+            continuous::apply_remote(change, db, self.q.mapping_id, root, &in_flight).await
+        }
+
+        /// What a start does before anything runs, the change being read again.
+        async fn restart(&self) {
+            let (db, root) = (&self.q.db, self.root.path());
+            let policy = SymlinkPolicy::Skip;
+            crate::reconcile::startup_local_scan(db, self.q.mapping_id, root, &[], policy)
+                .await
+                .unwrap();
+            self.read_change().await.unwrap();
+        }
+
+        /// Have only the downloads be due.
+        async fn hold_the_rest(&self) {
+            self.sql(
+                "UPDATE pending_operation SET next_attempt_at = 9 * (op != 'download')".into(),
+            )
+            .await;
+        }
+
+        /// Run the downloads queued, until there is none.
+        async fn place_all(&self) {
+            while self.is_queued(Operation::Download).await {
+                self.hold_the_rest().await;
+                let op = ops::next_due(self.q.db.connection(), 2).await.unwrap();
+                self.place().await;
+                let id = op.unwrap().id.0;
+                self.sql(format!("DELETE FROM pending_operation WHERE id = {id}"))
+                    .await;
+            }
+        }
+
+        async fn assert_one_conflict(&self, step: &str) {
+            assert_eq!(self.files(), named(BOTH), "{step}");
+            let copies = self.copies().await;
+            let [copy] = copies.as_slice() else {
+                panic!("{step}: {copies:?}");
+            };
+            assert!(self.root.path().join(copy).exists(), "{step}");
+            assert!(!self.is_queued(Operation::DeleteRemote).await, "{step}");
+        }
+    }
+
+    /// The conflict is opened when the change is read, or, for a later edit, by the download.
+    #[tokio::test]
+    async fn a_conflict_is_open_once_whatever_step_of_its_opening_failed() {
+        for is_read in [true, false] {
+            for step in [
+                "INSERT ON pending_operation",
+                "INSERT ON conflict_record",
+                "UPDATE OF md5 ON sync_item",
+                "UPDATE OF state ON sync_item",
+            ] {
+                let r = Received::new(Some("mine"), Some("v0")).await;
+                items::set_state(r.q.db.connection(), r.item, items::ItemState::PendingRemote)
+                    .await
+                    .unwrap();
+                if is_read {
+                    r.sql("DELETE FROM pending_operation".into()).await;
+                }
+                r.sql(format!(
+                    "CREATE TRIGGER stop BEFORE {step} BEGIN SELECT RAISE(ABORT, 'stopped'); END"
+                ))
+                .await;
+                let mut has_failed = is_read && r.read_change().await.is_err();
+                if r.is_queued(Operation::Download).await {
+                    r.hold_the_rest().await;
+                    has_failed |= r.try_place().await.is_err();
+                }
+                r.sql("DROP TRIGGER stop".into()).await;
+                assert!(has_failed || !is_read && step.ends_with("pending_operation"));
+                r.restart().await;
+                r.place_all().await;
+                r.assert_one_conflict(step).await;
+            }
+        }
+    }
+
+    /// As when the daemon is killed right after each step, before the download runs.
+    #[tokio::test]
+    async fn a_change_read_again_after_a_stop_opens_one_conflict() {
+        for step in ["queued", "recorded", "renamed"] {
+            let r = Received::new(Some("mine"), Some("v0")).await;
+            if step != "queued" {
+                r.record_conflict(COPY).await;
+            }
+            if step == "renamed" {
+                let path = |name: &str| r.root.path().join(name);
+                std::fs::rename(path("a.txt"), path(COPY)).unwrap();
+            }
+            r.restart().await;
+            assert_eq!(r.copies().await.len(), 1, "{step}");
+            r.place_all().await;
+            r.assert_one_conflict(step).await;
+        }
+    }
+
+    const COPY: &str = "a.conflict-20260101T000000Z.txt";
+
+    /// As when the daemon is killed between the two.
+    #[tokio::test]
+    async fn a_conflict_recorded_without_the_rename_of_the_file_is_replaced_or_dropped() {
+        for (on_disk, synced, files) in [
+            (Some("mine"), "v0", BOTH),
+            (Some("v0"), "v0", THEIRS),
+            (Some("theirs"), "v0", THEIRS),
+            (Some("mine"), "theirs", &[("a.txt", "mine")]),
+            (None, "v0", THEIRS),
+        ] {
+            let r = Received::new(on_disk, Some(synced)).await;
+            r.record_conflict(COPY).await;
+            r.place().await;
+            assert_eq!(r.files(), named(files), "{on_disk:?} {synced}");
+            let copies = r.copies().await;
+            assert_eq!(copies.len(), files.len() - 1, "{on_disk:?} {synced}");
+            assert!(!copies.contains(&COPY.to_owned()));
+        }
+    }
+
+    /// The rename of the second copy is not seen yet.
+    #[tokio::test]
+    async fn the_conflicts_whose_copy_was_made_stay_open() {
+        let r = Received::new(Some("mine"), Some("v0")).await;
+        r.record_conflict(COPY).await;
+        std::fs::write(r.root.path().join(COPY), "mine first").unwrap();
+        r.record_conflict("renamed.txt").await;
+        r.q.push("renamed.txt", Operation::Upload, 9).await;
+        r.place().await;
+        let copies = r.copies().await;
+        assert_eq!(copies.len(), 3);
+        assert_eq!(copies[..2], [COPY, "renamed.txt"]);
     }
 
     /// The download was queued for a version that Drive does not have any more.
@@ -3067,9 +3252,7 @@ mod tests {
             assert_eq!(root.join("e/a.txt").exists(), !is_known);
 
             r.place().await;
-            let open = crate::state::conflicts::list_unresolved(conn)
-                .await
-                .unwrap();
+            let open = conflicts::list_unresolved(conn).await.unwrap();
             let [conflict] = &open[..] else {
                 panic!("{open:?}");
             };

@@ -3446,6 +3446,55 @@ async fn us2_20_edit_of_a_file_changed_and_trashed_on_drive_goes_to_the_desktop_
     s.stop().await;
 }
 
+#[tokio::test]
+async fn us2_20_edit_is_sent_although_the_version_of_drive_cannot_be_downloaded() {
+    let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
+    s.downloads(|d| d.failing = true);
+    let copy = s.open_conflict("a.txt").await;
+    s.release(Held::Paused);
+    let sent = (copy.clone(), "new".to_owned(), Some(b"mine".to_vec()));
+    let is_sent = wait_until(T_LOCAL_TO_REMOTE, || async { s.live().contains(&sent) });
+    assert!(is_sent.await, "{:?}", s.live());
+    s.wait_downloads(1, 1).await;
+    assert_eq!(s.conflicts(), [("a.txt".to_owned(), copy)]);
+    s.stop().await;
+}
+
+/// The change is read, but its download did not go through.
+#[tokio::test]
+async fn us2_20_edit_of_a_file_changed_then_deleted_on_drive_stays_on_disk() {
+    for is_removed in [false, true] {
+        let mut s = Synced::start_held(&["a.txt"], Held::Paused).await;
+        s.write("a.txt", b"mine");
+        s.edit_on_drive("a.txt", b"theirs");
+        s.wait_downloads(1, 0).await;
+        s.downloads(|d| d.failing = true);
+        {
+            let mut st = s.mock.state.lock().unwrap();
+            let id = s.ids["a.txt"].clone();
+            if is_removed {
+                st.files.remove(&id);
+            } else {
+                st.files.get_mut(&id).unwrap().trashed = true;
+            }
+            st.change_log.push(ChangeEntry {
+                file_id: id,
+                removed: is_removed,
+            });
+        }
+        s.wait_queued("delete_local", 1).await;
+        s.release(Held::Paused);
+        s.nothing_waits().await;
+        let left = s.fx.walk_local();
+        let [(name, content)] = left.as_slice() else {
+            panic!("removed: {is_removed}, {left:?}");
+        };
+        assert!(name.starts_with("a.conflict-"), "{name}");
+        assert_eq!(content, b"mine");
+        s.stop().await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // a new file, and what Drive may already have for it
 // ---------------------------------------------------------------------------
@@ -5812,6 +5861,60 @@ async fn us2_22_folder_deleted_while_stopped_with_a_download_queued_keeps_that_f
         ("kept.txt", "kept.txt", V0),
     ])
     .await;
+}
+
+/// A file edited on both sides, as left by a daemon killed while it opens the conflict, after
+/// this number of steps: the download is queued, the conflict recorded, the file renamed. The
+/// change is still to be read again.
+async fn killed_while_a_conflict_opens(steps: usize) -> Synced {
+    let s = Synced::stopped(&["a.txt"]).await;
+    s.write("a.txt", b"mine");
+    s.edit_on_drive("a.txt", b"theirs");
+    let payload = serde_json::json!({
+        "remote_id": s.ids["a.txt"],
+        "size": 6,
+        "md5": common::hex_md5(b"theirs"),
+    });
+    let copy = "a.conflict-20260101T000000Z.txt";
+    with_state_db(&s.fx, |c| {
+        c.execute(
+            "INSERT INTO pending_operation (sync_item_id, op, payload, next_attempt_at, enqueued_at)
+             SELECT id, 'download', ?1, 0, 0 FROM sync_item",
+            [payload.to_string()],
+        )
+        .unwrap();
+        if steps > 1 {
+            c.execute(
+                "INSERT INTO conflict_record
+                    (sync_item_id, original_relative_path, conflict_relative_path, detected_at)
+                 SELECT id, relative_path, ?1, 0 FROM sync_item",
+                [copy],
+            )
+            .unwrap();
+        }
+    });
+    if steps > 2 {
+        s.rename("a.txt", copy);
+    }
+    s
+}
+
+#[tokio::test]
+async fn us2_22_conflict_whose_opening_was_interrupted_is_open_once() {
+    for steps in 1..=3 {
+        let mut s = killed_while_a_conflict_opens(steps).await;
+        s.run().await;
+        s.nothing_waits().await;
+        s.keeps_both_edits("a.txt").await;
+    }
+}
+
+#[tokio::test]
+async fn us2_22_conflict_whose_opening_was_interrupted_is_closed_when_the_edit_is_undone() {
+    let mut s = killed_while_a_conflict_opens(2).await;
+    s.write("a.txt", b"v0");
+    s.run().await;
+    s.takes_the_version_from_drive().await;
 }
 
 /// The local version is in the copy, and the one from Drive is not there yet.

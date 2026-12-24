@@ -714,32 +714,21 @@ pub async fn apply_remote(
             //     `sync_item`). Not a conflict and nothing to pull — skip, so we
             //     don't open a spurious conflict against bytes that already agree.
             //   - local != last_synced → both sides drifted independently →
-            //     open a conflict (rename the local copy, record it), then fall
-            //     through to the Download so the remote keeps the canonical name
-            //     (Q2: remote keeps canonical).
+            //     queue the Download, so the remote keeps the canonical name (Q2:
+            //     remote keeps canonical), then open a conflict (record it, rename
+            //     the local copy).
             //   - otherwise → local untouched, a pure remote update → Download.
             // What a symlink leads to is only looked at by the Download, which knows whether
             // links are followed.
             let canonical_local = local_root.join(&item.relative_path);
+            let mut is_conflict = false;
             if canonical_local.is_file()
                 && !links::is_linked(local_root, &item.relative_path)
                 && let Some(last_synced_md5) = item.md5.as_deref()
             {
                 match crate::reconcile::fingerprint::compute_local(&canonical_local).await {
                     Ok((_, local_md5)) if local_md5 == remote_md5 => return Ok(()),
-                    Ok((_, local_md5)) if local_md5 != last_synced_md5 => {
-                        // Both sides changed since the last sync → conflict.
-                        conflict::open_conflict(
-                            db,
-                            item.id,
-                            &canonical_local,
-                            &item.relative_path,
-                            local_root,
-                            unix_now(),
-                        )
-                        .await?;
-                    }
-                    Ok(_) => { /* local untouched — pure remote update */ }
+                    Ok((_, local_md5)) => is_conflict = local_md5 != last_synced_md5,
                     Err(e) => tracing::warn!(
                         error = %e,
                         path = %canonical_local.display(),
@@ -761,6 +750,11 @@ pub async fn apply_remote(
                 unix_now(),
             )
             .await?;
+            // Only once the Download is queued: without it, the start-up scan would take the
+            // file set aside for deleted.
+            if is_conflict {
+                conflict::open_conflict(db, &item, local_root, unix_now()).await?;
+            }
         }
         None => {
             // Brand-new remote file. The poller already walked the parent chain
