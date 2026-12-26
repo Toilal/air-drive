@@ -5603,6 +5603,32 @@ async fn us2_18_ignored_files_of_a_folder_renamed_onto_a_local_one_are_kept_here
     s.settle(&on_drive).await;
 }
 
+#[tokio::test]
+async fn us2_18_rename_undone_on_drive_before_it_ran_changes_nothing() {
+    let paths = ["a.txt", "d/", "d/b.txt", "edited.txt"];
+    let s = Synced::start(&paths).await;
+    s.wait_first_poll().await;
+    s.cli("pause");
+    let renames = [("a.txt", "b.txt"), ("d", "e"), ("edited.txt", "c.txt")];
+    for (was, name) in renames {
+        s.move_on_drive(was, "", name);
+    }
+    s.wait_queued("rename_local", 3).await;
+    for (was, _) in renames {
+        s.move_on_drive(was, "", was);
+    }
+    s.edit_on_drive("edited.txt", b"v1");
+    s.wait_queued("rename_local", 0).await;
+    s.cli("resume");
+    s.converges(&[
+        ("a.txt", "a.txt", V0),
+        ("d", "d", FOLDER),
+        ("d/b.txt", "d/b.txt", V0),
+        ("edited.txt", "edited.txt", Some(b"v1")),
+    ])
+    .await;
+}
+
 /// The names of the documents on Drive stay what they are there.
 #[tokio::test]
 async fn us2_18_google_doc_renamed_on_drive_to_the_name_of_another_one() {

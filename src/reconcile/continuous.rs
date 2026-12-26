@@ -570,7 +570,12 @@ pub async fn apply_remote(
         return Ok(());
     };
     match known {
-        Some(item) => ops::cancel_local_delete(db.connection(), item.id).await?,
+        Some(item) => {
+            ops::cancel_local_delete(db.connection(), item.id).await?;
+            if item.relative_path == rel {
+                ops::cancel_local_rename(db.connection(), item.id).await?;
+            }
+        }
         None => release_tombstoned_path(db, mapping_id, local_root, &rel).await?,
     }
 
@@ -1421,6 +1426,56 @@ mod tests {
             assert!(new.unwrap().is_none(), "{found_by}");
             let queued = ops::count_by_op(conn).await.unwrap();
             assert_eq!(queued, [(DeleteRemote, 1)].into(), "{found_by}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rename_undone_on_drive_before_it_ran_is_dropped() {
+        const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+        for (path, on_drive, renamed, mime, md5, expected) in [
+            ("a.txt", "a.txt", "b.txt", "text/plain", "m", vec![]),
+            (
+                "a.txt",
+                "a.txt",
+                "b.txt",
+                "text/plain",
+                "edited",
+                vec![Operation::Download],
+            ),
+            ("d", "d", "e", FOLDER_MIME, "m", vec![]),
+            ("Notes.gdoc", "Notes", "Plan", DOC_MIME, "m", vec![]),
+        ] {
+            let (tmp, db, mapping_id) = setup().await;
+            let conn = db.connection();
+            let kind = match mime {
+                FOLDER_MIME => ItemKind::Dir,
+                _ => ItemKind::File,
+            };
+            let id = insert_synced(&db, mapping_id, path, kind).await;
+            let other = insert_synced(&db, mapping_id, "other", kind).await;
+            if kind == ItemKind::File {
+                items::update_fingerprint(conn, id, Some(1), Some("m"), 1)
+                    .await
+                    .unwrap();
+            }
+            ops::enqueue(conn, other, Operation::RenameLocal, None, 1)
+                .await
+                .unwrap();
+            let reported = async |name: &str, md5: &str| {
+                let mut change = restored(path, name, mime);
+                let file = change.file.as_mut().unwrap();
+                file.md5 = file.md5.take().map(|_| md5.to_owned());
+                apply_remote(change, &db, mapping_id, tmp.path(), &InFlightOps::new())
+                    .await
+                    .unwrap();
+                let mut queued = ops::all(conn).await.unwrap();
+                queued.retain(|op| op.sync_item_id == id);
+                queued.into_iter().map(|op| op.op).collect::<Vec<_>>()
+            };
+            assert_eq!(reported(renamed, "m").await, [Operation::RenameLocal]);
+            assert_eq!(reported(on_drive, md5).await, expected, "{path} {md5}");
+            let is_kept = ops::is_queued(conn, other, Operation::RenameLocal).await;
+            assert!(is_kept.unwrap(), "{path}");
         }
     }
 

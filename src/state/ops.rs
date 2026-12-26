@@ -922,6 +922,19 @@ pub async fn cancel_local_delete(conn: &Connection, sync_item_id: ItemId) -> Res
     .map_err(Into::into)
 }
 
+/// Drop the pending `RenameLocal` of an item that has its former path back on Drive, if any.
+pub async fn cancel_local_rename(conn: &Connection, sync_item_id: ItemId) -> Result<()> {
+    conn.call(move |c| {
+        c.execute(
+            "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2",
+            params![sync_item_id.0, Operation::RenameLocal.as_sql()],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Drop the pending `DeleteRemote` of an item that is back on disk, if any.
 pub async fn cancel_remote_delete(conn: &Connection, item: &SyncItem) -> Result<()> {
     let id = item.id;
