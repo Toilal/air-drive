@@ -73,11 +73,12 @@ pub fn rename_to_free_path(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
-/// Create the folder at `path` and those missing above it, each synced to the disk.
+/// Create the folder at `path` and those missing above it, each synced to the disk before the
+/// next one: a later call does not sync what is there already.
 pub async fn create_folders(path: &Path) -> Result<()> {
     let missing: Vec<_> = path.ancestors().take_while(|f| !is_there(f)).collect();
-    tokio::fs::create_dir_all(path).await?;
     for folder in missing.iter().rev() {
+        tokio::fs::create_dir_all(folder).await?;
         sync_folder_of(folder).await;
     }
     Ok(())
@@ -380,6 +381,12 @@ pub(crate) mod tests {
         create_folders(&tmp.path().join("a/b/c")).await.unwrap();
         assert_eq!(synced_in(tmp.path()), ["", "a", "a/b"]);
         assert!(tmp.path().join("a/b/c").is_dir());
+
+        let too_long = "x".repeat(300);
+        let failed = create_folders(&tmp.path().join("d").join(too_long)).await;
+        failed.unwrap_err();
+        assert!(tmp.path().join("d").is_dir());
+        assert_eq!(synced_in(tmp.path()), ["", "a", "a/b", ""]);
     }
 
     #[tokio::test]
