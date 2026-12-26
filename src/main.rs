@@ -66,6 +66,9 @@ fn main() -> StdExitCode {
             return StdExitCode::from(ExitCode::GenericError as u8);
         }
     };
+    /// How long the calls that cannot be interrupted, such as listing the synced folder on a disk
+    /// that does not answer, are waited for once the command is over.
+    const BLOCKING_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
     let code = rt.block_on(async {
         match dispatch(cli).await {
             Ok(code) => code,
@@ -76,6 +79,7 @@ fn main() -> StdExitCode {
             }
         }
     });
+    rt.shutdown_timeout(BLOCKING_GRACE);
     StdExitCode::from(code as u8)
 }
 
