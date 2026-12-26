@@ -717,6 +717,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "file-abc",
             })))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -732,8 +733,6 @@ mod tests {
             RemoteDeleteMode::Trash,
         );
 
-        // No DELETE mock is mounted: if the engine issued one, wiremock would 404
-        // and `delete_remote` would error. A clean return proves it PATCHed.
         engine.delete_remote("file-abc", None).await.unwrap();
     }
 
