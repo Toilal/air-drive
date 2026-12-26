@@ -1392,12 +1392,12 @@ async fn is_folder_missing(
     Ok(false)
 }
 
-/// Finish the renames made on Drive that were interrupted, by the end of the daemon or a power
-/// loss. Must run before the start-up scan, which would take what is renamed on the disk and not
-/// in the rows for deleted and created, and have it trashed on Drive.
+/// Have the rows follow the renames made on Drive that were interrupted, by the end of the daemon
+/// or a power loss. Must run before the start-up scan, which would take what is renamed on the disk
+/// and not in the rows for deleted and created, and have it trashed on Drive.
 ///
-/// The disk can have none of a rename, a part of it or all of it. One that fails stays queued.
-pub(super) async fn finish_renames(
+/// The disk is left as it is: the operations stay queued, and do the rest in their turn.
+pub(super) async fn follow_interrupted_renames(
     db: &Db,
     mapping_id: MappingId,
     local_root: &Path,
@@ -1405,16 +1405,56 @@ pub(super) async fn finish_renames(
 ) -> Result<()> {
     let conn = db.connection();
     for (op, payload) in ops::begun_renames(conn, mapping_id).await? {
-        let item = item_of(db, &op).await?;
-        let path = item.relative_path.clone();
-        match rename_local(db, local_root, symlinks, op.id, payload, item, true).await {
-            Ok(()) => {
-                ops::delete(conn, op.id).await?;
-                tracing::info!(relative_path = %path, "finished an interrupted rename");
-            }
-            Err(e) => {
-                tracing::warn!(relative_path = %path, error = %e, "interrupted rename not finished");
-            }
+        let Some(item) = items::get_by_id(conn, op.sync_item_id).await? else {
+            continue;
+        };
+        let new_rel = clashes::path_on_disk(conn, payload).await?;
+        follow_on_disk(db, local_root, symlinks, &item, &new_rel).await?;
+    }
+    Ok(())
+}
+
+/// Move the rows of what the disk already has at `new_rel`, where `item` is being renamed: all of
+/// it, or a part of a folder merged into another one. What another item has the path of is left.
+async fn follow_on_disk(
+    db: &Db,
+    local_root: &Path,
+    symlinks: SymlinkPolicy,
+    item: &items::SyncItem,
+    new_rel: &str,
+) -> Result<()> {
+    let conn = db.connection();
+    let old_rel = &item.relative_path;
+    let new_path = |path: &str| {
+        let below = path.strip_prefix(old_rel.as_str())?;
+        (below.is_empty() || below.starts_with('/')).then(|| format!("{new_rel}{below}"))
+    };
+    let mut rows = items::list_for_mapping(conn, item.mapping_id).await?;
+    rows.retain(|row| new_path(&row.relative_path).is_some() && row.trashed_at.is_none());
+    rows.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    for row in rows {
+        // It may have followed its folder.
+        let Some(row) = items::get_by_id(conn, row.id).await? else {
+            continue;
+        };
+        let from = &row.relative_path;
+        let Some(to) = new_path(from) else {
+            continue;
+        };
+        let (old_local, new_local) = (local_root.join(from), local_root.join(&to));
+        let is_moved = !is_there(&old_local)
+            && links::find(local_root, &to, symlinks).is_none()
+            && std::fs::metadata(&new_local)
+                .is_ok_and(|there| there.is_dir() == (row.kind == items::ItemKind::Dir));
+        if !is_moved {
+            continue;
+        }
+        for path in [&new_local, &old_local] {
+            staging::sync_folders_above(path, local_root).await;
+        }
+        match items::rename_subtree(conn, item.mapping_id, from, &to).await {
+            Ok(()) => tracing::info!(%from, %to, "followed an interrupted rename"),
+            Err(e) => tracing::debug!(%from, %to, error = %e, "not the one renamed there"),
         }
     }
     Ok(())

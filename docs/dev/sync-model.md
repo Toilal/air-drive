@@ -879,13 +879,13 @@ Then `reconcile::resume_local_renames` takes up the [local renames](#local-renam
 had not reached Drive. A `rename_remote` with a path in its payload was queued by a version
 whose rows had not followed: they do now, unless the disk tells that the rename was undone.
 
-Then `daemon::runtime::finish_renames` carries out the `rename_local` that were interrupted, by the
-end of the daemon or a power loss. Such an operation is marked as `begun` before it changes the disk,
-which can then have all of the rename, or a part of it for a folder that is
+Then `daemon::runtime::follow_interrupted_renames` has the rows follow the `rename_local` that were
+interrupted, by the end of the daemon or a power loss. Such an operation is marked as `begun` before
+it changes the disk, which can then have all of the rename, or a part of it for a folder that is
 [merged](#folder-rename-vs-file-move), when the rows have none. The scan would take what is at the new
-path for new files, and have the Drive items trashed. The folders that a rename changes are synced to
-the disk before the rows move (see [What survives a power
-loss](state-schema.md#what-survives-a-power-loss)). One that fails stays queued.
+path for new files, and have the Drive items trashed. The disk is left as it is: the operations stay
+queued, and do the rest in their turn. The folders that a rename changes are synced to the disk before
+the rows move (see [What survives a power loss](state-schema.md#what-survives-a-power-loss)).
 
 The event paths only see changes that happen *while the daemon runs*. A change
 made while it was stopped, or during the initial reconciliation, is recovered at start, from

@@ -2988,18 +2988,24 @@ async fn us2_15_renames_queued_by_an_earlier_version_are_carried_out() {
 /// The daemon ended, or the power was lost, between the rename on the disk and that of the rows.
 #[tokio::test]
 async fn us2_15_rename_made_on_drive_and_interrupted_keeps_the_drive_items() {
-    let mut s = Synced::start(&["d/", "d/a.txt", "x.txt", "kept.txt"]).await;
+    let mut s = Synced::start(&[
+        "d/", "d/a.txt", "x.txt", "kept.txt", "m/", "m/a.txt", "m/b.txt",
+    ])
+    .await;
     s.stop().await;
     s.move_on_drive("d", "", "e");
     s.move_on_drive("x.txt", "", "y.txt");
+    s.move_on_drive("m", "", "n");
     s.rename("d", "e");
+    std::fs::create_dir(s.local("n")).unwrap();
+    s.rename("m/a.txt", "n/a.txt");
     s.rename("x.txt", "y.txt");
     with_state_db(&s.fx, |c| {
         c.execute_batch(
             "INSERT INTO pending_operation (sync_item_id, op, payload, next_attempt_at, enqueued_at)
              SELECT i.id, 'rename_local',
                     json_object('new_relative_path', r.column2, 'begun', json('true')), 0, 0
-             FROM (VALUES ('d', 'e'), ('x.txt', 'y.txt')) r
+             FROM (VALUES ('d', 'e'), ('x.txt', 'y.txt'), ('m', 'n')) r
              JOIN sync_item i ON i.relative_path = r.column1;",
         )
     })
@@ -3009,6 +3015,9 @@ async fn us2_15_rename_made_on_drive_and_interrupted_keeps_the_drive_items() {
         ("e", "d", FOLDER),
         ("e/a.txt", "d/a.txt", V0),
         ("kept.txt", "kept.txt", V0),
+        ("n", "m", FOLDER),
+        ("n/a.txt", "m/a.txt", V0),
+        ("n/b.txt", "m/b.txt", V0),
         ("y.txt", "x.txt", V0),
     ])
     .await;

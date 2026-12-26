@@ -129,7 +129,8 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     //     changes are recovered separately by the change poller from the
     //     persisted cursor.
     crate::reconcile::resume_local_renames(&ctx.db, ctx.mapping_id, &ctx.local_root).await?;
-    runtime::finish_renames(&ctx.db, ctx.mapping_id, &ctx.local_root, ctx.symlinks).await?;
+    runtime::follow_interrupted_renames(&ctx.db, ctx.mapping_id, &ctx.local_root, ctx.symlinks)
+        .await?;
     match crate::reconcile::startup_local_scan(
         &ctx.db,
         ctx.mapping_id,
@@ -604,106 +605,115 @@ mod tests {
         }
     }
 
-    /// What a power loss, or the end of the daemon, can leave of a rename made on Drive.
+    /// What a power loss, or the end of the daemon, can leave of renames made on Drive. Each row
+    /// has its former path as Drive id. The disk stays as it is: its events would be taken for
+    /// renames made here.
     #[tokio::test]
-    async fn an_interrupted_rename_is_finished_before_the_scan() {
-        let file = ("x.txt", "y.txt");
-        let folder = ("d", "e");
-        for (rename, on_disk, renamed) in [
+    async fn the_rows_follow_an_interrupted_rename_before_the_scan() {
+        type Case<'a> = (
+            &'a [&'a str],
+            &'a [(&'a str, &'a str)],
+            &'a [&'a str],
+            &'a [(&'a str, &'a str)],
+        );
+        let cases: [Case<'_>; 9] = [
+            // Nothing, then all of the rename of a file.
+            (&["x"], &[("x", "y")], &["x"], &[("x", "x")]),
+            (&["x"], &[("x", "y")], &["y"], &[("y", "x")]),
+            // The new name is that of another item, which has not moved away.
             (
-                file,
-                ["x.txt", "d/a.txt", "d/b.txt"],
-                ["d/a.txt", "d/b.txt", "y.txt"],
+                &["x", "y"],
+                &[("x", "y")],
+                &["x", "y"],
+                &[("x", "x"), ("y", "y")],
+            ),
+            // Nothing, a part, then all of the rename of a folder.
+            (
+                &["d/", "d/a", "d/b"],
+                &[("d", "e")],
+                &["d/a", "d/b"],
+                &[("d", "d"), ("d/a", "d/a"), ("d/b", "d/b")],
             ),
             (
-                file,
-                ["y.txt", "d/a.txt", "d/b.txt"],
-                ["d/a.txt", "d/b.txt", "y.txt"],
+                &["d/", "d/a", "d/b", "e/", "e/c"],
+                &[("d", "e")],
+                &["d/a", "e/b", "e/c"],
+                &[
+                    ("d", "d"),
+                    ("d/a", "d/a"),
+                    ("e", "e"),
+                    ("e/b", "d/b"),
+                    ("e/c", "e/c"),
+                ],
             ),
             (
-                folder,
-                ["x.txt", "d/a.txt", "d/b.txt"],
-                ["e/a.txt", "e/b.txt", "x.txt"],
+                &["d/", "d/a", "d/b"],
+                &[("d", "e")],
+                &["e/a", "e/b"],
+                &[("e", "d"), ("e/a", "d/a"), ("e/b", "d/b")],
             ),
+            // One is to take the name that the other one leaves.
             (
-                folder,
-                ["x.txt", "d/a.txt", "e/b.txt"],
-                ["e/a.txt", "e/b.txt", "x.txt"],
+                &["x", "z"],
+                &[("x", "y"), ("z", "x")],
+                &["x", "z"],
+                &[("x", "x"), ("z", "z")],
             ),
+            // The row of a folder goes as another one takes its name.
             (
-                folder,
-                ["x.txt", "e/a.txt", "e/b.txt"],
-                ["e/a.txt", "e/b.txt", "x.txt"],
+                &["d/", "d/a", "e/"],
+                &[("d", "e"), ("e", "f")],
+                &["e/a"],
+                &[("e", "d"), ("e/a", "d/a")],
             ),
-        ] {
-            for is_superseded in [false, true] {
-                let tmp = tempfile::tempdir().unwrap();
-                let ctx = context(tmp.path()).await;
-                let (conn, root) = (ctx.db.connection(), &ctx.local_root);
-                insert_synced(&ctx, "d", ItemKind::Dir).await;
-                for path in ["d/a.txt", "d/b.txt", "x.txt"] {
-                    insert_synced(&ctx, path, ItemKind::File).await;
+            // Replaced by the user, so that it is no longer what was renamed.
+            (&["x"], &[("x", "y")], &["y/a"], &[("x", "x")]),
+        ];
+        for (rows, renames, on_disk, expected) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let ctx = context(tmp.path()).await;
+            let (conn, root) = (ctx.db.connection(), &ctx.local_root);
+            for path in rows {
+                match path.strip_suffix('/') {
+                    Some(folder) => insert_synced(&ctx, folder, ItemKind::Dir).await,
+                    None => insert_synced(&ctx, path, ItemKind::File).await,
                 }
-                for path in on_disk {
-                    std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
-                    std::fs::write(root.join(path), "v0").unwrap();
-                }
-                let (_, md5) = crate::reconcile::fingerprint::compute_local(&root.join(on_disk[0]))
-                    .await
-                    .unwrap();
-                conn.call(move |c| Ok(c.execute("UPDATE sync_item SET md5 = ?1", [md5])?))
-                    .await
-                    .unwrap();
-                let begun = queue_rename(&ctx, rename.0, rename.1).await;
-                crate::state::ops::record_begun(conn, begun).await.unwrap();
-                if is_superseded {
-                    queue_rename(&ctx, rename.0, "later").await;
-                }
-
-                runtime::finish_renames(&ctx.db, ctx.mapping_id, root, ctx.symlinks)
-                    .await
-                    .unwrap();
-                let left = if is_superseded {
-                    vec![(rename.1.to_owned(), Operation::RenameLocal)]
-                } else {
-                    vec![]
-                };
-                assert_eq!(queued(&ctx).await, left);
-                let scan = crate::reconcile::startup_local_scan;
-                scan(&ctx.db, ctx.mapping_id, root, &[], ctx.symlinks)
-                    .await
-                    .unwrap();
-                assert_eq!(queued(&ctx).await, left, "{on_disk:?}");
-                let rows = items::list_for_mapping(conn, ctx.mapping_id).await.unwrap();
-                let mut files: Vec<_> = rows
-                    .iter()
-                    .filter(|row| row.kind == ItemKind::File)
-                    .map(|row| (row.relative_path.as_str(), row.remote_id.as_deref()))
-                    .collect();
-                files.sort();
-                let ids = ["d/a.txt", "d/b.txt", "x.txt"].map(Some);
-                let expected: Vec<_> = renamed.into_iter().zip(ids).collect();
-                assert_eq!(files, expected);
-                assert!(renamed.iter().all(|path| root.join(path).is_file()));
             }
+            for path in on_disk {
+                std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                std::fs::write(root.join(path), "v0").unwrap();
+            }
+            let mut begun = Vec::new();
+            for (from, to) in renames {
+                let op = queue_rename(&ctx, from, to).await;
+                crate::state::ops::record_begun(conn, op).await.unwrap();
+                begun.push(op);
+            }
+            runtime::follow_interrupted_renames(&ctx.db, ctx.mapping_id, root, ctx.symlinks)
+                .await
+                .unwrap();
+            let left = items::list_for_mapping(conn, ctx.mapping_id).await.unwrap();
+            let mut left: Vec<_> = left
+                .iter()
+                .map(|row| {
+                    (
+                        row.relative_path.as_str(),
+                        row.remote_id.as_deref().unwrap(),
+                    )
+                })
+                .collect();
+            left.sort();
+            assert_eq!(left, expected, "{on_disk:?}");
+            for path in on_disk {
+                assert!(root.join(path).is_file(), "{path}");
+            }
+            // The rest is done by the operations, but that of an item that is gone.
+            for op in crate::state::ops::all(conn).await.unwrap() {
+                assert_eq!(op.op, Operation::RenameLocal);
+                begun.retain(|id| *id != op.id);
+            }
+            assert_eq!(begun.len(), usize::from(renames.contains(&("e", "f"))));
         }
-    }
-
-    /// What is at neither path was deleted meanwhile.
-    #[tokio::test]
-    async fn an_interrupted_rename_of_what_was_deleted_since_does_not_stop_the_start() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ctx = context(tmp.path()).await;
-        insert_synced(&ctx, "x.txt", ItemKind::File).await;
-        let op = queue_rename(&ctx, "x.txt", "y.txt").await;
-        crate::state::ops::record_begun(ctx.db.connection(), op)
-            .await
-            .unwrap();
-        runtime::finish_renames(&ctx.db, ctx.mapping_id, &ctx.local_root, ctx.symlinks)
-            .await
-            .unwrap();
-        let left = [("x.txt".to_owned(), Operation::RenameLocal)];
-        assert_eq!(queued(&ctx).await, left);
     }
 
     async fn queue_rename(ctx: &DaemonContext, from: &str, to: &str) -> crate::state::ops::OpId {
