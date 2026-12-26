@@ -7,6 +7,7 @@
 use std::path::Path;
 
 use crate::config::SymlinkPolicy;
+use crate::engine::staging::sync_folder_of;
 use crate::error::Result;
 use crate::state::items::{self, ItemKind, ItemState, SyncItem};
 use crate::state::mapping::MappingId;
@@ -66,6 +67,7 @@ pub async fn move_aside(
     conflict::move_aside(db, mapping_id, local_root, &at, keeper).await?;
     if link != path {
         tokio::fs::create_dir(&at).await?;
+        sync_folder_of(&at).await;
     }
     Ok(())
 }
@@ -136,7 +138,26 @@ pub async fn download_again(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::engine::staging::tests::synced_in;
+    use crate::state::conflicts;
     use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn the_folder_that_replaces_a_link_is_synced_like_the_rename_of_the_link() {
+        for (path, synced) in [("d", vec![""]), ("d/a.txt", vec!["", ""])] {
+            let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
+            let item = items::get_by_id(db.connection(), item).await.unwrap();
+            let root = tmp.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            symlink("gone", root.join("d")).unwrap();
+            let mapping_id = item.unwrap().mapping_id;
+            move_aside(&db, mapping_id, &root, path, SymlinkPolicy::Skip)
+                .await
+                .unwrap();
+            assert_eq!(root.join("d").is_dir(), path != "d");
+            assert_eq!(synced_in(&root), synced, "{path}");
+        }
+    }
 
     #[test]
     fn the_first_link_that_is_not_followed_is_found() {
