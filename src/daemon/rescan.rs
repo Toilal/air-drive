@@ -363,7 +363,7 @@ mod tests {
         for path in ["closed/a", "gone"] {
             insert(&ctx, path, ItemKind::File, Some(path)).await;
         }
-        std::fs::set_permissions(&closed, PermissionsExt::from_mode(0)).unwrap();
+        std::fs::set_permissions(&closed, PermissionsExt::from_mode(0o0)).unwrap();
         let found = missed(&ctx).find().await.unwrap();
         assert_eq!(
             found.events,

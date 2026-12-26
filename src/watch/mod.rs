@@ -905,7 +905,7 @@ mod tests {
             std::fs::create_dir_all(folder).unwrap();
             let closed = folder.with_file_name("closed");
             std::fs::create_dir(&closed).unwrap();
-            std::fs::set_permissions(&closed, PermissionsExt::from_mode(0)).unwrap();
+            std::fs::set_permissions(&closed, PermissionsExt::from_mode(0o0)).unwrap();
         }
         watcher.watch_again().await.unwrap();
         for folder in &folders {
