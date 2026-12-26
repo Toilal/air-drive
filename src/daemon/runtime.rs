@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use globset::GlobSet;
 use rand::Rng;
 use tokio::sync::{Mutex, Notify, broadcast};
 use tokio::time::Instant;
@@ -91,6 +92,7 @@ pub async fn run(
     // `send` errors (no subscribers) are ignored.
     activity: broadcast::Sender<()>,
     local_deletes: LocalDeleteMode,
+    ignore: Arc<GlobSet>,
     symlinks: SymlinkPolicy,
     // Held by the reconciler while it applies a local event or a batch of remote
     // changes: the changes of a folder and of its children must all be queued before any
@@ -160,6 +162,7 @@ pub async fn run(
                 &remote_root,
                 &in_flight,
                 local_deletes,
+                &ignore,
                 symlinks,
                 &batch_gate,
                 &op,
@@ -486,6 +489,7 @@ async fn settle_erased_below(
 async fn settle_remote_deletion(
     db: &Db,
     local_root: &Path,
+    ignore: &GlobSet,
     symlinks: SymlinkPolicy,
     item: &items::SyncItem,
     left: Vec<items::ItemId>,
@@ -497,7 +501,8 @@ async fn settle_remote_deletion(
         // Nothing happens for a path that holds nothing.
         let created = WatchEvent::Created(local_root.join(&path));
         if let Err(e) =
-            continuous::apply_local(created, db, item.mapping_id, local_root, symlinks).await
+            continuous::apply_local(created, db, item.mapping_id, local_root, ignore, symlinks)
+                .await
         {
             tracing::warn!(
                 relative_path = %path,
@@ -525,6 +530,7 @@ async fn execute(
     remote_root: &RemoteRoot,
     in_flight: &InFlightOps,
     local_deletes: LocalDeleteMode,
+    ignore: &GlobSet,
     symlinks: SymlinkPolicy,
     batch_gate: &Mutex<()>,
     op: &PendingOperation,
@@ -718,7 +724,8 @@ async fn execute(
                     }
                     Ok(Deleted::Done) => {
                         let _settling = batch_gate.lock().await;
-                        settle_remote_deletion(db, local_root, symlinks, &item, left).await?;
+                        settle_remote_deletion(db, local_root, ignore, symlinks, &item, left)
+                            .await?;
                     }
                     // The user deleted locally a file they don't own, so Drive
                     // refuses to trash it. Fall back to "Remove from My Drive":
@@ -735,8 +742,10 @@ async fn execute(
                                     "not the owner — removed file from My Drive instead of trashing it"
                                 );
                                 let _settling = batch_gate.lock().await;
-                                settle_remote_deletion(db, local_root, symlinks, &item, left)
-                                    .await?;
+                                settle_remote_deletion(
+                                    db, local_root, ignore, symlinks, &item, left,
+                                )
+                                .await?;
                             }
                             Err(e2) if e2.is_access_failure() => return Err(e2),
                             Err(e2) => {
@@ -1971,6 +1980,7 @@ mod tests {
                 PauseState::new(),
                 broadcast::channel(1).0,
                 LocalDeleteMode::Permanent,
+                Arc::default(),
                 SymlinkPolicy::Skip,
                 Arc::default(),
             ));

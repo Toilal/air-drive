@@ -13,6 +13,7 @@
 
 mod common;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -1914,6 +1915,16 @@ impl Synced {
         std::fs::write(self.local(rel), content).unwrap();
     }
 
+    /// Move a folder in at once, with files to ignore in it and in one below.
+    fn bring(&self, name: &str) {
+        let outside = self.fx.config_dir.join(name);
+        std::fs::create_dir_all(outside.join("sub~")).unwrap();
+        for file in [".DS_Store", "b.txt", "sub~/b.txt~", "sub~/c.txt"] {
+            std::fs::write(outside.join(file), name).unwrap();
+        }
+        std::fs::rename(&outside, self.local(name)).unwrap();
+    }
+
     fn remote(&self) -> Remote {
         let st = self.mock.state.lock().unwrap();
         let mut out: Remote = st
@@ -1956,7 +1967,11 @@ impl Synced {
 
     /// Wait until Drive also holds exactly these paths as new items, out of the trash,
     /// the local database following.
-    async fn wait_uploaded_again(&self, paths: &[&str]) {
+    async fn wait_uploaded_again<P>(&self, paths: &[P])
+    where
+        P: AsRef<str> + std::fmt::Debug,
+        String: PartialEq<P>,
+    {
         let new_items = || -> Vec<String> {
             self.remote()
                 .into_iter()
@@ -1968,7 +1983,7 @@ impl Synced {
             new_items() == paths
                 && paths
                     .iter()
-                    .all(|p| item_state(&self.fx, p).as_deref() == Some("synced"))
+                    .all(|p| item_state(&self.fx, p.as_ref()).as_deref() == Some("synced"))
         });
         assert!(reached.await, "{:?} != {paths:?}", self.remote());
     }
@@ -2177,6 +2192,38 @@ async fn us2_13_startup_scan_ignores_files_by_name_but_not_folders() {
         .map(|f| f.name.clone())
         .collect();
     assert_eq!(names, ["new~"]);
+}
+
+#[tokio::test]
+async fn us2_13_ignored_files_do_not_come_with_their_folder() {
+    let mut s = Synced::start(&["d/", "d/a.txt"]).await;
+    let brought =
+        |name: &str| ["", "/b.txt", "/sub~", "/sub~/c.txt"].map(|below| format!("{name}{below}"));
+
+    s.bring("live");
+    s.write("d/.DS_Store", b"v0");
+    std::fs::set_permissions(s.local("d"), PermissionsExt::from_mode(0o700)).unwrap();
+    let mut expected = brought("live").to_vec();
+    s.wait_uploaded_again(&expected).await;
+
+    s.stop().await;
+    s.bring("offline");
+    s.run().await;
+    expected.extend(brought("offline"));
+    s.wait_uploaded_again(&expected).await;
+    tokio::time::sleep(SETTLE).await;
+    s.wait_uploaded_again(&expected).await;
+    s.stop().await;
+}
+
+/// What is at the path of an item deleted on Drive is then sent as a new one.
+#[tokio::test]
+async fn us2_13_ignored_file_in_the_place_of_a_folder_is_not_sent() {
+    let s = Synced::start(&["d~/"]).await;
+    std::fs::remove_dir(s.local("d~")).unwrap();
+    s.write("d~", b"v0");
+    s.wait_remote(&[("d~", "d~", true)]).await;
+    s.settle(&[("d~", "d~", true)]).await;
 }
 
 // ---------------------------------------------------------------------------

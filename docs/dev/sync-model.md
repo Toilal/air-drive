@@ -19,7 +19,9 @@ reaches Drive. The channels after it hold 1,024 events each, and wait for room.
 
 Files whose **name** matches any `[watch].ignore_patterns` glob are dropped at
 this stage: no upload, no rename propagation, no delete propagation. The patterns
-never apply to a **folder**, live or at start-up: it is synced whatever its name. See
+never apply to a **folder**, live or at start-up: it is synced whatever its name. What it holds is
+listed when it is created or changed, and each file found is matched too, by `apply_local`: it sends
+no file with an ignored name, whatever asks it to. See
 [configuration](../user/configuration.md#default-ignore-patterns).
 
 Symlinks are classified by `watch::classify_local` according to the
@@ -36,7 +38,7 @@ When a **new directory** is created, a file dropped into it can land before
 `notify` registers the recursive watch on the new subdir, so the file's own
 event is never delivered. To avoid silently missing it, `apply_local`'s
 `Created(dir)` handling **rescans the new directory** and enqueues every entry
-already inside it.
+already inside it, but the files with an ignored name.
 
 A **within-tree rename** arrives from inotify as a correlated `From`+`To` pair
 (matched by cookie) and becomes a single `Renamed` event. A **move out of the
@@ -81,7 +83,9 @@ tells what it was. The watcher emits a `DeletedIfDir`, which `apply_local` handl
 A `delete_remote` can wait, while the sync is paused or Drive is unreachable. When the
 item is back at its path before it runs, live or at start-up, it is cancelled
 (`ops::cancel_remote_delete`). When its deletion was already running, the item is
-uploaded again as a new one, a folder with everything in it.
+uploaded again as a new one, a folder with everything in it. A file with an ignored name, which
+Drive has when it was put there by another client, has its deletion cancelled in the same way, but
+is never uploaded.
 
 A **folder deleted on Drive** takes what it contains there along. The dispatcher drops the
 rows of all that Drive had in it (`renames::on_drive_in`): a row left behind would tell that
