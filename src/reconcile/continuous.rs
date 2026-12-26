@@ -293,19 +293,20 @@ async fn enqueue_local_file(
     rel: &str,
 ) -> Result<()> {
     match items::get_by_relative_path(db.connection(), mapping_id, rel).await? {
-        Some(item) if item.state == ItemState::Skipped => {}
         Some(item) => {
             if item.kind == ItemKind::File {
                 ops::cancel_remote_delete(db.connection(), &item).await?;
             }
-            ops::enqueue(
-                db.connection(),
-                item.id,
-                Operation::Upload,
-                None,
-                unix_now(),
-            )
-            .await?;
+            if item.state != ItemState::Skipped {
+                ops::enqueue(
+                    db.connection(),
+                    item.id,
+                    Operation::Upload,
+                    None,
+                    unix_now(),
+                )
+                .await?;
+            }
         }
         None if shortcut::is_shortcut(&local_root.join(rel)).await => {}
         None => queue_new_file(db, mapping_id, rel, None).await?,
@@ -1426,6 +1427,52 @@ mod tests {
             assert!(new.unwrap().is_none(), "{found_by}");
             let queued = ops::count_by_op(conn).await.unwrap();
             assert_eq!(queued, [(DeleteRemote, 1)].into(), "{found_by}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shortcut_that_is_back_keeps_its_document_and_is_not_sent() {
+        for found_by in ["its folder", "itself", "the start-up scan"] {
+            let (tmp, db, mapping_id) = setup().await;
+            // Not where the database is.
+            let (root, conn) = (&tmp.path().join("root"), db.connection());
+            std::fs::create_dir_all(root.join("d")).unwrap();
+            insert_synced(&db, mapping_id, "d", ItemKind::Dir).await;
+            for path in ["d/back.gdoc", "d/gone.gdoc"] {
+                let id = insert_synced(&db, mapping_id, path, ItemKind::File).await;
+                items::set_state(conn, id, ItemState::Skipped)
+                    .await
+                    .unwrap();
+                ops::enqueue(conn, id, Operation::DeleteRemote, None, 1)
+                    .await
+                    .unwrap();
+            }
+            std::fs::write(root.join("d/back.gdoc"), "{}").unwrap();
+            let skip = SymlinkPolicy::Skip;
+            match found_by {
+                "its folder" => {
+                    local_event(WatchEvent::Created(root.join("d")), &db, mapping_id, root).await;
+                }
+                "itself" => {
+                    let event = WatchEvent::Created(root.join("d/back.gdoc"));
+                    local_event(event, &db, mapping_id, root).await;
+                }
+                _ => {
+                    crate::reconcile::startup_local_scan(&db, mapping_id, root, &[], skip)
+                        .await
+                        .unwrap();
+                }
+            }
+            let queued = ops::all(conn).await.unwrap();
+            let gone = items::get_by_relative_path(conn, mapping_id, "d/gone.gdoc").await;
+            let gone = gone.unwrap().unwrap().id;
+            assert!(!queued.is_empty(), "{found_by}");
+            assert!(
+                queued
+                    .iter()
+                    .all(|op| op.op == Operation::DeleteRemote && op.sync_item_id == gone),
+                "{found_by}: {queued:?}"
+            );
         }
     }
 

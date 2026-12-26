@@ -84,8 +84,9 @@ A `delete_remote` can wait, while the sync is paused or Drive is unreachable. Wh
 item is back at its path before it runs, live or at start-up, it is cancelled
 (`ops::cancel_remote_delete`). When its deletion was already running, the item is
 uploaded again as a new one, a folder with everything in it. A file with an ignored name, which
-Drive has when it was put there by another client, has its deletion cancelled in the same way, but
-is never uploaded.
+Drive has when it was put there by another client, and the shortcut of a
+[Google Doc](#native-google-docs) have their deletion cancelled in the same way, but are never
+uploaded.
 
 A **folder deleted on Drive** takes what it contains there along. The dispatcher drops the
 rows of all that Drive had in it (`renames::on_drive_in`): a row left behind would tell that
