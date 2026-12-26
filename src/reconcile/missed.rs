@@ -12,7 +12,7 @@ use globset::GlobSet;
 use crate::config::SymlinkPolicy;
 use crate::error::{Error, Result};
 use crate::state::Db;
-use crate::state::items::{self, ItemKind, ItemState, SyncItem};
+use crate::state::items::{self, ItemId, ItemKind, ItemState, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
 use crate::watch::{LocalKind, WatchEvent, classify_local};
@@ -21,6 +21,15 @@ use super::{
     LocalEntry, deletion_is_to_queue, fingerprint_if_there, is_at_or_below, is_ignored, links,
     relative_path, walk_what_is_readable,
 };
+
+/// What [`Missed::find`] finds.
+#[derive(Debug, Default)]
+pub struct Found {
+    /// The missing events.
+    pub events: Vec<WatchEvent>,
+    /// The items that a link that is not followed took the place of.
+    pub replaced: HashSet<ItemId>,
+}
 
 /// Compares the synced folder with its rows.
 pub struct Missed<'a> {
@@ -51,7 +60,7 @@ impl<'a> Missed<'a> {
 
     /// The events that tell how the disk differs from the rows. An event that is still to be
     /// applied, or an operation that runs, can explain it too: see [`Self::is_still_true`].
-    pub async fn find(&self) -> Result<Vec<WatchEvent>> {
+    pub async fn find(&self) -> Result<Found> {
         let (root, symlinks) = (self.local_root.to_path_buf(), self.symlinks);
         let listing = tokio::task::spawn_blocking(move || walk_what_is_readable(&root, symlinks))
             .await
@@ -80,14 +89,21 @@ impl<'a> Missed<'a> {
             }
             found.extend(event);
         }
+        let mut replaced = HashSet::new();
         for item in items::list_for_mapping(self.db.connection(), self.mapping_id).await? {
+            if self.is_replaced_by_link(&item) {
+                replaced.insert(item.id);
+            }
             let is_listed = listed.contains(item.relative_path.as_str());
             if !is_listed && self.is_deleted(&item).await? {
                 let path = self.local_root.join(&item.relative_path);
                 found.push(WatchEvent::Deleted(path));
             }
         }
-        Ok(found)
+        Ok(Found {
+            events: found,
+            replaced,
+        })
     }
 
     /// Whether an event of [`Self::find`] is still to be reported. The caller holds the rows still,
@@ -105,15 +121,19 @@ impl<'a> Missed<'a> {
         }
     }
 
-    /// Have what a link that is not followed took the place of downloaded again, next to it. The
-    /// caller holds the rows still.
-    pub async fn download_replaced(&self) -> Result<()> {
-        let is_replaced = |item: &SyncItem| {
-            let path = &item.relative_path;
-            links::find(self.local_root, path, self.symlinks).is_some()
-                && (item.kind == ItemKind::Dir || !is_ignored(&self.ignore, path))
-        };
+    /// Have those of the `replaced` items that still are downloaded again, next to the link. The
+    /// caller holds the rows still, once all the events of what happened before [`Self::find`]
+    /// are applied: an item can have been renamed before the link took its name.
+    pub async fn download_replaced(&self, replaced: &HashSet<ItemId>) -> Result<()> {
+        let is_replaced =
+            |item: &SyncItem| replaced.contains(&item.id) && self.is_replaced_by_link(item);
         links::download_again(self.db, self.mapping_id, is_replaced).await
+    }
+
+    fn is_replaced_by_link(&self, item: &SyncItem) -> bool {
+        let path = &item.relative_path;
+        links::find(self.local_root, path, self.symlinks).is_some()
+            && (item.kind == ItemKind::Dir || !is_ignored(&self.ignore, path))
     }
 
     async fn change_of(&self, entry: &LocalEntry) -> Result<Option<WatchEvent>> {

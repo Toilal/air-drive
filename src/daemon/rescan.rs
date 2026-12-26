@@ -8,12 +8,13 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::config::SymlinkPolicy;
 use crate::daemon::runtime;
+use crate::engine::staging::PARTIAL_DIR;
 use crate::error::{Error, Result};
 use crate::reconcile::missed::Missed;
 use crate::reconcile::{identity_of, missing_files};
 use crate::state::Db;
 use crate::state::mapping::MappingId;
-use crate::watch::Watcher;
+use crate::watch::{WatchEvent, Watcher};
 
 /// How long before the first retry; each one then waits twice as long, up to [`LAST_RETRY`].
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -30,6 +31,8 @@ pub(super) struct Rescan {
     pub ignore_patterns: Vec<String>,
     pub symlinks: SymlinkPolicy,
     pub watcher: Watcher,
+    /// Signalled once what was reported before a [`WatchEvent::Checkpoint`] is applied.
+    pub checkpoint: Arc<Notify>,
     /// Held while the rows and the disk have to match.
     pub batch_gate: Arc<Mutex<()>>,
     /// Signalled when an operation is queued.
@@ -140,7 +143,7 @@ impl Rescan {
         let found = missed.find().await?;
         self.watcher.catch_up().await?;
         let mut reported = 0;
-        for event in found {
+        for event in found.events {
             let _still = self.batch_gate.lock().await;
             if missed.is_still_true(&event).await? {
                 // Once it is looked at: the disk was there then.
@@ -149,9 +152,15 @@ impl Rescan {
                 reported += 1;
             }
         }
-        let _still = self.batch_gate.lock().await;
-        missed.download_replaced().await?;
-        self.wake.notify_one();
+        if !found.replaced.is_empty() {
+            let path = self.local_root.join(PARTIAL_DIR);
+            self.watcher.report(WatchEvent::Checkpoint(path));
+            self.checkpoint.notified().await;
+            let _still = self.batch_gate.lock().await;
+            self.ensure_same_disk()?;
+            missed.download_replaced(&found.replaced).await?;
+            self.wake.notify_one();
+        }
         Ok(reported)
     }
 }
@@ -161,10 +170,11 @@ mod tests {
     use super::*;
     use crate::daemon::DaemonContext;
     use crate::daemon::tests::{context, queue_rename, queued};
+    use crate::reconcile::missed::Found;
     use crate::reconcile::{continuous, fingerprint};
     use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem};
     use crate::state::ops::{self, Operation};
-    use crate::watch::{WatchEvent, debounce};
+    use crate::watch::debounce;
     use tokio::sync::mpsc::UnboundedReceiver;
 
     /// A row, whose content is `v0` for a file.
@@ -217,6 +227,7 @@ mod tests {
             ignore_patterns: ctx.watch_ignore_patterns.clone(),
             symlinks: ctx.symlinks,
             watcher,
+            checkpoint: Arc::default(),
             batch_gate: Arc::default(),
             wake: Arc::default(),
         };
@@ -284,7 +295,10 @@ mod tests {
             .unwrap();
 
         let before = queued(&ctx).await;
-        let mut found = missed(&ctx).find().await.unwrap();
+        let Found {
+            events: mut found,
+            replaced,
+        } = missed(&ctx).find().await.unwrap();
         assert_eq!(queued(&ctx).await, before, "it only looks");
         found.sort_by(|a, b| a.path().cmp(b.path()));
         let expected = [
@@ -298,7 +312,7 @@ mod tests {
         ];
         assert_eq!(found, expected);
 
-        missed(&ctx).download_replaced().await.unwrap();
+        missed(&ctx).download_replaced(&replaced).await.unwrap();
         let mut after = queued(&ctx).await;
         after.retain(|op| !before.contains(op));
         assert_eq!(after, [("replaced".to_owned(), Operation::Download)]);
@@ -351,7 +365,10 @@ mod tests {
         }
         std::fs::set_permissions(&closed, PermissionsExt::from_mode(0)).unwrap();
         let found = missed(&ctx).find().await.unwrap();
-        assert_eq!(found, [WatchEvent::Deleted(ctx.local_root.join("gone"))]);
+        assert_eq!(
+            found.events,
+            [WatchEvent::Deleted(ctx.local_root.join("gone"))]
+        );
         // The start-up scan tells what is missing from the listing alone.
         let (db, root) = (&ctx.db, &ctx.local_root);
         let scanned =
@@ -410,7 +427,7 @@ mod tests {
             insert(&ctx, path, ItemKind::File, Some(path)).await;
         }
         let missed = missed(&ctx);
-        let found = missed.find().await.unwrap();
+        let found = missed.find().await.unwrap().events;
         assert_eq!(found.len(), 5);
 
         std::fs::remove_file(at("new")).unwrap();
@@ -484,6 +501,62 @@ mod tests {
         let in_time = tokio::time::timeout(Duration::from_secs(30), is_found).await;
         assert!(in_time.is_ok());
         retried.abort();
+    }
+
+    /// The rows are still at the former path, below the link, when the scan looks at them.
+    #[tokio::test]
+    async fn what_was_renamed_is_not_forgotten_when_a_link_takes_its_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path()).await;
+        let root = &ctx.local_root;
+        std::fs::create_dir(root.join("d")).unwrap();
+        std::fs::write(root.join("d/new"), "v1").unwrap();
+        insert(&ctx, "d", ItemKind::Dir, Some("d")).await;
+        let new = insert(&ctx, "d/new", ItemKind::File, None).await;
+        queue(&ctx, new, Operation::Upload).await;
+        // A link that replaced something else.
+        insert(&ctx, "replaced", ItemKind::File, Some("replaced")).await;
+        std::os::unix::fs::symlink("nowhere", root.join("replaced")).unwrap();
+        let (rescan, mut events) = rescan(&ctx);
+        std::fs::rename(root.join("d"), root.join("e")).unwrap();
+        // The watcher looks at what is at the former path as it reads the event.
+        rescan.watcher.catch_up().await.unwrap();
+        std::os::unix::fs::symlink("e", root.join("d")).unwrap();
+
+        let checkpoint = rescan.checkpoint.clone();
+        let mut applying = async || {
+            let mut received = Vec::new();
+            loop {
+                match events.recv().await.unwrap() {
+                    WatchEvent::Checkpoint(_) => break,
+                    event => received.push(event),
+                }
+            }
+
+            let is_forgotten = items::get_by_id(ctx.db.connection(), new).await;
+            assert!(is_forgotten.unwrap().is_some());
+            for event in debounce::coalesce(received) {
+                let (db, root) = (&ctx.db, &ctx.local_root);
+                continuous::apply_local(event, db, ctx.mapping_id, root, ctx.symlinks)
+                    .await
+                    .unwrap();
+            }
+            checkpoint.notify_one();
+        };
+        let (scanned, ()) = tokio::join!(rescan.scan(), applying());
+        scanned.unwrap();
+        let queued = queued(&ctx).await;
+        for expected in [
+            ("e/new", Operation::Upload),
+            ("replaced", Operation::Download),
+        ] {
+            assert!(queued.contains(&(expected.0.to_owned(), expected.1)));
+        }
+        assert!(
+            !queued
+                .iter()
+                .any(|(_, op)| *op == Operation::CreateDirLocal)
+        );
     }
 
     /// Its events can be among those that were lost.

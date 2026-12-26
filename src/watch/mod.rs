@@ -120,6 +120,9 @@ pub enum WatchEvent {
     /// The system dropped events: anything may have changed below this folder, the synced
     /// one, and the folders created there may not be watched.
     Lost(PathBuf),
+    /// Tells the daemon that all that was reported before is applied. The path is one that no
+    /// other event has: that of the [staging folder](crate::engine::staging::PARTIAL_DIR).
+    Checkpoint(PathBuf),
 }
 
 impl WatchEvent {
@@ -130,7 +133,8 @@ impl WatchEvent {
             | WatchEvent::Modified(p)
             | WatchEvent::Deleted(p)
             | WatchEvent::DeletedIfDir(p)
-            | WatchEvent::Lost(p) => p,
+            | WatchEvent::Lost(p)
+            | WatchEvent::Checkpoint(p) => p,
             WatchEvent::Renamed { to, .. } => to,
         }
     }

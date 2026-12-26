@@ -112,6 +112,9 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     // Signalled once the events that came before a loss are applied.
     let lost = Arc::new(Notify::new());
 
+    // Signalled once the events that came before a checkpoint are applied.
+    let checkpoint = Arc::new(Notify::new());
+
     let (raw_tx, raw_rx) = mpsc::channel::<WatchEvent>(1024);
     let (debounced_tx, mut debounced_rx) = mpsc::channel::<WatchEvent>(1024);
     let (remote_tx, mut remote_rx) = mpsc::channel::<RemoteBatch>(1024);
@@ -173,6 +176,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
         let activity_local = activity_tx.clone();
         let batch_gate_local = batch_gate.clone();
         let lost_local = lost.clone();
+        let checkpoint_local = checkpoint.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -180,9 +184,16 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                     _ = cancel_local.cancelled() => return,
                     maybe = debounced_rx.recv() => {
                         let Some(ev) = maybe else { return; };
-                        if matches!(ev, WatchEvent::Lost(_)) {
-                            lost_local.notify_one();
-                            continue;
+                        match ev {
+                            WatchEvent::Lost(_) => {
+                                lost_local.notify_one();
+                                continue;
+                            }
+                            WatchEvent::Checkpoint(_) => {
+                                checkpoint_local.notify_one();
+                                continue;
+                            }
+                            _ => {}
                         }
                         let applying = batch_gate_local.lock().await;
                         let applied = continuous::apply_local(ev, &db, mapping_id, &local_root, symlinks).await;
@@ -210,6 +221,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
             ignore_patterns: ctx.watch_ignore_patterns.clone(),
             symlinks: ctx.symlinks,
             watcher,
+            checkpoint,
             batch_gate: batch_gate.clone(),
             wake: wake.clone(),
         };

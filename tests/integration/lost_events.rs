@@ -121,7 +121,7 @@ fn on_disk(root: &Path) -> Tree {
             let path = entry.unwrap().path();
             let relative = path.strip_prefix(root).unwrap().to_string_lossy();
             let is_ignored = relative.ends_with(".ignored") && !path.is_dir();
-            if is_ignored || relative.starts_with(".air-drive-partial") {
+            if path.is_symlink() || is_ignored || relative.starts_with(".air-drive-partial") {
                 continue;
             }
             if path.is_dir() {
@@ -249,7 +249,7 @@ async fn what_changes_while_events_are_lost_reaches_drive() {
     let root = fx.local_dir.clone();
     let cancel = CancellationToken::new();
     let synced = [
-        "kept", "renamed", "edited", "deleted", "updated", "replaced",
+        "kept", "renamed", "edited", "deleted", "updated", "replaced", "linked",
     ];
     let (ids, daemon) = start(&fx, &mock, &root_id, &synced, &cancel).await;
     let polls = || mock.state.lock().unwrap().polls;
@@ -282,6 +282,8 @@ async fn what_changes_while_events_are_lost_reaches_drive() {
     fs::write(root.join("edited"), "edited since").unwrap();
     fs::remove_file(root.join("deleted")).unwrap();
     fs::remove_file(root.join("replaced")).unwrap();
+    fs::remove_file(root.join("linked")).unwrap();
+    std::os::unix::fs::symlink("nowhere", root.join("linked")).unwrap();
     fs::create_dir(root.join("replaced")).unwrap();
     fs::write(root.join("replaced/a"), "a").unwrap();
     fs::write(root.join("created"), "new").unwrap();
@@ -295,7 +297,7 @@ async fn what_changes_while_events_are_lost_reaches_drive() {
         drive.retain(|(path, _)| path != BEFORE);
         disk == drive
     };
-    let expected = 13;
+    let expected = 14;
     let is_all_there = || async { is_same().await && on_disk(&root).len() == expected };
     let is_done = wait_until(T_DONE, is_all_there).await;
     let trees = (on_disk(&root), on_drive(&mock, &root_id).0);

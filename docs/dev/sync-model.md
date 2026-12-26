@@ -940,7 +940,10 @@ single one. `daemon::rescan` then:
    `batch_gate`, for what an operation did meanwhile. Those that still hold are sent through the same
    channel as the events, behind them: the rows have followed the renames by the time a deletion is
    applied, so that a file that was only renamed is not deleted on Drive. A file being downloaded is
-   not taken for deleted either.
+   not taken for deleted either;
+5. has what [a link replaced](#links-in-the-place-of-synced-items) downloaded again, once all of that
+   is applied: a `Checkpoint` event, sent last, tells it. An item renamed before the link took its
+   name is then at its new path.
 
 `batch_gate` is not held while the files are read. Nothing is looked for, watched nor reported once
 another folder is at the path of the synced one, by its device and inode, unless a synced file is

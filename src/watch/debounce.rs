@@ -186,7 +186,7 @@ fn combine(ev: WatchEvent, pending: &mut Pending, deadline: Instant) -> Option<W
             pending.insert_deletion(source, deadline);
             Some(ev)
         }
-        (WatchEvent::Lost(_), Some(_)) => Some(ev),
+        (WatchEvent::Lost(_) | WatchEvent::Checkpoint(_), Some(_)) => Some(ev),
     }
 }
 
@@ -223,6 +223,7 @@ fn carry_along(from: &Path, to: &Path, pending: &mut Pending, deadline: Instant)
             WatchEvent::Deleted(path) => WatchEvent::Deleted(moved(path)),
             WatchEvent::DeletedIfDir(path) => WatchEvent::DeletedIfDir(moved(path)),
             WatchEvent::Lost(path) => WatchEvent::Lost(moved(path)),
+            WatchEvent::Checkpoint(path) => WatchEvent::Checkpoint(moved(path)),
             WatchEvent::Renamed { from, to } => WatchEvent::Renamed {
                 from: moved(from),
                 to: moved(to),
@@ -269,7 +270,8 @@ fn key_of(ev: &WatchEvent) -> PathBuf {
         | WatchEvent::Modified(p)
         | WatchEvent::Deleted(p)
         | WatchEvent::DeletedIfDir(p)
-        | WatchEvent::Lost(p) => p.clone(),
+        | WatchEvent::Lost(p)
+        | WatchEvent::Checkpoint(p) => p.clone(),
         WatchEvent::Renamed { to, .. } => to.clone(),
     }
 }
