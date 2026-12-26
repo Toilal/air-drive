@@ -12,8 +12,12 @@
 //! On daemon startup, [`cleanup_orphans`] sweeps the single files that a previous crash left.
 //! What a first sync received stays, for the next one to use.
 
+use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+use tokio::task::JoinSet;
 
 use crate::error::{Error, Result};
 use crate::reconcile::fingerprint;
@@ -90,16 +94,138 @@ pub async fn create_folders(path: &Path) -> Result<()> {
 ///
 /// Not every filesystem can do it: a failure is only logged.
 pub async fn sync_folder_of(path: &Path) {
-    let folder = path.parent().unwrap_or(path);
-    if let Err(e) = sync(folder).await {
-        tracing::warn!(folder = %folder.display(), error = %e, "could not sync a folder to the disk");
+    sync_or_log(path.parent().unwrap_or(path)).await;
+}
+
+/// Sync to the disk the file at `path`, that another program may have just written, with the
+/// folders it is in, up to `local_root`. To be done once its content is read, and before that
+/// content is sent or recorded: an empty file left by a power loss would pass for an edit, and a
+/// missing one for a deletion.
+///
+/// A failure is only logged: when the disk fails, Drive is to get the file all the more.
+pub async fn sync_in_place(path: &Path, local_root: &Path) -> InPlace {
+    let file = sync_or_log(path).await;
+    sync_folders_above(path, local_root).await;
+    InPlace {
+        file,
+        path: path.to_owned(),
+        local_root: local_root.to_owned(),
     }
 }
 
-async fn sync(path: &Path) -> std::io::Result<()> {
+/// A file [synced](sync_in_place), kept open: it can be found again whatever its name becomes.
+#[derive(Debug)]
+pub struct InPlace {
+    file: Option<tokio::fs::File>,
+    path: PathBuf,
+    local_root: PathBuf,
+}
+
+impl InPlace {
+    /// Sync to the disk what the file got since, and under any name: it may have been edited in
+    /// place, replaced by a rename over it, then renamed. As the file that replaced it is another
+    /// one, all that their filesystem has to write is synced. This can take seconds, and is for the
+    /// rare file edited while it is sent. A failure is only logged.
+    pub async fn sync_edits(&self) {
+        sync_or_log(&self.path).await;
+        sync_folders_above(&self.path, &self.local_root).await;
+        if let Some(file) = &self.file
+            && let Err(e) = self.sync_with_filesystem(file).await
+        {
+            let path = self.path.display();
+            tracing::warn!(%path, error = %e, "could not sync an edit to the disk");
+        }
+    }
+
+    async fn sync_with_filesystem(&self, file: &tokio::fs::File) -> std::io::Result<()> {
+        let file = file.try_clone().await?.into_std().await;
+        let synced = tokio::task::spawn_blocking(move || {
+            file.sync_all()?;
+            sync_filesystem(&file)
+        });
+        synced.await??;
+        #[cfg(test)]
+        tests::note_sync(&tests::with_filesystem(&self.path))?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sync_filesystem(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    Ok(nix::unistd::syncfs(file.as_raw_fd())?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_filesystem(_: &std::fs::File) -> std::io::Result<()> {
+    nix::unistd::sync();
+    Ok(())
+}
+
+/// How many files are synced at the same time: the filesystem writes them together.
+const SYNCED_AT_A_TIME: usize = 32;
+
+/// [`sync_in_place`] for many files, each folder being synced once.
+pub async fn sync_all_in_place(paths: Vec<PathBuf>, local_root: &Path) -> Result<()> {
+    let folders: BTreeSet<PathBuf> = paths
+        .iter()
+        .flat_map(|path| folders_above(path, local_root))
+        .map(Path::to_owned)
+        .collect();
+    let mut under_way = JoinSet::new();
+    for path in paths {
+        if under_way.len() == SYNCED_AT_A_TIME {
+            under_way
+                .join_next()
+                .await
+                .transpose()
+                .map_err(std::io::Error::from)?;
+        }
+        under_way.spawn(async move { drop(sync_or_log(&path).await) });
+    }
+    while let Some(synced) = under_way.join_next().await {
+        synced.map_err(std::io::Error::from)?;
+    }
+    for folder in folders {
+        sync_or_log(&folder).await;
+    }
+    Ok(())
+}
+
+fn folders_above<'a>(path: &'a Path, local_root: &'a Path) -> impl Iterator<Item = &'a Path> {
+    let above = path.ancestors().skip(1);
+    above.take_while(move |folder| folder.starts_with(local_root))
+}
+
+/// Sync to the disk the folders that `path` is in, up to `local_root`.
+pub async fn sync_folders_above(path: &Path, local_root: &Path) {
+    for folder in folders_above(path, local_root) {
+        sync_or_log(folder).await;
+    }
+}
+
+/// What is gone has nothing to sync. A filesystem that never syncs a folder says so for each one, so
+/// that is no warning.
+async fn sync_or_log(path: &Path) -> Option<tokio::fs::File> {
+    match sync(path).await {
+        Ok(file) => return Some(file),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
+            tracing::debug!(path = %path.display(), error = %e, "cannot be synced to the disk");
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "could not sync to the disk");
+        }
+    }
+    None
+}
+
+async fn sync(path: &Path) -> std::io::Result<tokio::fs::File> {
     #[cfg(test)]
     tests::note_sync(path)?;
-    tokio::fs::File::open(path).await?.sync_all().await
+    let file = tokio::fs::File::open(path).await?;
+    file.sync_all().await?;
+    Ok(file)
 }
 
 /// Which file is at a path, and when it was last written: it stays equal as long as the file
@@ -207,7 +333,8 @@ async fn copy_as_it_is(from: &Path, to: &Path) -> Result<()> {
     let modified = std::fs::metadata(from)?.modified()?;
     let copy = std::fs::File::options().append(true).open(to)?;
     copy.set_modified(modified)?;
-    Ok(sync(to).await?)
+    sync(to).await?;
+    Ok(())
 }
 
 fn move_to(from: &Path, to: &Path, replaces: Option<FileState>) -> Result<()> {
@@ -300,6 +427,11 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// How the sync of a file with its filesystem is noted.
+    pub(crate) fn with_filesystem(path: &Path) -> PathBuf {
+        PathBuf::from(format!("{} and its filesystem", path.display()))
+    }
+
     /// Have every sync of `path` to the disk fail.
     pub(crate) fn fail_to_sync(path: &Path) {
         UNSYNCABLE.lock().unwrap().push(path.to_owned());
@@ -315,6 +447,49 @@ pub(crate) mod tests {
         inside
             .map(|path| path.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_file_is_synced_with_the_folders_it_is_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("d/e")).unwrap();
+        std::fs::write(root.join("d/e/a.txt"), "mine").unwrap();
+        fail_to_sync(&root.join("d/e"));
+        sync_in_place(&root.join("d/e/a.txt"), &root).await;
+        assert_eq!(synced_in(tmp.path()), ["root/d/e/a.txt", "root/d", "root"]);
+    }
+
+    #[tokio::test]
+    async fn an_edit_is_synced_whatever_became_of_the_file() {
+        type Change = fn(&Path);
+        let changes: [Change; 6] = [
+            |root| std::fs::write(root.join("d/a.txt"), "edit").unwrap(),
+            |root| std::fs::rename(root.join("d/a.txt"), root.join("b.txt")).unwrap(),
+            |root| std::fs::rename(root.join("d"), root.join("e")).unwrap(),
+            |root| {
+                std::fs::rename(root.join("d/a.txt"), root.join("b.txt")).unwrap();
+                // Cannot be opened, whoever runs the tests.
+                std::os::unix::fs::symlink("a.txt", root.join("d/a.txt")).unwrap();
+            },
+            |root| {
+                std::fs::write(root.join("new"), "edit").unwrap();
+                std::fs::rename(root.join("new"), root.join("d/a.txt")).unwrap();
+                std::fs::rename(root.join("d/a.txt"), root.join("b.txt")).unwrap();
+            },
+            |root| std::fs::remove_file(root.join("d/a.txt")).unwrap(),
+        ];
+        for change in changes {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            std::fs::create_dir(root.join("d")).unwrap();
+            std::fs::write(root.join("d/a.txt"), "mine").unwrap();
+            let file = sync_in_place(&root.join("d/a.txt"), root).await;
+            change(root);
+            file.sync_edits().await;
+            let last = synced_in(root).pop();
+            assert_eq!(last.unwrap(), "d/a.txt and its filesystem");
+        }
     }
 
     #[test]

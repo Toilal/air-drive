@@ -15,7 +15,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use crate::config::SymlinkPolicy;
 use crate::drive::http::DriveHttp;
 use crate::drive::metadata;
-use crate::engine::{RemoteFile, SyncEngine};
+use crate::engine::{RemoteFile, SyncEngine, staging};
 use crate::error::{Error, Result};
 use crate::reconcile::{continuous, fingerprint, links, record_synced_item, split_parent};
 use crate::state::Db;
@@ -89,12 +89,19 @@ impl FirstUploads<'_> {
                     return Err(Error::Drive("files.generateIds gave no id".into()));
                 };
                 let (http, engine) = (self.http.clone(), self.engine.clone());
-                let local = self.local_root.join(&path);
+                let local_root = self.local_root.to_owned();
                 under_way.spawn(async move {
                     let mut sent = None;
                     let (_, name) = split_parent(&path);
                     let target = (parent_id.as_str(), name, id.as_str());
-                    let created = create(&http, engine.as_ref(), &local, target, &mut sent).await;
+                    let created = create(
+                        &http,
+                        engine.as_ref(),
+                        (&local_root, &path),
+                        target,
+                        &mut sent,
+                    )
+                    .await;
                     let sent = sent.map(|md5| Sent { id, md5 });
                     (path, sent, created)
                 });
@@ -232,7 +239,7 @@ struct Sent {
 async fn create(
     http: &DriveHttp,
     engine: &dyn SyncEngine,
-    local: &Path,
+    (local_root, path): (&Path, &str),
     (parent_id, name, id): (&str, &str, &str),
     sent: &mut Option<String>,
 ) -> Result<Option<RemoteFile>> {
@@ -240,9 +247,16 @@ async fn create(
     if found.iter().any(|namesake| namesake.md5.is_some()) {
         return Ok(None);
     }
-    let (_, md5) = fingerprint::compute_local(local).await?;
-    *sent = Some(md5);
-    engine.upload(local, parent_id, name, id).await.map(Some)
+    let local = local_root.join(path);
+    let (_, md5) = fingerprint::compute_local(&local).await?;
+    let in_place = staging::sync_in_place(&local, local_root).await;
+    *sent = Some(md5.clone());
+    let created = engine.upload(&local, parent_id, name, id).await?;
+    if created.md5.as_ref().is_some_and(|stored| *stored != md5) {
+        // It was edited meanwhile.
+        in_place.sync_edits().await;
+    }
+    Ok(Some(created))
 }
 
 #[cfg(test)]
@@ -256,6 +270,7 @@ mod tests {
     use super::*;
     use crate::drive::auth::StaticToken;
     use crate::engine::staging::Staged;
+    use crate::engine::staging::tests::{fail_to_sync, synced_in};
     use crate::engine::{BulkDownload, Deleted, Updated};
     use crate::state::items::{self, ItemState};
     use crate::state::ops::Operation;
@@ -455,6 +470,29 @@ mod tests {
             let row = items::get_by_relative_path(conn, self.mapping_id, path).await;
             row.unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_is_on_the_disk_before_it_is_sent() {
+        let once = ["d/a.txt", "d", ""];
+        let f = Fixture::new(200, |_| Err(Error::Mapping("not sent".into()))).await;
+        f.run(&["d/a.txt"]).await.unwrap();
+        assert_eq!(synced_in(f.dir.path()), once);
+
+        // Drive got an edit made after the file was hashed.
+        let f = Fixture::new(200, |_| Ok(Some("edited"))).await;
+        f.run(&["d/a.txt"]).await.unwrap();
+        let edited = [&once[..], &once, &["d/a.txt and its filesystem"]].concat();
+        assert_eq!(synced_in(f.dir.path()), edited);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_synced_to_the_disk_is_sent() {
+        let f = Fixture::new(200, |_| Ok(None)).await;
+        fail_to_sync(&f.dir.path().join("a.txt"));
+        f.run(&["a.txt"]).await.unwrap();
+        assert!(f.queued().await.is_empty());
+        assert!(f.row("a.txt").await.unwrap().remote_id.is_some());
     }
 
     #[tokio::test]
