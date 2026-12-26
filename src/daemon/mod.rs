@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use globset::GlobSet;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -124,7 +125,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     // 1. Local watcher (notify) → raw events channel.
     let ignore_matcher = Arc::new(watch::build_ignore_matcher(&ctx.watch_ignore_patterns)?);
     let (watcher, mut watcher_rx) =
-        watch::Watcher::start(&ctx.local_root, ignore_matcher, ctx.symlinks)?;
+        watch::Watcher::start(&ctx.local_root, ignore_matcher.clone(), ctx.symlinks)?;
 
     let retried =
         crate::state::ops::retry_given_up(ctx.db.connection(), crate::state::unix_now()).await?;
@@ -155,7 +156,15 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     }
     // Before any operation runs: the scan takes what was renamed meanwhile for deleted and
     // created, until its event tells.
-    catch_up(&ctx, &mut watcher_rx, CATCH_UP_LIMIT, &lost, &cancel).await;
+    catch_up(
+        &ctx,
+        &ignore_matcher,
+        &mut watcher_rx,
+        CATCH_UP_LIMIT,
+        &lost,
+        &cancel,
+    )
+    .await;
 
     // 2. Debounce.
     let raw_forwarder = forward_channel(watcher_rx, raw_tx, cancel.clone());
@@ -170,6 +179,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
         let db = ctx.db.clone();
         let local_root = ctx.local_root.clone();
         let mapping_id = ctx.mapping_id;
+        let ignore = ignore_matcher.clone();
         let symlinks = ctx.symlinks;
         let wake_local = wake.clone();
         let cancel_local = cancel.clone();
@@ -196,7 +206,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                             _ => {}
                         }
                         let applying = batch_gate_local.lock().await;
-                        let applied = continuous::apply_local(ev, &db, mapping_id, &local_root, symlinks).await;
+                        let applied = continuous::apply_local(ev, &db, mapping_id, &local_root, &ignore, symlinks).await;
                         drop(applying);
                         if let Err(e) = applied {
                             tracing::warn!(error = %e, "apply_local failed");
@@ -314,6 +324,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                 pause_dispatch,
                 activity_dispatch,
                 local_deletes,
+                ignore_matcher,
                 symlinks,
                 batch_gate_dispatch,
             )
@@ -410,6 +421,7 @@ const CATCH_UP_LIMIT: Duration = Duration::from_secs(5);
 /// comparison concluded would delete files on Drive. A loss of events is signalled to `lost`.
 async fn catch_up(
     ctx: &DaemonContext,
+    ignore: &GlobSet,
     rx: &mut mpsc::UnboundedReceiver<WatchEvent>,
     mut patience: Duration,
     lost: &Notify,
@@ -427,8 +439,14 @@ async fn catch_up(
                 lost.notify_one();
                 continue;
             }
-            let applied =
-                continuous::apply_local(ev, &ctx.db, ctx.mapping_id, &ctx.local_root, ctx.symlinks);
+            let applied = continuous::apply_local(
+                ev,
+                &ctx.db,
+                ctx.mapping_id,
+                &ctx.local_root,
+                ignore,
+                ctx.symlinks,
+            );
             if let Err(e) = applied.await {
                 tracing::warn!(error = %e, "apply_local failed");
             }
@@ -838,8 +856,9 @@ mod tests {
         };
         let cancel = CancellationToken::new();
         let lost = Notify::new();
+        let ignore = GlobSet::empty();
         tokio::join!(
-            catch_up(&ctx, &mut rx, CATCH_UP_LIMIT, &lost, &cancel),
+            catch_up(&ctx, &ignore, &mut rx, CATCH_UP_LIMIT, &lost, &cancel),
             late
         );
 
@@ -883,8 +902,13 @@ mod tests {
             };
             let cancel = CancellationToken::new();
             let lost = Notify::new();
-            let both =
-                async { tokio::join!(catch_up(&ctx, &mut rx, patience, &lost, &cancel), again) };
+            let ignore = GlobSet::empty();
+            let both = async {
+                tokio::join!(
+                    catch_up(&ctx, &ignore, &mut rx, patience, &lost, &cancel),
+                    again
+                )
+            };
             let in_time = tokio::time::timeout(Duration::from_secs(60), both).await;
             assert!(in_time.is_ok(), "never compared");
 
@@ -902,7 +926,8 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         tx.send(WatchEvent::Lost(ctx.local_root.clone())).unwrap();
         let (lost, cancel) = (Notify::new(), CancellationToken::new());
-        catch_up(&ctx, &mut rx, CATCH_UP_LIMIT, &lost, &cancel).await;
+        let ignore = GlobSet::empty();
+        catch_up(&ctx, &ignore, &mut rx, CATCH_UP_LIMIT, &lost, &cancel).await;
         let signalled = tokio::time::timeout(Duration::ZERO, lost.notified()).await;
         assert!(signalled.is_ok());
     }

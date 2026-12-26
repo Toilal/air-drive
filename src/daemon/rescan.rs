@@ -183,7 +183,7 @@ mod tests {
     use crate::reconcile::{continuous, fingerprint};
     use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem};
     use crate::state::ops::{self, Operation};
-    use crate::watch::debounce;
+    use crate::watch::{build_ignore_matcher, debounce};
     use std::collections::HashSet;
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -250,9 +250,10 @@ mod tests {
         while let Ok(event) = events.try_recv() {
             received.push(event);
         }
+        let ignore = build_ignore_matcher(&ctx.watch_ignore_patterns).unwrap();
         for event in debounce::coalesce(received) {
             let (db, root) = (&ctx.db, &ctx.local_root);
-            continuous::apply_local(event, db, ctx.mapping_id, root, ctx.symlinks)
+            continuous::apply_local(event, db, ctx.mapping_id, root, &ignore, ctx.symlinks)
                 .await
                 .unwrap();
         }
@@ -631,9 +632,10 @@ mod tests {
 
             let is_forgotten = items::get_by_id(ctx.db.connection(), new).await;
             assert!(is_forgotten.unwrap().is_some());
+            let ignore = build_ignore_matcher(&ctx.watch_ignore_patterns).unwrap();
             for event in debounce::coalesce(received) {
                 let (db, root) = (&ctx.db, &ctx.local_root);
-                continuous::apply_local(event, db, ctx.mapping_id, root, ctx.symlinks)
+                continuous::apply_local(event, db, ctx.mapping_id, root, &ignore, ctx.symlinks)
                     .await
                     .unwrap();
             }

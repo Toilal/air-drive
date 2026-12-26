@@ -19,7 +19,9 @@ reaches Drive. The channels after it hold 1,024 events each, and wait for room.
 
 Files whose **name** matches any `[watch].ignore_patterns` glob are dropped at
 this stage: no upload, no rename propagation, no delete propagation. The patterns
-never apply to a **folder**, live or at start-up: it is synced whatever its name. See
+never apply to a **folder**, live or at start-up: it is synced whatever its name. What it holds is
+listed when it is created or changed, and each file found is matched too, by `apply_local`: it sends
+no file with an ignored name, whatever asks it to. See
 [configuration](../user/configuration.md#default-ignore-patterns).
 
 Symlinks are classified by `watch::classify_local` according to the

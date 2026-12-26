@@ -344,7 +344,7 @@ pub async fn initial(
     for path in unsettled {
         if local_root.join(path).is_file() {
             let event = WatchEvent::Modified(local_root.join(path));
-            continuous::apply_local(event, db, mapping_id, local_root, symlinks).await?;
+            continuous::apply_local(event, db, mapping_id, local_root, &ignore, symlinks).await?;
         } else if items::get_by_relative_path(db.connection(), mapping_id, path)
             .await?
             .is_none()
@@ -532,7 +532,7 @@ async fn compare(
         if !entry.is_dir && is_ignored(ignore, &entry.relative_path) {
             continue;
         }
-        if scan_entry(entry, db, mapping_id, local_root, symlinks).await? {
+        if scan_entry(entry, db, mapping_id, local_root, ignore, symlinks).await? {
             replayed += 1;
         }
     }
@@ -579,6 +579,7 @@ async fn compare(
             db,
             mapping_id,
             local_root,
+            ignore,
             symlinks,
         )
         .await?;
@@ -594,6 +595,7 @@ async fn scan_entry(
     db: &Db,
     mapping_id: MappingId,
     local_root: &Path,
+    ignore: &GlobSet,
     symlinks: SymlinkPolicy,
 ) -> Result<bool> {
     let conn = db.connection();
@@ -630,7 +632,7 @@ async fn scan_entry(
         // remote is in the trash, so there is nothing to compare against.
         _ => WatchEvent::Created(abs),
     };
-    continuous::apply_local(event, db, mapping_id, local_root, symlinks).await?;
+    continuous::apply_local(event, db, mapping_id, local_root, ignore, symlinks).await?;
     Ok(true)
 }
 

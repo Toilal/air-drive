@@ -17,6 +17,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use globset::GlobSet;
+
 use crate::config::SymlinkPolicy;
 use crate::daemon::in_flight::InFlightOps;
 use crate::drive::changes::{FileSnapshot, FolderRef, RemoteBatch, RemoteChange};
@@ -29,7 +31,7 @@ use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
 use crate::state::renames;
 use crate::state::unix_now;
-use crate::watch::{LocalKind, WatchEvent, classify_local};
+use crate::watch::{LocalKind, WatchEvent, classify_local, has_ignored_name};
 
 /// Have the deletion of what was at `rel`, `item`, follow on Drive. Returns whether its row is
 /// dropped at once, as Drive never had it.
@@ -73,12 +75,14 @@ async fn delete_item(
 }
 
 /// Convert a `WatchEvent` into `pending_operation` rows. `symlinks` decides how
-/// symlinks encountered while rescanning a new directory are treated.
+/// symlinks encountered while rescanning a new directory are treated. A file whose name matches
+/// `ignore` is never sent.
 pub async fn apply_local(
     event: WatchEvent,
     db: &Db,
     mapping_id: MappingId,
     local_root: &Path,
+    ignore: &GlobSet,
     symlinks: SymlinkPolicy,
 ) -> Result<()> {
     match event {
@@ -98,15 +102,15 @@ pub async fn apply_local(
                 for (child_rel, is_dir) in walk_subtree(&p, local_root, symlinks)? {
                     if is_dir {
                         enqueue_local_dir(db, mapping_id, &child_rel).await?;
-                    } else {
+                    } else if !has_ignored_name(Path::new(&child_rel), ignore) {
                         enqueue_local_file(db, mapping_id, local_root, &child_rel).await?;
                     }
                 }
                 return Ok(());
             }
-            if !p.is_file() {
+            if !p.is_file() || has_ignored_name(&p, ignore) {
                 // Neither a regular file nor a directory — it vanished between the
-                // event and now, or it's a special file. Nothing to do.
+                // event and now, or it's a special file — or one to ignore. Nothing to do.
                 return Ok(());
             }
             let rel = strip_root(&p, local_root)?;
@@ -130,6 +134,7 @@ pub async fn apply_local(
                     db,
                     mapping_id,
                     local_root,
+                    ignore,
                     symlinks,
                 ))
                 .await;
@@ -138,7 +143,7 @@ pub async fn apply_local(
             // A folder where it was a file, or the reverse.
             if is_dropped && std::fs::symlink_metadata(&p).is_ok() {
                 let created = WatchEvent::Created(p);
-                let applied = apply_local(created, db, mapping_id, local_root, symlinks);
+                let applied = apply_local(created, db, mapping_id, local_root, ignore, symlinks);
                 return Box::pin(applied).await;
             }
         }
@@ -150,7 +155,7 @@ pub async fn apply_local(
                 // A new folder, whose own event the debouncer may have merged into
                 // this one.
                 let modified = WatchEvent::Modified(p);
-                let applied = apply_local(modified, db, mapping_id, local_root, symlinks);
+                let applied = apply_local(modified, db, mapping_id, local_root, ignore, symlinks);
                 return Box::pin(applied).await;
             }
             // A file that took its place has an ignored name, and is not sent.
@@ -176,7 +181,10 @@ pub async fn apply_local(
                 (false, true) => Some(WatchEvent::Deleted(from.clone())),
             };
             if let Some(event) = event {
-                return Box::pin(apply_local(event, db, mapping_id, local_root, symlinks)).await;
+                return Box::pin(apply_local(
+                    event, db, mapping_id, local_root, ignore, symlinks,
+                ))
+                .await;
             }
             let item = items::get_by_relative_path(db.connection(), mapping_id, &from_rel).await?;
             match item {
@@ -209,6 +217,7 @@ pub async fn apply_local(
                         db,
                         mapping_id,
                         local_root,
+                        ignore,
                         symlinks,
                     ))
                     .await;
@@ -1102,9 +1111,16 @@ mod tests {
     }
 
     async fn local_event(event: WatchEvent, db: &Db, mapping_id: MappingId, root: &Path) {
-        apply_local(event, db, mapping_id, root, SymlinkPolicy::Skip)
-            .await
-            .unwrap();
+        apply_local(
+            event,
+            db,
+            mapping_id,
+            root,
+            &GlobSet::empty(),
+            SymlinkPolicy::Skip,
+        )
+        .await
+        .unwrap();
     }
 
     /// `a` leaves the path when it is trashed or renamed, before or after `b` takes it.
@@ -1637,6 +1653,7 @@ mod tests {
             &db,
             mapping_id,
             root,
+            &GlobSet::empty(),
             SymlinkPolicy::Skip,
         )
         .await
@@ -1903,9 +1920,16 @@ mod tests {
         stop_queuing(&db).await;
         for (path, _) in &created {
             let event = WatchEvent::Created(path.clone());
-            apply_local(event, &db, mapping_id, &root, SymlinkPolicy::Skip)
-                .await
-                .unwrap_err();
+            apply_local(
+                event,
+                &db,
+                mapping_id,
+                &root,
+                &GlobSet::empty(),
+                SymlinkPolicy::Skip,
+            )
+            .await
+            .unwrap_err();
         }
         queue_again(&db).await;
 
@@ -1927,9 +1951,16 @@ mod tests {
         let mut left = Vec::new();
         for (path, op) in create_locally(&root) {
             let event = WatchEvent::Created(path.clone());
-            apply_local(event, &db, mapping_id, &root, SymlinkPolicy::Skip)
-                .await
-                .unwrap_err();
+            apply_local(
+                event,
+                &db,
+                mapping_id,
+                &root,
+                &GlobSet::empty(),
+                SymlinkPolicy::Skip,
+            )
+            .await
+            .unwrap_err();
             let rel = strip_root(&path, &root).unwrap();
             let row = items::get_by_relative_path(db.connection(), mapping_id, &rel).await;
             left.extend(row.unwrap().map(|_| op));
@@ -2157,9 +2188,16 @@ mod tests {
             from: root.join("d"),
             to: root.join("e"),
         };
-        apply_local(renamed, &db, mapping_id, &root, SymlinkPolicy::Skip)
-            .await
-            .unwrap();
+        apply_local(
+            renamed,
+            &db,
+            mapping_id,
+            &root,
+            &GlobSet::empty(),
+            SymlinkPolicy::Skip,
+        )
+        .await
+        .unwrap();
         for (path, is_deleted) in [("e/kept", false), ("e/gone", true), ("e2", true)] {
             let item = items::get_by_relative_path(conn, mapping_id, path).await;
             let id = item.unwrap().unwrap().id;
