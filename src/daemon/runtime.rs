@@ -789,7 +789,7 @@ async fn execute(
                 return Err(e);
             }
             // One that comes back after a power loss would be uploaded as a new one.
-            staging::sync_folder_of(&local_root.join(&item.relative_path)).await;
+            staging::sync_folders_above(&local_root.join(&item.relative_path), local_root).await;
             conflict::cleanup_on_local_delete(db, &item.relative_path).await?;
             match item.kind {
                 items::ItemKind::Dir => {
@@ -2944,10 +2944,19 @@ mod tests {
     /// It would otherwise come back after a power loss, and be uploaded as a new one.
     #[tokio::test]
     async fn what_is_deleted_is_off_the_disk_before_its_row_is_settled() {
-        for path in ["a.txt", "d/"] {
+        // The folder of the last one is gone too.
+        for (path, synced) in [
+            ("a.txt", vec![""]),
+            ("d/", vec![""]),
+            ("gone/a.txt", vec!["gone", ""]),
+        ] {
             for tombstone in [false, true] {
                 let d = Dispatch::new(200, |_| Ok(())).await;
-                d.push(path, Operation::DeleteLocal).await;
+                if path.starts_with("gone/") {
+                    d.q.push(path, Operation::DeleteLocal, 1).await;
+                } else {
+                    d.push(path, Operation::DeleteLocal).await;
+                }
                 let payload = ops::encode_payload(&ops::DeleteLocalPayload { tombstone });
                 d.set("payload", payload).await;
                 let stop = "CREATE TRIGGER no_deletion BEFORE DELETE ON sync_item
@@ -2962,7 +2971,7 @@ mod tests {
                 d.run_until(async || d.nothing_is_due().await).await;
                 let [op] = d.queued().await.try_into().unwrap();
                 assert!(op.last_error.unwrap().contains("stopped"));
-                assert_eq!(synced_in(d.root.path()), [""], "{path} {tombstone}");
+                assert_eq!(synced_in(d.root.path()), synced, "{path} {tombstone}");
             }
         }
     }
