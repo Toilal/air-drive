@@ -2298,6 +2298,61 @@ async fn us2_14_folder_moved_out_then_back_is_uploaded_again() {
     }
 }
 
+/// Erased for good there, the change not being read yet.
+#[tokio::test]
+async fn us2_14_deletion_of_items_already_gone_from_drive_ends_at_once() {
+    for mode in ["trash", "permanent"] {
+        let mut s = Synced::start(&[&TREE[..], &["x.txt"]].concat()).await;
+        s.stop().await;
+        let config = s.fx.config_dir.join("config.toml");
+        let toml = std::fs::read_to_string(&config).unwrap();
+        let (default, wanted) = (
+            "remote_deletes = \"trash\"",
+            format!("remote_deletes = \"{mode}\""),
+        );
+        assert!(toml.contains(default));
+        std::fs::write(&config, toml.replace(default, &wanted)).unwrap();
+        s.run().await;
+
+        s.mock
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .retain(|id, _| *id == s.root_id);
+        s.move_out("d");
+        std::fs::remove_file(s.local("x.txt")).unwrap();
+        let forgotten = wait_until(T_LOCAL_TO_REMOTE, || async {
+            with_state_db(&s.fx, |c| {
+                c.query_row(
+                    "SELECT (SELECT COUNT(*) FROM sync_item)
+                          + (SELECT COUNT(*) FROM pending_operation)",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .unwrap()
+                == 0
+        });
+        let left = || -> Vec<String> {
+            with_state_db(&s.fx, |c| {
+                let sql = "SELECT i.relative_path || ' ' || i.state || ' ' || IFNULL(o.op, '-')
+                                  || ' ' || IFNULL(o.last_error, '-')
+                           FROM sync_item i LEFT JOIN pending_operation o ON o.sync_item_id = i.id";
+                let mut rows = c.prepare(sql)?;
+                let rows = rows.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+        };
+        assert!(forgotten.await, "{mode} {:?}", left());
+
+        s.move_back("d");
+        s.wait_uploaded_again(&TREE_PATHS).await;
+        s.stop().await;
+    }
+}
+
 /// Drive cannot be reached and the deletion is being retried: it still goes through.
 #[tokio::test]
 async fn us2_14_folder_back_while_its_deletion_runs_is_uploaded_again() {

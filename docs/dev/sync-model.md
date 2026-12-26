@@ -288,7 +288,8 @@ Drive backend addresses by path, so it cannot locate an object given only its id
 (the same reason `rename_remote` goes straight to the Drive API). The trashed/
 deleted echo that later returns from `changes.list` is dropped by the `in_flight`
 tracker, which is consulted before both the `removed` and `trashed` branches of
-`apply_remote`.
+`apply_remote`. An item that no longer exists on Drive (`404`) is deleted already: it
+is a success, and its rows are settled as after any deletion.
 
 **Files the user doesn't own.** Trashing a file requires ownership, so
 propagating a local delete of a merely-shared file fails with `403

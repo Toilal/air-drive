@@ -42,13 +42,6 @@ impl HttpEngine {
     /// Remove a remote object by id, honouring [`RemoteDeleteMode`]: trash
     /// (recoverable) or permanent `files.delete`. Shared by file and folder
     /// deletes, which behave identically on Drive.
-    async fn remove_remote(&self, remote_id: &str) -> Result<()> {
-        match self.delete_mode {
-            RemoteDeleteMode::Trash => crate::drive::metadata::trash(&self.http, remote_id).await,
-            RemoteDeleteMode::Permanent => self.http.delete(&format!("files/{remote_id}")).await,
-        }
-    }
-
     fn content_type_for(name: &str) -> &'static str {
         match name.rsplit('.').next().unwrap_or("") {
             "txt" => "text/plain",
@@ -156,6 +149,25 @@ pub(crate) async fn version_to_keep(
     })
 }
 
+/// Remove a file or a folder from Drive by its id. One that no longer exists there is a success.
+pub(crate) async fn remove(
+    http: &DriveHttp,
+    mode: RemoteDeleteMode,
+    remote_id: &str,
+) -> Result<()> {
+    let removed = match mode {
+        RemoteDeleteMode::Trash => crate::drive::metadata::trash(http, remote_id).await,
+        RemoteDeleteMode::Permanent => http.delete(&format!("files/{remote_id}")).await,
+    };
+    match removed {
+        Err(Error::DriveHttp { status: 404, .. }) => {
+            tracing::debug!(remote_id, "already gone from Drive");
+            Ok(())
+        }
+        removed => removed,
+    }
+}
+
 #[async_trait::async_trait]
 impl SyncEngine for HttpEngine {
     async fn upload(
@@ -239,7 +251,7 @@ impl SyncEngine for HttpEngine {
         if let Some(version) = version_to_keep(&self.http, remote_id, versions).await? {
             return Ok(Deleted::OtherVersion(version));
         }
-        self.remove_remote(remote_id).await?;
+        remove(&self.http, self.delete_mode, remote_id).await?;
         Ok(Deleted::Done)
     }
 
@@ -256,7 +268,7 @@ impl SyncEngine for HttpEngine {
 
     async fn remove_dir_remote(&self, remote_id: &str) -> Result<()> {
         // A folder is removed by id exactly like a file (trash or permanent).
-        self.remove_remote(remote_id).await
+        remove(&self.http, self.delete_mode, remote_id).await
     }
 
     async fn bulk_download(
