@@ -176,7 +176,7 @@ pub async fn initial(
         record_synced_dir(db, mapping_id, dir, &remote_id).await?;
         links::move_aside(db, mapping_id, local_root, dir, symlinks).await?;
         // Remote-only dir: materialise it locally (idempotent if already present).
-        tokio::fs::create_dir_all(local_root.join(dir)).await?;
+        crate::engine::staging::create_folders(&local_root.join(dir)).await?;
     }
 
     // 1. Native Google Docs (no md5, `vnd.google-apps.*`) → write a local

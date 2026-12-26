@@ -30,6 +30,14 @@ Syncing takes a few milliseconds, far more than the write itself, so no other wr
 files that the first synchronization creates on Drive have no id in the state: Drive is listed again
 if it is interrupted. `fullfsync = ON` has macOS sync through the cache of the drive.
 
+The other way round, the state must not be ahead of the disk: a file recorded as synced that is
+empty would pass for an edit, and be uploaded over the version of Drive, and one that is missing for
+a deletion. So a file received from Drive is synced to the disk before it is put in place
+(`staging::Staged::new`), and its folder before it is recorded (`Staged::promote`). So is each folder
+created for an item of Drive (`staging::create_folders`). When the content cannot be synced, the
+download fails and is tried again. A folder that cannot be is only logged, as not every filesystem
+can do it.
+
 ## Versioning and migrations
 
 - A `schema_version` table records applied versions. A `BOOTSTRAP` block creates
