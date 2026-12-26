@@ -530,6 +530,7 @@ async fn compare(
     // New or modified local entries → Created / Modified events.
     for entry in entries {
         if !entry.is_dir && is_ignored(ignore, &entry.relative_path) {
+            continuous::keep_on_drive(db, mapping_id, &entry.relative_path).await?;
             continue;
         }
         if scan_entry(entry, db, mapping_id, local_root, ignore, symlinks).await? {

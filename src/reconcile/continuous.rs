@@ -102,18 +102,23 @@ pub async fn apply_local(
                 for (child_rel, is_dir) in walk_subtree(&p, local_root, symlinks)? {
                     if is_dir {
                         enqueue_local_dir(db, mapping_id, &child_rel).await?;
-                    } else if !has_ignored_name(Path::new(&child_rel), ignore) {
+                    } else if has_ignored_name(Path::new(&child_rel), ignore) {
+                        keep_on_drive(db, mapping_id, &child_rel).await?;
+                    } else {
                         enqueue_local_file(db, mapping_id, local_root, &child_rel).await?;
                     }
                 }
                 return Ok(());
             }
-            if !p.is_file() || has_ignored_name(&p, ignore) {
+            if !p.is_file() {
                 // Neither a regular file nor a directory — it vanished between the
-                // event and now, or it's a special file — or one to ignore. Nothing to do.
+                // event and now, or it's a special file. Nothing to do.
                 return Ok(());
             }
             let rel = strip_root(&p, local_root)?;
+            if has_ignored_name(&p, ignore) {
+                return keep_on_drive(db, mapping_id, &rel).await;
+            }
             enqueue_local_file(db, mapping_id, local_root, &rel).await?;
         }
 
@@ -263,6 +268,16 @@ async fn enqueue_local_dir(db: &Db, mapping_id: MappingId, rel: &str) -> Result<
             unix_now(),
         )
         .await?;
+    }
+    Ok(())
+}
+
+/// Cancel the deletion on Drive of a file that is back here and whose name is ignored: Drive can
+/// have it, but nothing of it is sent.
+pub(super) async fn keep_on_drive(db: &Db, mapping_id: MappingId, rel: &str) -> Result<()> {
+    let item = items::get_by_relative_path(db.connection(), mapping_id, rel).await?;
+    if let Some(item) = item.filter(|item| item.kind == ItemKind::File) {
+        ops::cancel_remote_delete(db.connection(), &item).await?;
     }
     Ok(())
 }
@@ -1050,6 +1065,7 @@ mod tests {
     use crate::drive::changes::FileSnapshot;
     use crate::reconcile::startup_local_scan;
     use crate::state::{accounts, mapping};
+    use crate::watch::build_ignore_matcher;
 
     const DOC_MIME: &str = "application/vnd.google-apps.document";
 
@@ -1361,6 +1377,51 @@ mod tests {
         assert_eq!(deleted_if_dir(Some(Dir), Some(LocalKind::Dir)).await, []);
         assert_eq!(deleted_if_dir(None, None).await, []);
         assert_eq!(deleted_if_dir(None, Some(LocalKind::File)).await, []);
+    }
+
+    /// Drive can have them: they are put there by another client.
+    #[tokio::test]
+    async fn an_ignored_file_that_is_back_is_not_deleted_on_drive_nor_sent() {
+        use Operation::DeleteRemote;
+        let ignored = ["*~".to_owned()];
+        let ignore = build_ignore_matcher(&ignored).unwrap();
+        for found_by in ["its folder", "itself", "the start-up scan"] {
+            let (tmp, db, mapping_id) = setup().await;
+            // Not where the database is.
+            let (root, conn) = (&tmp.path().join("root"), db.connection());
+            std::fs::create_dir_all(root.join("d")).unwrap();
+            insert_synced(&db, mapping_id, "d", ItemKind::Dir).await;
+            for path in ["d/back~", "d/kept~", "d/gone~"] {
+                let id = insert_synced(&db, mapping_id, path, ItemKind::File).await;
+                if path != "d/kept~" {
+                    ops::enqueue(conn, id, DeleteRemote, None, 1).await.unwrap();
+                }
+            }
+            for path in ["d/back~", "d/kept~", "d/new~"] {
+                std::fs::write(root.join(path), "v1").unwrap();
+            }
+            let skip = SymlinkPolicy::Skip;
+            let paths = match found_by {
+                "its folder" => vec!["d"],
+                "itself" => vec!["d/back~", "d/kept~", "d/new~"],
+                _ => {
+                    crate::reconcile::startup_local_scan(&db, mapping_id, root, &ignored, skip)
+                        .await
+                        .unwrap();
+                    vec![]
+                }
+            };
+            for path in paths {
+                let event = WatchEvent::Modified(root.join(path));
+                apply_local(event, &db, mapping_id, root, &ignore, skip)
+                    .await
+                    .unwrap();
+            }
+            let new = items::get_by_relative_path(conn, mapping_id, "d/new~").await;
+            assert!(new.unwrap().is_none(), "{found_by}");
+            let queued = ops::count_by_op(conn).await.unwrap();
+            assert_eq!(queued, [(DeleteRemote, 1)].into(), "{found_by}");
+        }
     }
 
     #[tokio::test]
