@@ -94,7 +94,13 @@ pub async fn create_folders(path: &Path) -> Result<()> {
 ///
 /// Not every filesystem can do it: a failure is only logged.
 pub async fn sync_folder_of(path: &Path) {
-    sync_or_log(path.parent().unwrap_or(path)).await;
+    sync_folder(path.parent().unwrap_or(path)).await;
+}
+
+/// Sync to the disk what was created, renamed or deleted in the folder at `path`. A failure is only
+/// logged.
+pub async fn sync_folder(path: &Path) {
+    sync_or_log(path).await;
 }
 
 /// Sync to the disk the file at `path`, that another program may have just written, with the

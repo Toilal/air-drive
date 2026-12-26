@@ -133,6 +133,9 @@ pub struct RenamePayload {
     /// `None` at the root.
     #[serde(default)]
     pub folder_id: Option<String>,
+    /// Whether the disk may have it already (see [`record_begun`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub begun: bool,
 }
 
 /// A Drive file about to be created. Whether it was is only known once Drive answers.
@@ -421,6 +424,49 @@ pub async fn is_superseded(conn: &Connection, op: &PendingOperation) -> Result<b
     })
     .await
     .map_err(Into::into)
+}
+
+/// Record that the `RenameLocal` `op` is about to change the disk. It is synced: after a power loss,
+/// the disk would otherwise have a rename that nothing tells about.
+pub async fn record_begun(conn: &Connection, op: OpId) -> Result<()> {
+    conn.call(move |c| {
+        synced(c, |c| {
+            c.execute(
+                "UPDATE pending_operation SET payload = json_set(payload, '$.begun', json('true'))
+                 WHERE id = ?1",
+                [op.0],
+            )?;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// The renames made on Drive that the disk may have, wholly or in part, before the rows: those
+/// [begun](record_begun), oldest first.
+pub async fn begun_renames(
+    conn: &Connection,
+    mapping_id: MappingId,
+) -> Result<Vec<(PendingOperation, RenamePayload)>> {
+    let begun: Vec<PendingOperation> = conn
+        .call(move |c| {
+            Ok(c.prepare(
+                "SELECT o.id, o.sync_item_id, o.op, o.payload, o.attempts, o.next_attempt_at,
+                        o.last_error, o.enqueued_at
+                 FROM pending_operation o JOIN sync_item i ON i.id = o.sync_item_id
+                 WHERE i.mapping_id = ?1 AND o.op = ?2 AND json_extract(o.payload, '$.begun')
+                 ORDER BY o.id",
+            )?
+            .query_map(
+                params![mapping_id.0, Operation::RenameLocal.as_sql()],
+                row_to_pending,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+        })
+        .await?;
+    let with_payload = |op: PendingOperation| Ok((op.clone(), decode_payload(&op.payload)?));
+    begun.into_iter().map(with_payload).collect()
 }
 
 /// Drop the operations of the same kind queued before `op` for its item.
@@ -1278,6 +1324,40 @@ mod tests {
         assert!(maybe_sent(conn, item).await.unwrap().is_empty());
         let left: Vec<_> = all(conn).await.unwrap().iter().map(|op| op.id).collect();
         assert_eq!(left, [later]);
+    }
+
+    #[tokio::test]
+    async fn a_rename_that_has_begun_is_known_whatever_happens_next() {
+        let (_tmp, db, item) = open_temp_with_item().await;
+        let conn = db.connection();
+        let mapping_id = items::get_by_id(conn, item)
+            .await
+            .unwrap()
+            .unwrap()
+            .mapping_id;
+        let mut queued = Vec::new();
+        for to in ["b.txt", "c.txt"] {
+            let payload = encode_payload(&RenamePayload {
+                new_relative_path: to.to_owned(),
+                folder_id: Some("f".to_owned()),
+                begun: false,
+            });
+            let op = enqueue(conn, item, Operation::RenameLocal, Some(&payload), 1).await;
+            queued.push(op.unwrap());
+        }
+        queue(&db, item, Operation::Upload, 0, 1).await;
+        assert!(begun_renames(conn, mapping_id).await.unwrap().is_empty());
+
+        note_writes(conn, "pending_operation").await;
+        record_begun(conn, queued[0]).await.unwrap();
+        let synced = [("pending_operation".to_owned(), true)];
+        assert_eq!(writes(conn).await, synced);
+        let begun = begun_renames(conn, mapping_id).await.unwrap();
+        let [(op, payload)] = begun.try_into().unwrap();
+        assert_eq!(op.id, queued[0]);
+        assert_eq!(payload.new_relative_path, "b.txt");
+        assert_eq!(payload.folder_id.as_deref(), Some("f"));
+        assert!(begun_renames(conn, MappingId(99)).await.unwrap().is_empty());
     }
 
     #[tokio::test]

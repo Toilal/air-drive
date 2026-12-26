@@ -14,7 +14,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::config::SymlinkPolicy;
-use crate::engine::staging::{FileState, is_there};
+use crate::engine::staging::{self, FileState, is_there};
 use crate::error::{Error, Result};
 use crate::reconcile::{conflict, fingerprint, links};
 use crate::state::items::{self, SyncItem};
@@ -72,6 +72,7 @@ async fn merge(
             Box::pin(rename(db, mapping_id, local_root, &from, &to, symlinks)).await?;
         }
     }
+    staging::sync_folder(to).await;
     Ok(tokio::fs::remove_dir(from).await?)
 }
 
@@ -355,6 +356,18 @@ mod tests {
             file("n.conflict", "4", "n"),
         ];
         assert_eq!(t.files().await, expected);
+    }
+
+    #[tokio::test]
+    async fn the_folders_that_get_the_content_of_another_one_are_synced() {
+        let t = Tree::new(&[("d/a.txt", "a"), ("d/sub/b.txt", "b")]).await;
+        for path in ["e/c.txt", "e/sub/d.txt"] {
+            t.write(path, "there");
+        }
+        t.rename("d", "e").await.unwrap();
+        let mut synced = crate::engine::staging::tests::synced_in(t.root.path());
+        synced.sort();
+        assert_eq!(synced, ["e", "e/sub"]);
     }
 
     /// Rename `a` over `b`, which has the same content, with `op` queued for `on`.

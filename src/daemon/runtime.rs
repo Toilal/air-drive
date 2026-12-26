@@ -876,21 +876,8 @@ async fn execute(
                 return Ok(());
             }
             ops::drop_older(db.connection(), op).await?;
-            let new_rel = clashes::path_on_disk(db.connection(), payload).await?;
-            if renames::stays_out(db.connection(), &item, &new_rel, unix_now()).await?
-                || clashes::stays_aside(db.connection(), &item, &new_rel).await?
-            {
-                return Ok(());
-            }
             let is_settling = op.attempts < SETTLING_ATTEMPTS;
-            rename_on_disk(db, local_root, symlinks, &item, &new_rel, is_settling).await?;
-            items::rename_subtree(
-                db.connection(),
-                item.mapping_id,
-                &item.relative_path,
-                &new_rel,
-            )
-            .await?;
+            rename_local(db, local_root, symlinks, op.id, payload, item, is_settling).await?;
         }
 
         // The remaining variant (MarkConflict) is not produced by the current
@@ -1403,6 +1390,108 @@ async fn is_folder_missing(
         }
     }
     Ok(false)
+}
+
+/// Have the rows follow the renames made on Drive that were interrupted, by the end of the daemon
+/// or a power loss. Must run before the start-up scan, which would take what is renamed on the disk
+/// and not in the rows for deleted and created, and have it trashed on Drive.
+///
+/// The disk is left as it is: the operations stay queued, and do the rest in their turn.
+pub(super) async fn follow_interrupted_renames(
+    db: &Db,
+    mapping_id: MappingId,
+    local_root: &Path,
+    symlinks: SymlinkPolicy,
+) -> Result<()> {
+    let conn = db.connection();
+    for (op, payload) in ops::begun_renames(conn, mapping_id).await? {
+        let Some(item) = items::get_by_id(conn, op.sync_item_id).await? else {
+            continue;
+        };
+        let new_rel = clashes::path_on_disk(conn, payload).await?;
+        follow_on_disk(db, local_root, symlinks, &item, &new_rel).await?;
+    }
+    Ok(())
+}
+
+/// Move the rows of what the disk already has at `new_rel`, where `item` is being renamed: all of
+/// it, or a part of a folder merged into another one. What another item has the path of is left.
+async fn follow_on_disk(
+    db: &Db,
+    local_root: &Path,
+    symlinks: SymlinkPolicy,
+    item: &items::SyncItem,
+    new_rel: &str,
+) -> Result<()> {
+    let conn = db.connection();
+    let old_rel = &item.relative_path;
+    let new_path = |path: &str| {
+        let below = path.strip_prefix(old_rel.as_str())?;
+        (below.is_empty() || below.starts_with('/')).then(|| format!("{new_rel}{below}"))
+    };
+    let mut rows = items::list_for_mapping(conn, item.mapping_id).await?;
+    rows.retain(|row| new_path(&row.relative_path).is_some() && row.trashed_at.is_none());
+    rows.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    for row in rows {
+        // It may have followed its folder.
+        let Some(row) = items::get_by_id(conn, row.id).await? else {
+            continue;
+        };
+        let from = &row.relative_path;
+        let Some(to) = new_path(from) else {
+            continue;
+        };
+        let (old_local, new_local) = (local_root.join(from), local_root.join(&to));
+        let is_moved = !is_there(&old_local)
+            && links::find(local_root, &to, symlinks).is_none()
+            && std::fs::metadata(&new_local)
+                .is_ok_and(|there| there.is_dir() == (row.kind == items::ItemKind::Dir));
+        if !is_moved {
+            continue;
+        }
+        for path in [&new_local, &old_local] {
+            staging::sync_folders_above(path, local_root).await;
+        }
+        match items::rename_subtree(conn, item.mapping_id, from, &to).await {
+            Ok(()) => tracing::info!(%from, %to, "followed an interrupted rename"),
+            Err(Error::Mapping(e)) => {
+                tracing::debug!(%from, %to, error = %e, "not the one renamed there");
+            }
+            // The scan must not run on rows that did not follow.
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Give `item` the path it has on Drive, on the disk then in the rows. Each side is synced before
+/// the next one: the state tells that the rename has begun before the disk can have it, and the
+/// disk has it before the rows do.
+async fn rename_local(
+    db: &Db,
+    local_root: &Path,
+    symlinks: SymlinkPolicy,
+    op: OpId,
+    payload: ops::RenamePayload,
+    item: items::SyncItem,
+    is_settling: bool,
+) -> Result<()> {
+    let conn = db.connection();
+    let is_begun = payload.begun;
+    let new_rel = clashes::path_on_disk(conn, payload).await?;
+    if renames::stays_out(conn, &item, &new_rel, unix_now()).await?
+        || clashes::stays_aside(conn, &item, &new_rel).await?
+    {
+        return Ok(());
+    }
+    if !is_begun {
+        ops::record_begun(conn, op).await?;
+    }
+    rename_on_disk(db, local_root, symlinks, &item, &new_rel, is_settling).await?;
+    for path in [&new_rel, &item.relative_path] {
+        staging::sync_folders_above(&local_root.join(path), local_root).await;
+    }
+    items::rename_subtree(conn, item.mapping_id, &item.relative_path, &new_rel).await
 }
 
 /// Rename `item`, with everything in it, to `new_rel` on disk.
@@ -2464,6 +2553,7 @@ mod tests {
             let payload = ops::encode_payload(&ops::RenamePayload {
                 new_relative_path: "g/h/z.txt".to_owned(),
                 folder_id: Some("g/h".to_owned()),
+                begun: false,
             });
             q.db.connection()
                 .call(move |c| {
@@ -3335,6 +3425,7 @@ mod tests {
             let payload = ops::RenamePayload {
                 new_relative_path: "d/a.txt".to_owned(),
                 folder_id: folder_id.map(str::to_owned),
+                begun: false,
             };
             assert_eq!(
                 clashes::path_on_disk(q.db.connection(), payload)
@@ -3429,6 +3520,42 @@ mod tests {
                 (done, left),
                 (expected.0, expected.1.map(str::to_owned).to_vec())
             );
+        }
+    }
+
+    /// The state tells that the rename has begun, then the disk has it, then the rows.
+    #[tokio::test]
+    async fn each_side_of_a_rename_made_on_drive_is_on_the_disk_before_the_next_one() {
+        for (stop, is_renamed) in [
+            ("BEFORE UPDATE OF payload ON pending_operation", false),
+            ("BEFORE UPDATE OF relative_path ON sync_item", true),
+        ] {
+            let d = Dispatch::new(200, |_| Ok(())).await;
+            let (conn, root) = (d.q.db.connection(), d.root.path());
+            for path in ["d", "d/sub", "f"] {
+                std::fs::create_dir(root.join(path)).unwrap();
+            }
+            d.push("d/sub/a.txt", Operation::RenameLocal).await;
+            let payload = ops::encode_payload(&ops::RenamePayload {
+                new_relative_path: "f/b.txt".to_owned(),
+                folder_id: None,
+                begun: false,
+            });
+            d.set("payload", payload).await;
+            let sql =
+                format!("CREATE TRIGGER stop {stop} BEGIN SELECT RAISE(ABORT, 'stopped'); END");
+            conn.call(move |c| Ok(c.execute_batch(&sql)?))
+                .await
+                .unwrap();
+            d.hold_retries().await;
+            d.run_until(async || d.nothing_is_due().await).await;
+            let [op] = d.queued().await.try_into().unwrap();
+            assert!(op.last_error.unwrap().contains("stopped"), "{stop}");
+            assert_eq!(root.join("f/b.txt").exists(), is_renamed);
+            let begun = ops::begun_renames(conn, d.q.mapping_id).await.unwrap();
+            assert_eq!(begun.len(), usize::from(is_renamed));
+            let synced = ["f", "", "d/sub", "d", ""];
+            assert_eq!(synced_in(root), synced[..if is_renamed { 5 } else { 0 }]);
         }
     }
 
