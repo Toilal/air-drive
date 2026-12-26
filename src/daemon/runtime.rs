@@ -313,10 +313,22 @@ async fn drive_answers(db: &Db, http: &DriveHttp) -> bool {
 /// Fingerprint to record after an upload: what Drive reports it stored, since the
 /// local file may have changed after it was hashed. Falls back to the local hash
 /// when the engine reports no md5.
-fn uploaded_fingerprint(remote: RemoteFile, size: i64, md5: String) -> (i64, String) {
+///
+/// What was hashed is on the disk already, but not what `local` got since.
+async fn uploaded_fingerprint(
+    remote: RemoteFile,
+    (size, md5): (i64, &str),
+    local: &Path,
+    local_root: &Path,
+) -> (i64, String) {
     match remote.md5 {
-        Some(remote_md5) => (remote.size, remote_md5),
-        None => (size, md5),
+        Some(remote_md5) => {
+            if remote_md5 != md5 {
+                staging::sync_in_place(local, local_root).await;
+            }
+            (remote.size, remote_md5)
+        }
+        None => (size, md5.to_owned()),
     }
 }
 
@@ -452,6 +464,7 @@ async fn settle_erased_below(
         if !erased {
             continue;
         }
+        staging::sync_folders_above(&local_root.join(&item.relative_path), local_root).await;
         if tombstone && item.remote_id.is_some() {
             items::mark_trashed(db.connection(), item.id, unix_now()).await?;
         } else {
@@ -542,6 +555,7 @@ async fn execute(
                 }
                 Err(e) => return Err(e),
             };
+            staging::sync_in_place(&local, local_root).await;
 
             // A file at a tombstoned path is a new file: updating the old id would
             // write into Drive's trash.
@@ -632,7 +646,8 @@ async fn execute(
                 }
                 Updated::Sent(file) | Updated::OtherVersion(file) => file,
             };
-            let (size, md5) = uploaded_fingerprint(on_drive, size, md5);
+            let (size, md5) =
+                uploaded_fingerprint(on_drive, (size, &md5), &local, local_root).await;
             items::update_fingerprint(db.connection(), item.id, Some(size), Some(&md5), unix_now())
                 .await?;
             items::mark_synced_if_pending(db.connection(), item.id).await?;
@@ -760,6 +775,8 @@ async fn execute(
                 }
                 return Err(e);
             }
+            // One that comes back after a power loss would be uploaded as a new one.
+            staging::sync_folder_of(&local_root.join(&item.relative_path)).await;
             conflict::cleanup_on_local_delete(db, &item.relative_path).await?;
             match item.kind {
                 items::ItemKind::Dir => {
@@ -971,7 +988,8 @@ impl NewFile<'_> {
             uploaded => uploaded?,
         };
         renames::link_remote(conn, item, &file.id, &creation.path, unix_now()).await?;
-        let (size, md5) = uploaded_fingerprint(file, self.size, self.md5.to_owned());
+        let hashed = (self.size, self.md5);
+        let (size, md5) = uploaded_fingerprint(file, hashed, &local, self.local_root).await;
         self.record(size, &md5).await?;
         Ok(FirstUpload::Settled)
     }
@@ -1249,7 +1267,7 @@ async fn place(
         let synced = item.synced_md5();
         let is_edited = found.is_some() && found.as_deref() != synced;
         if found.as_ref() == Some(&version.md5) {
-            // Nothing to write.
+            staging::sync_in_place(&local, local_root).await;
         } else if is_edited && synced == Some(version.md5.as_str()) {
             // The upload of the edit is gone when it is what queued this download.
             ops::enqueue(conn, item.id, Operation::Upload, None, unix_now()).await?;
@@ -2811,6 +2829,115 @@ mod tests {
             expected.extend(folders);
             assert_eq!(synced_in(r.root.path()), expected);
         }
+    }
+
+    /// Neither what was sent nor what was recorded is then replaced by what is left of the file
+    /// after a power loss.
+    #[tokio::test]
+    async fn a_file_is_on_the_disk_before_it_is_sent() {
+        for is_new in [false, true] {
+            let d = Dispatch::new(200, |_| Err(Error::Mapping("not sent".into()))).await;
+            std::fs::create_dir(d.root.path().join("d")).unwrap();
+            d.push("d/a.txt", Operation::Upload).await;
+            if is_new {
+                let [op] = d.queued().await.try_into().unwrap();
+                d.q.push("d/", Operation::Upload, PARKED_FOREVER).await;
+                let conn = d.q.db.connection();
+                items::detach_remote(conn, op.sync_item_id).await.unwrap();
+            }
+            d.hold_retries().await;
+            d.run_until(async || d.nothing_is_due().await).await;
+            assert_eq!(d.engine.calls(), 1);
+            assert_eq!(synced_in(d.root.path()), ["d/a.txt", "d", ""], "{is_new}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_synced_to_the_disk_is_sent() {
+        let d = Dispatch::new(200, |_| Ok(())).await;
+        d.push("a.txt", Operation::Upload).await;
+        fail_to_sync(&d.root.path().join("a.txt"));
+        d.run_until(async || d.queued().await.is_empty()).await;
+        assert_eq!(d.engine.calls(), 1);
+        let row = items::get_by_relative_path(d.q.db.connection(), d.q.mapping_id, "a.txt");
+        assert_eq!(row.await.unwrap().unwrap().md5, Some(md5_of("content")));
+    }
+
+    #[tokio::test]
+    async fn an_edit_sent_in_place_of_what_was_hashed_is_synced_before_it_is_recorded() {
+        for (stored, synced) in [(Some("mine"), vec![]), (Some("edit"), vec!["a.txt", ""])] {
+            let root = tempfile::tempdir().unwrap();
+            let local = root.path().join("a.txt");
+            std::fs::write(&local, "edit").unwrap();
+            let on_drive = RemoteFile {
+                id: "a".into(),
+                mime: String::new(),
+                size: 4,
+                md5: stored.map(md5_of),
+            };
+            let hashed = (4, md5_of("mine"));
+            let recorded =
+                uploaded_fingerprint(on_drive, (hashed.0, &hashed.1), &local, root.path()).await;
+            assert_eq!(Some(recorded.1), stored.map(md5_of));
+            assert_eq!(synced_in(root.path()), synced);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_has_the_content_received_is_on_the_disk_before_it_is_recorded() {
+        let r = Received::new(Some("theirs"), Some("v0")).await;
+        r.sql(
+            "CREATE TRIGGER stop BEFORE UPDATE ON sync_item
+             BEGIN SELECT RAISE(ABORT, 'stopped'); END"
+                .to_owned(),
+        )
+        .await;
+        r.try_place().await.unwrap_err();
+        let expected = [".air-drive-partial/op", "a.txt", ""];
+        assert_eq!(synced_in(r.root.path()), expected);
+    }
+
+    /// It would otherwise come back after a power loss, and be uploaded as a new one.
+    #[tokio::test]
+    async fn what_is_deleted_is_off_the_disk_before_its_row_is_settled() {
+        for path in ["a.txt", "d/"] {
+            for tombstone in [false, true] {
+                let d = Dispatch::new(200, |_| Ok(())).await;
+                d.push(path, Operation::DeleteLocal).await;
+                let payload = ops::encode_payload(&ops::DeleteLocalPayload { tombstone });
+                d.set("payload", payload).await;
+                let stop = "CREATE TRIGGER no_deletion BEFORE DELETE ON sync_item
+                            BEGIN SELECT RAISE(ABORT, 'stopped'); END;
+                            CREATE TRIGGER no_update BEFORE UPDATE ON sync_item
+                            BEGIN SELECT RAISE(ABORT, 'stopped'); END;";
+                let conn = d.q.db.connection();
+                conn.call(move |c| Ok(c.execute_batch(stop)?))
+                    .await
+                    .unwrap();
+                d.hold_retries().await;
+                d.run_until(async || d.nothing_is_due().await).await;
+                let [op] = d.queued().await.try_into().unwrap();
+                assert!(op.last_error.unwrap().contains("stopped"));
+                assert_eq!(synced_in(d.root.path()), [""], "{path} {tombstone}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_erased_from_a_folder_is_off_the_disk_before_it_is_settled() {
+        let r = Received::new(None, None).await;
+        r.sql("UPDATE sync_item SET relative_path = 'd/e/a.txt'".to_owned())
+            .await;
+        r.q.push("d/", Operation::DeleteLocal, 9).await;
+        std::fs::create_dir_all(r.root.path().join("d/e")).unwrap();
+        let conn = r.q.db.connection();
+        let folder = items::get_by_relative_path(conn, r.q.mapping_id, "d").await;
+        settle_erased_below(&r.q.db, r.root.path(), &folder.unwrap().unwrap(), true)
+            .await
+            .unwrap();
+        let erased = items::get_by_id(conn, r.item).await.unwrap().unwrap();
+        assert!(erased.trashed_at.is_some());
+        assert_eq!(synced_in(r.root.path()), ["d/e", "d", ""]);
     }
 
     #[tokio::test]

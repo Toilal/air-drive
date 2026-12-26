@@ -13,8 +13,7 @@ sibling `src/state/*.rs` files.
 The file is in `WAL` mode with `synchronous = NORMAL`: a write survives the end of the process at
 once, but a power loss only from the next checkpoint on. The disk or Drive can then be ahead of the
 state. For most writes, the scan and the changes of Drive are read again at the next start, from what
-the state has. A file can still be taken for another one, as after a rename made on Drive or an edit
-just sent.
+the state has. A file can still be taken for another one, as after a rename made on Drive.
 
 A few writes are synced to the disk before the daemon goes on (`state::synced`, which
 sets `synchronous = FULL` for a single write):
@@ -37,6 +36,13 @@ a deletion. So a file received from Drive is synced to the disk before it is put
 created for an item of Drive (`staging::create_folders`). When the content cannot be synced, the
 download fails and is tried again. A folder that cannot be is only logged, as not every filesystem
 can do it.
+
+Many programs do not sync what they save. So a file is synced with the folders it is in
+(`staging::sync_in_place`) once its md5 is computed, before it is sent: an upload still queued may
+replace what it sent. So is one that has the content of Drive already, before it is recorded. When it
+cannot be synced, the file is sent all the same: Drive then has the only good copy. What is deleted
+here because it was on Drive is synced too, before its row is settled, or it would be uploaded again
+as a new file.
 
 ## Versioning and migrations
 

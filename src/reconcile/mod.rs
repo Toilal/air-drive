@@ -33,7 +33,7 @@ use tokio_rusqlite::Connection;
 use crate::config::SymlinkPolicy;
 use crate::drive::http::DriveHttp;
 use crate::drive::metadata;
-use crate::engine::SyncEngine;
+use crate::engine::{SyncEngine, staging};
 use crate::error::{Error, Result};
 use crate::reconcile::first_uploads::FirstUploads;
 use crate::state::Db;
@@ -176,7 +176,7 @@ pub async fn initial(
         record_synced_dir(db, mapping_id, dir, &remote_id).await?;
         links::move_aside(db, mapping_id, local_root, dir, symlinks).await?;
         // Remote-only dir: materialise it locally (idempotent if already present).
-        crate::engine::staging::create_folders(&local_root.join(dir)).await?;
+        staging::create_folders(&local_root.join(dir)).await?;
     }
 
     // 1. Native Google Docs (no md5, `vnd.google-apps.*`) → write a local
@@ -286,6 +286,7 @@ pub async fn initial(
         let is_same = |r: &&&RemoteEntry| r.md5.as_deref() == Some(md5.as_str()) && r.size == size;
         if let Some(same) = on_drive.iter().find(is_same) {
             let id = Some(same.id.clone());
+            staging::sync_in_place(&local_root.join(path), local_root).await;
             record_synced_item(db, mapping_id, path, id, size, md5).await?;
             continue;
         }
@@ -1324,6 +1325,59 @@ mod tests {
         assert_eq!(added, late);
         let asked = drive.received_requests().await.unwrap();
         assert!(!asked.iter().any(|r| r.url.path() == "/files/below-gone"));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_both_sides_have_is_on_the_disk_before_it_is_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+            .await
+            .unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        std::fs::write(root.join("d/a.txt"), "same").unwrap();
+        let (size, md5) = fingerprint::compute_local(&root.join("d/a.txt"))
+            .await
+            .unwrap();
+        let drive = wiremock::MockServer::builder().start().await;
+        let answer = move |request: &wiremock::Request| {
+            let query = request.url.query_pairs().find(|(k, _)| k == "q");
+            let query = query.map(|(_, q)| q.into_owned()).unwrap_or_default();
+            let files = if query.contains("'rid'") {
+                serde_json::json!([{ "id": "d", "name": "d",
+                    "mimeType": "application/vnd.google-apps.folder" }])
+            } else {
+                serde_json::json!([{ "id": "a", "name": "a.txt", "mimeType": "text/plain",
+                    "size": size.to_string(), "md5Checksum": md5 }])
+            };
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "startPageToken": "1", "files": files }))
+        };
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(answer)
+            .mount(&drive)
+            .await;
+        let token = Arc::new(crate::drive::auth::StaticToken::new("t"));
+        let http = DriveHttp::with_bases(token, drive.uri(), drive.uri()).unwrap();
+        let delete_mode = crate::config::RemoteDeleteMode::Trash;
+        let engine = Arc::new(crate::engine::http::HttpEngine::new(
+            http.clone(),
+            delete_mode,
+        ));
+        let stop = "CREATE TRIGGER stop BEFORE INSERT ON sync_item WHEN NEW.kind = 'file'
+                    BEGIN SELECT RAISE(ABORT, 'stopped'); END";
+        conn.call(move |c| Ok(c.execute_batch(stop)?))
+            .await
+            .unwrap();
+        let skip = SymlinkPolicy::Skip;
+        let error = initial(&http, engine, &db, mapping_id, &root, "rid", &[], skip)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("stopped"), "{error}");
+        assert_eq!(staging::tests::synced_in(&root), ["d/a.txt", "d", ""]);
     }
 
     /// As when the daemon is started several times without network.

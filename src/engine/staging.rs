@@ -90,9 +90,37 @@ pub async fn create_folders(path: &Path) -> Result<()> {
 ///
 /// Not every filesystem can do it: a failure is only logged.
 pub async fn sync_folder_of(path: &Path) {
-    let folder = path.parent().unwrap_or(path);
-    if let Err(e) = sync(folder).await {
-        tracing::warn!(folder = %folder.display(), error = %e, "could not sync a folder to the disk");
+    sync_or_log(path.parent().unwrap_or(path)).await;
+}
+
+/// Sync to the disk the file at `path`, that another program may have just written, with the
+/// folders it is in, up to `local_root`. To be done once its content is read, and before that
+/// content is sent or recorded: an empty file left by a power loss would pass for an edit, and a
+/// missing one for a deletion.
+///
+/// A failure is only logged: when the disk fails, Drive is to get the file all the more.
+pub async fn sync_in_place(path: &Path, local_root: &Path) {
+    sync_or_log(path).await;
+    sync_folders_above(path, local_root).await;
+}
+
+/// Sync to the disk the folders that `path` is in, up to `local_root`.
+pub async fn sync_folders_above(path: &Path, local_root: &Path) {
+    for folder in path.ancestors().skip(1) {
+        if !folder.starts_with(local_root) {
+            break;
+        }
+        sync_or_log(folder).await;
+    }
+}
+
+/// What is gone has nothing to sync.
+async fn sync_or_log(path: &Path) {
+    match sync(path).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(path = %path.display(), error = %e, "could not sync to the disk");
+        }
+        _ => {}
     }
 }
 
@@ -315,6 +343,17 @@ pub(crate) mod tests {
         inside
             .map(|path| path.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_file_is_synced_with_the_folders_it_is_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("d/e")).unwrap();
+        std::fs::write(root.join("d/e/a.txt"), "mine").unwrap();
+        fail_to_sync(&root.join("d/e"));
+        sync_in_place(&root.join("d/e/a.txt"), &root).await;
+        assert_eq!(synced_in(tmp.path()), ["root/d/e/a.txt", "root/d", "root"]);
     }
 
     #[test]
