@@ -19,7 +19,7 @@ use crate::watch::WatchEvent;
 
 use super::{
     LocalEntry, deletion_is_to_queue, fingerprint_if_there, is_at_or_below, is_ignored, links,
-    relative_path, walk_local,
+    relative_path, walk_what_is_readable,
 };
 
 /// Compares the synced folder with its rows.
@@ -53,13 +53,16 @@ impl<'a> Missed<'a> {
     /// applied, or an operation that runs, can explain it too: see [`Self::is_still_true`].
     pub async fn find(&self) -> Result<Vec<WatchEvent>> {
         let (root, symlinks) = (self.local_root.to_path_buf(), self.symlinks);
-        let entries = tokio::task::spawn_blocking(move || walk_local(&root, symlinks))
+        let listing = tokio::task::spawn_blocking(move || walk_what_is_readable(&root, symlinks))
             .await
-            .map_err(|e| Error::Mapping(format!("the synced folder is not listed: {e}")))??
-            .entries;
+            .map_err(|e| Error::Mapping(format!("the synced folder is not listed: {e}")))??;
+        for (folder, error) in &listing.unreadable {
+            tracing::warn!(%folder, %error, "what changed in this folder is not looked for");
+        }
+
         let mut found = Vec::new();
         let mut new_folders = HashSet::new();
-        for entry in &entries {
+        for entry in &listing.entries {
             let path = &entry.relative_path;
             // The event of a new folder is for all that it holds.
             if is_at_or_below(path, &new_folders)

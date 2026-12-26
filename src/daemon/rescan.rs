@@ -339,6 +339,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_folder_that_cannot_be_read_does_not_hide_the_other_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path()).await;
+        let closed = ctx.local_root.join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        insert(&ctx, "closed", ItemKind::Dir, Some("closed")).await;
+        for path in ["closed/a", "gone"] {
+            insert(&ctx, path, ItemKind::File, Some(path)).await;
+        }
+        std::fs::set_permissions(&closed, PermissionsExt::from_mode(0)).unwrap();
+        let found = missed(&ctx).find().await.unwrap();
+        assert_eq!(found, [WatchEvent::Deleted(ctx.local_root.join("gone"))]);
+        // The start-up scan tells what is missing from the listing alone.
+        let (db, root) = (&ctx.db, &ctx.local_root);
+        let scanned =
+            crate::reconcile::startup_local_scan(db, ctx.mapping_id, root, &[], ctx.symlinks);
+        assert!(scanned.await.is_err());
+        assert!(queued(&ctx).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn the_changes_are_found_when_nothing_synced_is_left() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = context(tmp.path()).await;
