@@ -248,7 +248,9 @@ async fn what_changes_while_events_are_lost_reaches_drive() {
     let fx = fs_fixture();
     let root = fx.local_dir.clone();
     let cancel = CancellationToken::new();
-    let synced = ["kept", "renamed", "edited", "deleted", "updated"];
+    let synced = [
+        "kept", "renamed", "edited", "deleted", "updated", "replaced",
+    ];
     let (ids, daemon) = start(&fx, &mock, &root_id, &synced, &cancel).await;
     let polls = || mock.state.lock().unwrap().polls;
     assert!(wait_until(T_DONE, || async { is_watched(&root) && polls() > 1 }).await);
@@ -279,6 +281,9 @@ async fn what_changes_while_events_are_lost_reaches_drive() {
     fill_the_queue(&root);
     fs::write(root.join("edited"), "edited since").unwrap();
     fs::remove_file(root.join("deleted")).unwrap();
+    fs::remove_file(root.join("replaced")).unwrap();
+    fs::create_dir(root.join("replaced")).unwrap();
+    fs::write(root.join("replaced/a"), "a").unwrap();
     fs::write(root.join("created"), "new").unwrap();
     fs::rename(root.join(BEFORE), root.join("after")).unwrap();
     fs::create_dir_all(root.join("folder/below")).unwrap();
@@ -290,7 +295,7 @@ async fn what_changes_while_events_are_lost_reaches_drive() {
         drive.retain(|(path, _)| path != BEFORE);
         disk == drive
     };
-    let expected = 11;
+    let expected = 13;
     let is_all_there = || async { is_same().await && on_disk(&root).len() == expected };
     let is_done = wait_until(T_DONE, is_all_there).await;
     let trees = (on_disk(&root), on_drive(&mock, &root_id).0);
@@ -310,7 +315,11 @@ async fn what_changes_while_events_are_lost_reaches_drive() {
 
     let (_, left) = on_drive(&mock, &root_id);
     for (name, id) in synced.iter().zip(&ids).chain([(&"incoming", &incoming)]) {
-        assert_eq!(left.contains(id), *name != "deleted", "{name}");
+        assert_eq!(
+            left.contains(id),
+            !["deleted", "replaced"].contains(name),
+            "{name}"
+        );
     }
     assert_eq!(fs::read(root.join("updated")).unwrap(), b"updated on Drive");
     {

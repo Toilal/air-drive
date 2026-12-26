@@ -120,6 +120,12 @@ pub async fn apply_local(
                     ops::enqueue(conn, item.id, Operation::DeleteRemote, None, unix_now()).await?;
                 } else {
                     renames::drop_never_sent(db.connection(), item.id, unix_now()).await?;
+                    // A folder where it was a file, or the reverse.
+                    if std::fs::symlink_metadata(&p).is_ok() {
+                        let created = WatchEvent::Created(p);
+                        let applied = apply_local(created, db, mapping_id, local_root, symlinks);
+                        return Box::pin(applied).await;
+                    }
                 }
             }
         }

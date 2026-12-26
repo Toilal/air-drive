@@ -360,6 +360,31 @@ mod tests {
         assert!(queued(&ctx).await.is_empty());
     }
 
+    /// What replaces an item that Drive has is created once the item is deleted there.
+    #[tokio::test]
+    async fn a_file_replaced_by_a_folder_is_deleted_as_is_a_folder_replaced_by_a_file() {
+        for (id, op) in [
+            (Some("id"), [Operation::DeleteRemote; 2]),
+            (None, [Operation::CreateDirRemote, Operation::Upload]),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ctx = context(tmp.path()).await;
+            let root = &ctx.local_root;
+            insert(&ctx, "file", ItemKind::File, id).await;
+            insert(&ctx, "folder", ItemKind::Dir, id.map(|_| "other")).await;
+            std::fs::create_dir(root.join("file")).unwrap();
+            std::fs::write(root.join("file/a"), "v1").unwrap();
+            std::fs::write(root.join("folder"), "v1").unwrap();
+            let (rescan, mut events) = rescan(&ctx);
+            assert_eq!(rescan.scan().await.unwrap(), 2);
+            apply_all(&ctx, &mut events).await;
+            let mut queued = queued(&ctx).await;
+            queued.retain(|(path, _)| path != "file/a");
+            let expected = ["file", "folder"].map(str::to_owned).into_iter().zip(op);
+            assert_eq!(queued, expected.collect::<Vec<_>>());
+        }
+    }
+
     #[tokio::test]
     async fn the_changes_are_found_when_nothing_synced_is_left() {
         let tmp = tempfile::tempdir().unwrap();

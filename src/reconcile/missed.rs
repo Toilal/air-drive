@@ -15,7 +15,7 @@ use crate::state::Db;
 use crate::state::items::{self, ItemKind, ItemState, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
-use crate::watch::WatchEvent;
+use crate::watch::{LocalKind, WatchEvent, classify_local};
 
 use super::{
     LocalEntry, deletion_is_to_queue, fingerprint_if_there, is_at_or_below, is_ignored, links,
@@ -60,24 +60,29 @@ impl<'a> Missed<'a> {
             tracing::warn!(%folder, %error, "what changed in this folder is not looked for");
         }
 
+        let paths = listing.entries.iter().map(|e| e.relative_path.as_str());
+        let listed: HashSet<&str> = paths.collect();
         let mut found = Vec::new();
         let mut new_folders = HashSet::new();
         for entry in &listing.entries {
             let path = &entry.relative_path;
-            // The event of a new folder is for all that it holds.
+            // The event of a new folder is for all that it holds, as is its creation once the
+            // file it replaced is deleted.
             if is_at_or_below(path, &new_folders)
                 || (!entry.is_dir && is_ignored(&self.ignore, path))
             {
                 continue;
             }
             let event = self.change_of(entry).await?;
-            if entry.is_dir && matches!(event, Some(WatchEvent::Created(_))) {
+            let is_new = matches!(event, Some(WatchEvent::Created(_) | WatchEvent::Deleted(_)));
+            if entry.is_dir && is_new {
                 new_folders.insert(path.clone());
             }
             found.extend(event);
         }
         for item in items::list_for_mapping(self.db.connection(), self.mapping_id).await? {
-            if self.is_deleted(&item).await? {
+            let is_listed = listed.contains(item.relative_path.as_str());
+            if !is_listed && self.is_deleted(&item).await? {
                 let path = self.local_root.join(&item.relative_path);
                 found.push(WatchEvent::Deleted(path));
             }
@@ -119,8 +124,12 @@ impl<'a> Missed<'a> {
             Some(item) if entry.is_dir || item.trashed_at.is_none() => item,
             _ => return Ok(Some(WatchEvent::Created(abs))),
         };
-        if item.state == ItemState::Skipped || (entry.is_dir && item.kind != ItemKind::Dir) {
+        if item.state == ItemState::Skipped {
             return Ok(None);
+        }
+        if entry.is_dir != (item.kind == ItemKind::Dir) {
+            let is_deleted = self.is_deleted(&item).await?;
+            return Ok(is_deleted.then_some(WatchEvent::Deleted(abs)));
         }
         let is_changed = !entry.is_dir
             && match fingerprint_if_there(&abs).await {
@@ -136,24 +145,33 @@ impl<'a> Missed<'a> {
         Ok((is_changed || is_back).then_some(WatchEvent::Modified(abs)))
     }
 
-    /// Whether the deletion of `item` is still to be reported. As for the start-up scan, that of a
-    /// folder Drive has is not.
+    /// Whether the deletion of `item` is still to be reported: nothing is at its path, or a folder
+    /// where it is a file and the reverse, which is created on Drive once the item is deleted
+    /// there. As for the start-up scan, that of a folder that nothing replaces is not.
     async fn is_deleted(&self, item: &SyncItem) -> Result<bool> {
         let path = &item.relative_path;
-        let gone = match std::fs::symlink_metadata(self.local_root.join(path)) {
-            Ok(_) => false,
-            Err(e) => matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
-        };
-        if !gone || links::find(self.local_root, path, self.symlinks).is_some() {
+        let abs = self.local_root.join(path);
+        if links::find(self.local_root, path, self.symlinks).is_some() {
             return Ok(false);
         }
+        let is_replaced = match std::fs::symlink_metadata(&abs) {
+            Ok(_) => match classify_local(&abs, self.local_root, self.symlinks) {
+                Some(kind) if (kind == LocalKind::Dir) != (item.kind == ItemKind::Dir) => true,
+                _ => return Ok(false),
+            },
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => false,
+            Err(_) => return Ok(false),
+        };
         let conn = self.db.connection();
         let is_never_sent =
             item.remote_id.is_none() && ops::creation_of(conn, item.id).await?.is_none();
+        let is_replaced_folder = is_replaced
+            && item.kind == ItemKind::Dir
+            && !ops::is_queued(conn, item.id, Operation::DeleteRemote).await?;
         // With a download queued, it is about to be written.
-        Ok(
-            (is_never_sent || deletion_is_to_queue(conn, item, &self.ignore).await?)
-                && !ops::is_queued(conn, item.id, Operation::Download).await?,
-        )
+        Ok((is_never_sent
+            || is_replaced_folder
+            || deletion_is_to_queue(conn, item, &self.ignore).await?)
+            && !ops::is_queued(conn, item.id, Operation::Download).await?)
     }
 }
