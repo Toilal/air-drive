@@ -2779,7 +2779,6 @@ mod tests {
         assert_eq!(copies[..2], [COPY, "renamed.txt"]);
     }
 
-    /// The download was queued for a version that Drive does not have any more.
     /// Without its content or its name on the disk, a file recorded as synced would pass for an
     /// edit or a deletion after a power loss.
     #[tokio::test]
@@ -2834,6 +2833,7 @@ mod tests {
         assert_eq!(synced_in(root), ["", "d"]);
     }
 
+    /// The download was queued for a version that Drive does not have any more.
     #[tokio::test]
     async fn an_edit_of_the_version_received_is_not_a_conflict() {
         let r = Received::new(Some("mine"), Some("theirs")).await;
