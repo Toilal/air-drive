@@ -27,7 +27,7 @@ For people running air-drive on their machine.
 For contributors and anyone curious about how the daemon works.
 
 - [Architecture](dev/architecture.md) — daemon orchestration, module
-  layout, the four concurrent loops.
+  layout, the five concurrent loops.
 - [Sync model](dev/sync-model.md) — event-driven sync on both sides,
   reconciliation, conflicts, echo suppression.
 - [State schema](dev/state-schema.md) — the SQLite tables, versioned
