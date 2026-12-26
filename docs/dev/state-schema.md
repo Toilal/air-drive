@@ -40,9 +40,9 @@ can do it.
 Many programs do not sync what they save. So a file is synced with the folders it is in
 (`staging::sync_in_place`) once its md5 is computed, before it is sent: an upload still queued may
 replace what it sent. So is one that has the content of Drive already, before it is recorded. When it
-cannot be synced, the file is sent all the same: Drive then has the only good copy. What is deleted
-here because it was on Drive is synced too, before its row is settled, or it would be uploaded again
-as a new file.
+cannot be synced, the file is sent all the same: Drive then has the only good copy. A
+deletion is synced too before its row is settled, whichever side it was made on: what comes back
+would be uploaded as a new file.
 
 ## Versioning and migrations
 
