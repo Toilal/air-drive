@@ -69,7 +69,10 @@ impl<'a> Missed<'a> {
             tracing::warn!(%folder, %error, "what changed in this folder is not looked for");
         }
 
-        let paths = listing.entries.iter().map(|e| e.relative_path.as_str());
+        let is_ignored_file =
+            |entry: &LocalEntry| !entry.is_dir && is_ignored(&self.ignore, &entry.relative_path);
+        let compared = listing.entries.iter().filter(|e| !is_ignored_file(e));
+        let paths = compared.map(|e| e.relative_path.as_str());
         let listed: HashSet<&str> = paths.collect();
         let mut found = Vec::new();
         let mut new_folders = HashSet::new();
@@ -77,9 +80,7 @@ impl<'a> Missed<'a> {
             let path = &entry.relative_path;
             // The event of a new folder is for all that it holds, as is its creation once the
             // file it replaced is deleted.
-            if is_at_or_below(path, &new_folders)
-                || (!entry.is_dir && is_ignored(&self.ignore, path))
-            {
+            if is_at_or_below(path, &new_folders) || is_ignored_file(entry) {
                 continue;
             }
             let event = self.change_of(entry).await?;
@@ -96,8 +97,7 @@ impl<'a> Missed<'a> {
             }
             let is_listed = listed.contains(item.relative_path.as_str());
             if !is_listed && self.is_deleted(&item).await? {
-                let path = self.local_root.join(&item.relative_path);
-                found.push(WatchEvent::Deleted(path));
+                found.push(self.deletion_of(&item));
             }
         }
         Ok(Found {
@@ -110,7 +110,7 @@ impl<'a> Missed<'a> {
     /// and the disk where operations change it.
     pub async fn is_still_true(&self, event: &WatchEvent) -> Result<bool> {
         let path = event.path();
-        if !matches!(event, WatchEvent::Deleted(_)) {
+        if !matches!(event, WatchEvent::Deleted(_) | WatchEvent::DeletedIfDir(_)) {
             return Ok(std::fs::symlink_metadata(path).is_ok());
         }
         let path = relative_path(self.local_root, path)?;
@@ -134,6 +134,16 @@ impl<'a> Missed<'a> {
         let path = &item.relative_path;
         links::find(self.local_root, path, self.symlinks).is_some()
             && (item.kind == ItemKind::Dir || !is_ignored(&self.ignore, path))
+    }
+
+    /// A file whose name is ignored may be in the place of a folder, and is not to be sent.
+    fn deletion_of(&self, item: &SyncItem) -> WatchEvent {
+        let path = self.local_root.join(&item.relative_path);
+        if item.kind == ItemKind::Dir && is_ignored(&self.ignore, &item.relative_path) {
+            WatchEvent::DeletedIfDir(path)
+        } else {
+            WatchEvent::Deleted(path)
+        }
     }
 
     async fn change_of(&self, entry: &LocalEntry) -> Result<Option<WatchEvent>> {

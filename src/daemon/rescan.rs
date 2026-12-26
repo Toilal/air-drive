@@ -414,6 +414,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ignored_file_that_replaced_a_folder_is_not_sent() {
+        for (id, op) in [(Some("id"), Some(Operation::DeleteRemote)), (None, None)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut ctx = context(tmp.path()).await;
+            ctx.watch_ignore_patterns = vec!["*.swp".to_owned()];
+            let path = "folder.swp";
+            let folder = insert(&ctx, path, ItemKind::Dir, id).await;
+            std::fs::write(ctx.local_root.join(path), "v1").unwrap();
+            let (rescan, mut events) = rescan(&ctx);
+            assert_eq!(rescan.scan().await.unwrap(), 1);
+            apply_all(&ctx, &mut events).await;
+            let expected = op.map(|op| (path.to_owned(), op));
+            assert_eq!(queued(&ctx).await, Vec::from_iter(expected));
+            let left = items::get_by_id(ctx.db.connection(), folder).await;
+            assert_eq!(left.unwrap().is_some(), id.is_some());
+        }
+    }
+
+    #[tokio::test]
     async fn the_changes_are_found_when_nothing_synced_is_left() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = context(tmp.path()).await;
