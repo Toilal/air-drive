@@ -25,6 +25,7 @@ sets `synchronous = FULL` for a single write):
 | the `conflict_record` of a file edited on both sides                | the file is renamed                            |
 | `creates` and `sent` in the payload of a queued `upload`            | the file is created on Drive                   |
 | `begun` in the payload of a queued `rename_local`                   | the item is renamed on the disk                |
+| the row removed for an identical file that takes its path           | the file is renamed over it                    |
 
 Syncing takes a few milliseconds, far more than the write itself, so no other write is synced. The
 files that the first synchronization creates on Drive have no id in the state: Drive is listed again

@@ -177,6 +177,7 @@ pub async fn stays_aside(conn: &Connection, item: &SyncItem, path: &str) -> Resu
 
 /// Make the file at `path` and `keeper`, which has the same content and is about to be
 /// renamed over it, a single one. The row at `path` goes, and its Drive item is deleted.
+/// This is synced to the disk, for what is at `path` next not to be taken for that item.
 pub async fn merge_into(
     conn: &Connection,
     mapping_id: MappingId,
@@ -186,21 +187,23 @@ pub async fn merge_into(
 ) -> Result<()> {
     let path = path.to_owned();
     conn.call(move |c| {
-        let tx = c.transaction()?;
-        if let Some(there) = item_at(&tx, mapping_id, &path)?
-            && there.id != keeper
-            && there.trashed_at.is_none()
-            && !is_to_be_written(&tx, &there)?
-        {
-            conflicts::hand_over(&tx, there.id, keeper)?;
-            if there.remote_id.is_some() {
-                replace(&tx, &there, now)?;
-            } else {
-                delete(&tx, &there)?;
+        synced(c, |c| {
+            let tx = c.transaction()?;
+            if let Some(there) = item_at(&tx, mapping_id, &path)?
+                && there.id != keeper
+                && there.trashed_at.is_none()
+                && !is_to_be_written(&tx, &there)?
+            {
+                conflicts::hand_over(&tx, there.id, keeper)?;
+                if there.remote_id.is_some() {
+                    replace(&tx, &there, now)?;
+                } else {
+                    delete(&tx, &there)?;
+                }
             }
-        }
-        tx.commit()?;
-        Ok(())
+            tx.commit()?;
+            Ok(())
+        })
     })
     .await
     .map_err(Into::into)
@@ -484,6 +487,7 @@ pub(super) fn is_already_there(
 mod tests {
     use super::*;
     use crate::state::renames::tests::State;
+    use crate::state::tests::{note_writes, writes};
     use crate::state::{items, renames};
 
     impl State {
@@ -552,6 +556,19 @@ mod tests {
                 assert_eq!(s.rows().await, before);
             }
         }
+    }
+
+    /// After a power loss, the row of the file replaced would pass for that of the one renamed.
+    #[tokio::test]
+    async fn the_row_of_a_replaced_file_is_gone_from_the_disk_first() {
+        let s = State::new(&["a", "b"]).await;
+        let conn = s.db.connection();
+        note_writes(conn, "pending_operation").await;
+        let keeper = s.id("a").await;
+        merge_into(conn, s.mapping_id, keeper, "b", 1)
+            .await
+            .unwrap();
+        assert_eq!(writes(conn).await, [("pending_operation".to_owned(), true)]);
     }
 
     #[tokio::test]
