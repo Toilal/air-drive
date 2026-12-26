@@ -29,8 +29,9 @@ Everything is coordinated behind a single
 `tokio_util::sync::CancellationToken`. `SIGTERM` / `SIGINT` flip the token, the
 loops drain whatever is in flight, and `daemon::run` returns cleanly. The drain
 is bounded: tasks still running 20 s after cancellation are aborted (an aborted
-in-flight transfer stays `pending` and re-runs next start), so shutdown always
-completes inside systemd's stop timeout.
+in-flight transfer stays `pending` and re-runs next start), and a call that cannot
+be interrupted, such as a disk that does not answer, is left 5 s later, so shutdown
+always completes inside systemd's stop timeout.
 
 ## Module layout (`src/`)
 
@@ -38,19 +39,19 @@ completes inside systemd's stop timeout.
 | ------------- | ----------------------------------------------------------------------------------------------- |
 | `cli/`        | Argument parsing (`clap`) and one handler per subcommand. Resolves paths + config, then dispatches. |
 | `config/`     | `config.toml` schema (`mod.rs`), XDG path resolution (`paths.rs`), comment-preserving auto-migration (`migrate.rs`). |
-| `daemon/`     | Orchestration: the event loop (`mod.rs`), the op dispatcher (`runtime.rs`), the renames on disk that keep what is at the destination (`moves.rs`), single-instance lock (`lock.rs`), the control socket (`pause.rs`: pause/resume + `status-path` per-file status + `subscribe` live-activity stream), per-file status derivation for the shell overlay (`file_status.rs`), in-flight op tracking (`in_flight.rs`). |
+| `daemon/`     | Orchestration: the event loop (`mod.rs`), the op dispatcher (`runtime.rs`), the search for the changes whose events were lost (`rescan.rs`), the renames on disk that keep what is at the destination (`moves.rs`), single-instance lock (`lock.rs`), the control socket (`pause.rs`: pause/resume + `status-path` per-file status + `subscribe` live-activity stream), per-file status derivation for the shell overlay (`file_status.rs`), in-flight op tracking (`in_flight.rs`). |
 | `drive/`      | Google Drive REST client: OAuth (`auth.rs`, plus the daemon's refresh-only provider in `refresh.rs`), HTTP plumbing (`http.rs`), `changes.list` polling (`changes.rs`), metadata helpers (`metadata.rs`), the id of the synced folder (`root.rs`). |
 | `engine/`     | The `SyncEngine` trait (`mod.rs`) and its implementations: `RcloneEngine` (`rclone.rs`), an HTTP-based engine (`http.rs`), rclone binary resolution (`rclone_path.rs`), verified auto-download (`rclone_download.rs`), staging dirs (`staging.rs`). |
-| `reconcile/`  | Turns events into operations: the one-shot initial pass (`mod.rs`) with its downloads (`downloads.rs`) and its uploads (`first_uploads.rs`), continuous `apply_local`/`apply_batch` (`continuous.rs`), conflict handling (`conflict.rs`), links in the place of items of Drive (`links.rs`), content fingerprinting (`fingerprint.rs`), native-doc shortcut files (`shortcut.rs`). |
+| `reconcile/`  | Turns events into operations: the one-shot initial pass (`mod.rs`) with its downloads (`downloads.rs`) and its uploads (`first_uploads.rs`), continuous `apply_local`/`apply_batch` (`continuous.rs`), conflict handling (`conflict.rs`), links in the place of items of Drive (`links.rs`), the changes whose events were lost (`missed.rs`), content fingerprinting (`fingerprint.rs`), native-doc shortcut files (`shortcut.rs`). |
 | `state/`      | SQLite persistence: schema + migrations (`schema.rs`), and typed accessors per table (`accounts.rs`, `mapping.rs`, `items.rs`, `ops.rs`, `cursor.rs`, `conflicts.rs`, `meta.rs`), what a local rename does to the rows (`renames.rs`), and what one made on Drive does to the item at its new path (`clashes.rs`). |
 | `trash.rs`    | Moves an item to the desktop trash (freedesktop.org Trash specification), and recognises a trash that sits inside the synced folder. |
 | `watch/`      | Local filesystem watcher (`notify`) and debouncer (`debounce.rs`).                              |
 | `observability.rs` | Logging / tracing setup.                                                                    |
 | `error.rs`    | The crate-wide `Error` / `Result` types (`thiserror`).                                           |
 
-## The four concurrent loops
+## The five concurrent loops
 
-`daemon::run` (`src/daemon/mod.rs`) wires up four cooperating tasks:
+`daemon::run` (`src/daemon/mod.rs`) wires up five cooperating tasks:
 
 1. **Watcher** (`watch`) — receives `notify` events, debounces them, and emits
    `WatchEvent`s.
@@ -69,6 +70,10 @@ completes inside systemd's stop timeout.
    its `last_error` set, in the `failed` section of `air-drive status`, until the next
    start. An unreachable Drive counts no attempt, see
    [failure handling](sync-model.md#failure-handling-and-back-off).
+5. **Rescan** (`daemon::rescan`) — idle until the kernel drops file events. It then watches the
+   synced folder anew, compares it with `sync_item`, and sends the missing events to the
+   debouncer, behind the others. It takes the gate below for each of them, not while it reads the
+   files. See [lost events](sync-model.md#lost-events).
 
 The reconciler signals the dispatcher on a wake channel whenever it enqueues an
 op, so the dispatcher reacts immediately instead of waiting out its poll

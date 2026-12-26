@@ -31,6 +31,47 @@ use crate::state::renames;
 use crate::state::unix_now;
 use crate::watch::{LocalKind, WatchEvent, classify_local};
 
+/// Have the deletion of what was at `rel`, `item`, follow on Drive. Returns whether its row is
+/// dropped at once, as Drive never had it.
+async fn delete_item(
+    db: &Db,
+    mapping_id: MappingId,
+    rel: &str,
+    item: Option<SyncItem>,
+) -> Result<bool> {
+    // Conflict cleanup: if the deleted path is one side of an open
+    // conflict_record, the user just resolved it — drop the row.
+    conflict::cleanup_on_local_delete(db, rel).await?;
+    if let Some(item) = item {
+        if item.trashed_at.is_some() {
+            // The row is a tombstone: this Deleted event is the echo of our
+            // own local removal after a remote trash. Keep the tombstone
+            // (it anchors a future restore) and do NOT propagate a delete
+            // back to Drive — that would be a feedback loop (#8).
+            return Ok(false);
+        }
+        if ops::is_local_delete_pending(db.connection(), mapping_id, rel).await? {
+            // Echo of a removal still being carried out, of this item or of
+            // a folder above it: its rows are not settled yet.
+            return Ok(false);
+        }
+        if item.is_import_pending()
+            || ops::is_queued(db.connection(), item.id, Operation::WriteShortcut).await?
+        {
+            // What was removed is something else, which was at this path before.
+            return Ok(false);
+        }
+        let conn = db.connection();
+        if item.remote_id.is_some() || ops::creation_of(conn, item.id).await?.is_some() {
+            ops::enqueue(conn, item.id, Operation::DeleteRemote, None, unix_now()).await?;
+        } else {
+            renames::drop_never_sent(db.connection(), item.id, unix_now()).await?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Convert a `WatchEvent` into `pending_operation` rows. `symlinks` decides how
 /// symlinks encountered while rescanning a new directory are treated.
 pub async fn apply_local(
@@ -93,53 +134,35 @@ pub async fn apply_local(
                 ))
                 .await;
             }
-            // Conflict cleanup: if the deleted path is one side of an open
-            // conflict_record, the user just resolved it — drop the row.
-            conflict::cleanup_on_local_delete(db, &rel).await?;
-            if let Some(item) = item {
-                if item.trashed_at.is_some() {
-                    // The row is a tombstone: this Deleted event is the echo of our
-                    // own local removal after a remote trash. Keep the tombstone
-                    // (it anchors a future restore) and do NOT propagate a delete
-                    // back to Drive — that would be a feedback loop (#8).
-                    return Ok(());
-                }
-                if ops::is_local_delete_pending(db.connection(), mapping_id, &rel).await? {
-                    // Echo of a removal still being carried out, of this item or of
-                    // a folder above it: its rows are not settled yet.
-                    return Ok(());
-                }
-                if item.is_import_pending()
-                    || ops::is_queued(db.connection(), item.id, Operation::WriteShortcut).await?
-                {
-                    // What was removed is something else, which was at this path before.
-                    return Ok(());
-                }
-                let conn = db.connection();
-                if item.remote_id.is_some() || ops::creation_of(conn, item.id).await?.is_some() {
-                    ops::enqueue(conn, item.id, Operation::DeleteRemote, None, unix_now()).await?;
-                } else {
-                    renames::drop_never_sent(db.connection(), item.id, unix_now()).await?;
-                }
+            let is_dropped = delete_item(db, mapping_id, &rel, item).await?;
+            // A folder where it was a file, or the reverse.
+            if is_dropped && std::fs::symlink_metadata(&p).is_ok() {
+                let created = WatchEvent::Created(p);
+                let applied = apply_local(created, db, mapping_id, local_root, symlinks);
+                return Box::pin(applied).await;
             }
         }
 
         WatchEvent::DeletedIfDir(p) => {
             let rel = strip_root(&p, local_root)?;
             let item = items::get_by_relative_path(db.connection(), mapping_id, &rel).await?;
-            let event = if classify_local(&p, local_root, symlinks) == Some(LocalKind::Dir) {
+            if classify_local(&p, local_root, symlinks) == Some(LocalKind::Dir) {
                 // A new folder, whose own event the debouncer may have merged into
                 // this one.
-                Some(WatchEvent::Modified(p))
-            } else if item.is_some_and(|i| i.kind == ItemKind::Dir) {
-                Some(WatchEvent::Deleted(p))
-            } else {
-                None
-            };
-            if let Some(event) = event {
-                return Box::pin(apply_local(event, db, mapping_id, local_root, symlinks)).await;
+                let modified = WatchEvent::Modified(p);
+                let applied = apply_local(modified, db, mapping_id, local_root, symlinks);
+                return Box::pin(applied).await;
+            }
+            // A file that took its place has an ignored name, and is not sent.
+            if item.as_ref().is_some_and(|i| i.kind == ItemKind::Dir)
+                && !links::is_below(local_root, &rel, symlinks)
+            {
+                delete_item(db, mapping_id, &rel, item).await?;
             }
         }
+
+        // These are for the daemon, which looks for what changed ([`crate::reconcile::missed`]).
+        WatchEvent::Lost(_) | WatchEvent::Checkpoint(_) => {}
 
         WatchEvent::Renamed { from, to } => {
             let from_rel = strip_root(&from, local_root)?;

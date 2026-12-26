@@ -19,6 +19,7 @@ mod downloads;
 pub mod fingerprint;
 mod first_uploads;
 pub mod links;
+pub mod missed;
 pub mod shortcut;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -364,7 +365,7 @@ pub async fn initial(
 }
 
 /// The device and the inode of a folder.
-fn identity_of(folder: &Path) -> Result<(u64, u64)> {
+pub(crate) fn identity_of(folder: &Path) -> Result<(u64, u64)> {
     let meta = std::fs::metadata(folder)?;
     Ok((meta.dev(), meta.ino()))
 }
@@ -496,7 +497,7 @@ pub async fn compare_renamed(
         }
         tops.insert(rel);
     }
-    let entries = found.sorted().entries;
+    let entries = found.readable()?.sorted().entries;
     compare(
         &entries,
         Some(&tops),
@@ -771,6 +772,8 @@ struct Listing {
     entries: Vec<LocalEntry>,
     /// The folders, among the entries, that were gone before their content was read.
     unlisted: Vec<String>,
+    /// The folders, among the entries, that could not be read, with why.
+    unreadable: Vec<(String, std::io::Error)>,
 }
 
 impl Listing {
@@ -778,6 +781,17 @@ impl Listing {
         self.entries
             .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
         self
+    }
+
+    /// An error when a folder could not be read: what it holds would be taken for deleted.
+    fn readable(self) -> Result<Self> {
+        match self.unreadable.into_iter().next() {
+            None => Ok(Self {
+                unreadable: Vec::new(),
+                ..self
+            }),
+            Some((_, e)) => Err(e.into()),
+        }
     }
 
     /// The entries, or an error when a folder could not be listed.
@@ -795,6 +809,11 @@ impl Listing {
 /// the root itself, any `.air-drive-partial/` staging artefacts and a desktop trash). `policy`
 /// decides how symlinks are treated ([`classify_local`]).
 fn walk_local(root: &Path, policy: SymlinkPolicy) -> Result<Listing> {
+    walk_what_is_readable(root, policy)?.readable()
+}
+
+/// [`walk_local`], for the caller to do without the folders that cannot be read.
+fn walk_what_is_readable(root: &Path, policy: SymlinkPolicy) -> Result<Listing> {
     let mut found = Listing::default();
     let mut visited = HashSet::new();
     for child in std::fs::read_dir(root)? {
@@ -858,11 +877,14 @@ fn collect_folder(
     match std::fs::read_dir(root.join(&relative_path)) {
         Ok(children) => {
             for child in children {
-                collect_entry(root, &child?.path(), policy, visited, found)?;
+                match child {
+                    Ok(child) => collect_entry(root, &child.path(), policy, visited, found)?,
+                    Err(e) => found.unreadable.push((relative_path.clone(), e)),
+                }
             }
         }
         Err(e) if is_gone(e.kind()) => found.unlisted.push(relative_path),
-        Err(e) => return Err(e.into()),
+        Err(e) => found.unreadable.push((relative_path, e)),
     }
     Ok(())
 }
