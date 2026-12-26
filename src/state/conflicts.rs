@@ -7,6 +7,7 @@ use tokio_rusqlite::Connection;
 use crate::error::Result;
 use crate::state::items::ItemId;
 use crate::state::mapping::MappingId;
+use crate::state::synced;
 
 /// Strongly-typed primary key for a [`ConflictRecord`] row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +28,7 @@ pub struct ConflictRecord {
     pub detected_at: i64,
 }
 
-/// Open a new conflict record.
+/// Open a new conflict record, synced to the disk for the file to be renamed next.
 pub async fn insert(
     conn: &Connection,
     sync_item_id: ItemId,
@@ -38,13 +39,15 @@ pub async fn insert(
     let original = original_relative_path.to_owned();
     let conflict = conflict_relative_path.to_owned();
     conn.call(move |c| {
-        c.execute(
-            "INSERT INTO conflict_record
-                (sync_item_id, original_relative_path, conflict_relative_path, detected_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![sync_item_id.0, original, conflict, detected_at],
-        )?;
-        Ok(ConflictId(c.last_insert_rowid()))
+        synced(c, |c| {
+            c.execute(
+                "INSERT INTO conflict_record
+                    (sync_item_id, original_relative_path, conflict_relative_path, detected_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![sync_item_id.0, original, conflict, detected_at],
+            )?;
+            Ok(ConflictId(c.last_insert_rowid()))
+        })
     })
     .await
     .map_err(Into::into)
@@ -78,7 +81,7 @@ pub async fn list_unresolved(conn: &Connection) -> Result<Vec<ConflictRecord>> {
 }
 
 /// Note that the local file at `original` is about to be renamed to `copy`, for a conflict
-/// recorded once it is.
+/// recorded once it is. It is synced to the disk.
 pub async fn note_rename(
     conn: &Connection,
     mapping_id: MappingId,
@@ -87,13 +90,15 @@ pub async fn note_rename(
 ) -> Result<()> {
     let (original, copy) = (original.to_owned(), copy.to_owned());
     conn.call(move |c| {
-        c.execute(
-            "INSERT OR REPLACE INTO conflict_rename
-                (mapping_id, original_relative_path, conflict_relative_path)
-             VALUES (?1, ?2, ?3)",
-            params![mapping_id.0, original, copy],
-        )?;
-        Ok(())
+        synced(c, |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO conflict_rename
+                    (mapping_id, original_relative_path, conflict_relative_path)
+                 VALUES (?1, ?2, ?3)",
+                params![mapping_id.0, original, copy],
+            )?;
+            Ok(())
+        })
     })
     .await
     .map_err(Into::into)

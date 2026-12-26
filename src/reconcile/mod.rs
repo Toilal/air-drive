@@ -1644,7 +1644,9 @@ mod tests {
             id: "new".to_owned(),
             path: "a.txt".to_owned(),
         };
-        ops::record_creation(conn, op, &creation).await.unwrap();
+        ops::record_creation(conn, op, &creation, "md5")
+            .await
+            .unwrap();
         assert_eq!(missing().await, ["a.txt"]);
     }
 

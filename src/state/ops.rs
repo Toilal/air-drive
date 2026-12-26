@@ -9,6 +9,7 @@ use tokio_rusqlite::Connection;
 use crate::error::Result;
 use crate::state::items::{ItemId, SyncItem};
 use crate::state::mapping::MappingId;
+use crate::state::synced;
 
 /// How many times an operation may fail for a reason of its own before it is given up. One
 /// that reached this is no longer tried until the next start ([`retry_given_up`]).
@@ -153,6 +154,14 @@ pub struct UploadPayload {
     /// The Drive file it creates, when the item has none (see [`record_creation`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creates: Option<Creation>,
+}
+
+impl UploadPayload {
+    fn add_sent(&mut self, md5: String) {
+        if !self.sent.contains(&md5) {
+            self.sent.push(md5);
+        }
+    }
 }
 
 /// Payload for `RenameRemote`. Without one, the Drive item is moved to where its row is when
@@ -431,50 +440,54 @@ pub async fn drop_older(conn: &Connection, op: &PendingOperation) -> Result<()> 
 /// Record in an `Upload` the md5 of what it is about to send (see [`UploadPayload`]).
 pub async fn record_sending(conn: &Connection, op: OpId, md5: &str) -> Result<()> {
     let md5 = md5.to_owned();
-    edit_upload(conn, op, move |payload| {
-        if !payload.sent.contains(&md5) {
-            payload.sent.push(md5);
-        }
-    })
-    .await
+    conn.call(move |c| Ok(edit_upload(c, op, |payload| payload.add_sent(md5))))
+        .await?
 }
 
 /// Keep in an `Upload` the Drive file it is about to create: whatever happens to the answer,
-/// that file is known by its id ([`creation_of`], [`created_by`]).
-pub async fn record_creation(conn: &Connection, op: OpId, creation: &Creation) -> Result<()> {
-    let creation = creation.clone();
-    edit_upload(conn, op, move |payload| payload.creates = Some(creation)).await
-}
-
-async fn edit_upload(
+/// that file is known by its id ([`creation_of`], [`created_by`]). `md5` is that of what it is
+/// about to send, as in [`record_sending`]. Both are synced to the disk.
+pub async fn record_creation(
     conn: &Connection,
     op: OpId,
-    edit: impl FnOnce(&mut UploadPayload) + Send + 'static,
+    creation: &Creation,
+    md5: &str,
 ) -> Result<()> {
+    let (creation, md5) = (creation.clone(), md5.to_owned());
     conn.call(move |c| {
-        let stored: Option<Option<String>> = c
-            .query_row(
-                "SELECT payload FROM pending_operation WHERE id = ?1",
-                [op.0],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let mut payload = match stored {
-            None => return Ok(Ok(())),
-            Some(None) => UploadPayload::default(),
-            Some(stored) => match decode_payload(&stored) {
-                Ok(payload) => payload,
-                Err(e) => return Ok(Err(e)),
-            },
-        };
-        edit(&mut payload);
-        c.execute(
-            "UPDATE pending_operation SET payload = ?1 WHERE id = ?2",
-            params![encode_payload(&payload), op.0],
-        )?;
-        Ok(Ok(()))
+        synced(c, |c| {
+            Ok(edit_upload(c, op, |payload| {
+                payload.creates = Some(creation);
+                payload.add_sent(md5);
+            }))
+        })
     })
     .await?
+}
+
+fn edit_upload(
+    c: &rusqlite::Connection,
+    op: OpId,
+    edit: impl FnOnce(&mut UploadPayload),
+) -> Result<()> {
+    let stored: Option<Option<String>> = c
+        .query_row(
+            "SELECT payload FROM pending_operation WHERE id = ?1",
+            [op.0],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut payload = match stored {
+        None => return Ok(()),
+        Some(None) => UploadPayload::default(),
+        Some(stored) => decode_payload(&stored)?,
+    };
+    edit(&mut payload);
+    c.execute(
+        "UPDATE pending_operation SET payload = ?1 WHERE id = ?2",
+        params![encode_payload(&payload), op.0],
+    )?;
+    Ok(())
 }
 
 /// The Drive file that may have been created for an item which is not linked to it.
@@ -1034,7 +1047,7 @@ mod tests {
     use super::*;
     use crate::state::Db;
     use crate::state::items::{ItemKind, ItemState, NewSyncItem};
-    use crate::state::tests::open_temp;
+    use crate::state::tests::{note_writes, open_temp, writes};
     use crate::state::{accounts, items, mapping};
 
     async fn open_temp_with_item() -> (tempfile::TempDir, Db, ItemId) {
@@ -1280,8 +1293,12 @@ mod tests {
             id: "new".to_owned(),
             path: "a.txt".to_owned(),
         };
-        record_creation(conn, first, &creation).await.unwrap();
+        note_writes(conn, "pending_operation").await;
+        record_creation(conn, first, &creation, "v1").await.unwrap();
+        let write = |is_synced| ("pending_operation".to_owned(), is_synced);
+        assert_eq!(writes(conn).await, [write(true)]);
         record_sending(conn, first, "v1").await.unwrap();
+        assert_eq!(writes(conn).await, [write(false)]);
         assert_eq!(
             creation_of(conn, item).await.unwrap().as_ref(),
             Some(&creation)

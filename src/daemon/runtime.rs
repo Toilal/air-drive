@@ -933,8 +933,7 @@ impl NewFile<'_> {
         };
         let path = path.clone();
         let creation = Creation { id, path };
-        ops::record_creation(conn, op.id, &creation).await?;
-        ops::record_sending(conn, op.id, self.md5).await?;
+        ops::record_creation(conn, op.id, &creation, self.md5).await?;
         self.while_marked(&creation.id, self.create(&creation))
             .await
     }
@@ -2213,6 +2212,32 @@ mod tests {
             items::detach_remote(conn, row.id).await.unwrap();
         }
         d.run_until(async || d.queued().await.is_empty()).await;
+    }
+
+    #[tokio::test]
+    async fn a_file_is_only_created_on_drive_once_its_id_is_kept() {
+        let d = Dispatch::new(200, |_| Ok(())).await;
+        d.push("a.txt", Operation::Upload).await;
+        d.hold_retries().await;
+        let conn = d.q.db.connection();
+        let [op] = d.queued().await.try_into().unwrap();
+        items::detach_remote(conn, op.sync_item_id).await.unwrap();
+        let stop = "CREATE TRIGGER stop BEFORE UPDATE OF payload ON pending_operation
+                    BEGIN SELECT RAISE(ABORT, 'stopped'); END";
+        conn.call(move |c| Ok(c.execute_batch(stop)?))
+            .await
+            .unwrap();
+        d.run_until(async || d.nothing_is_due().await).await;
+        assert_eq!(d.engine.calls(), 0);
+        let [op] = d.queued().await.try_into().unwrap();
+        assert!(op.last_error.unwrap().contains("stopped"));
+
+        conn.call(|c| Ok(c.execute_batch("DROP TRIGGER stop")?))
+            .await
+            .unwrap();
+        d.set("next_attempt_at", 1).await;
+        d.run_until(async || d.queued().await.is_empty()).await;
+        assert_eq!(d.engine.calls(), 1);
     }
 
     #[tokio::test]

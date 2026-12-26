@@ -4,8 +4,9 @@
 //!
 //! - [`Db`] wraps a `tokio_rusqlite::Connection` (async wrapper around `rusqlite` with a
 //!   dedicated thread). At open time, the DB is configured with `WAL` + `synchronous =
-//!   NORMAL` + `foreign_keys = ON`, the `schema_version` bootstrap runs, and forward-only
-//!   migrations are applied.
+//!   NORMAL` + `fullfsync = ON` + `foreign_keys = ON`, the `schema_version` bootstrap runs,
+//!   and forward-only migrations are applied. A few writes are synced to the disk by
+//!   themselves (see [`synced`]).
 //! - One submodule per logical table — [`accounts`], [`mapping`], [`items`], [`ops`],
 //!   [`conflicts`], [`cursor`]. Each exposes typed CRUD helpers as `async fn`.
 //!
@@ -39,7 +40,8 @@ pub struct Db {
 impl Db {
     /// Open the state DB at `path`, applying pragmas and any pending migrations.
     ///
-    /// Pragmas: `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`.
+    /// Pragmas: `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, and
+    /// `fullfsync = ON`, without which macOS leaves in the cache of the drive what is synced.
     ///
     /// On Unix the resulting file is `chmod`ed to `0600` after creation.
     ///
@@ -50,6 +52,7 @@ impl Db {
         conn.call(|c| {
             c.pragma_update(None, "journal_mode", "WAL")?;
             c.pragma_update(None, "synchronous", "NORMAL")?;
+            c.pragma_update(None, "fullfsync", "ON")?;
             c.pragma_update(None, "foreign_keys", "ON")?;
             c.execute_batch(schema::BOOTSTRAP)?;
             Ok(())
@@ -115,6 +118,23 @@ impl Db {
     }
 }
 
+/// Run a `write` that has to survive a power loss before what comes next is done. Once it is
+/// committed, it is on the disk, with all that was committed before it. Any other write only
+/// survives the end of the process until the next checkpoint.
+///
+/// It is not to be called within a transaction, where SQLite refuses to change this setting.
+fn synced<T>(
+    c: &mut rusqlite::Connection,
+    write: impl FnOnce(&mut rusqlite::Connection) -> tokio_rusqlite::Result<T>,
+) -> tokio_rusqlite::Result<T> {
+    c.pragma_update(None, "synchronous", "FULL")?;
+    let written = write(c);
+    if let Err(e) = c.pragma_update(None, "synchronous", "NORMAL") {
+        tracing::warn!(error = %e, "the state is still synced at each write");
+    }
+    written
+}
+
 /// Current Unix epoch in seconds. Centralised so tests can stub it out later if needed.
 pub fn unix_now() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -140,7 +160,7 @@ fn chmod_owner_only(_path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) async fn open_temp() -> (tempfile::TempDir, Db) {
@@ -215,6 +235,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fk, 1);
+
+        let full: i64 = db
+            .connection()
+            .call(|c| Ok(c.query_row("PRAGMA fullfsync", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(full, 1);
+    }
+
+    /// Have the writes of rows of `table` noted, for [`writes`] to tell them.
+    pub(crate) async fn note_writes(conn: &Connection, table: &'static str) {
+        let sql = ["INSERT", "UPDATE"].map(|event| {
+            format!(
+                "CREATE TEMP TRIGGER {table}_{event} AFTER {event} ON main.{table} BEGIN
+                     INSERT INTO noted_write
+                     SELECT '{table}', synchronous = 2 FROM pragma_synchronous;
+                 END;"
+            )
+        });
+        let sql = format!(
+            "CREATE TEMP TABLE IF NOT EXISTS noted_write (name TEXT, is_synced INTEGER); {}",
+            sql.concat()
+        );
+        conn.call(move |c| Ok(c.execute_batch(&sql)?))
+            .await
+            .unwrap();
+    }
+
+    /// The table of each write noted since the last call, and whether it was synced.
+    pub(crate) async fn writes(conn: &Connection) -> Vec<(String, bool)> {
+        conn.call(|c| {
+            let mut stmt = c.prepare("DELETE FROM temp.noted_write RETURNING name, is_synced")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_synced_write_is_synced_whether_it_succeeds_or_not() {
+        let (_tmp, db) = open_temp().await;
+        let conn = db.connection();
+        note_writes(conn, "account").await;
+        let add = |id: i64| {
+            move |c: &mut rusqlite::Connection| {
+                let tx = c.transaction()?;
+                tx.execute(
+                    "INSERT INTO account (id, email, created_at, linked_at) VALUES (?1, 'a@b.c', 1, 1)",
+                    [id],
+                )?;
+                tx.commit()?;
+                Ok(())
+            }
+        };
+        let account = |is_synced| [("account".to_owned(), is_synced)];
+
+        conn.call(add(1)).await.unwrap();
+        assert_eq!(writes(conn).await, account(false));
+        conn.call(move |c| synced(c, add(2))).await.unwrap();
+        assert_eq!(writes(conn).await, account(true));
+        conn.call(add(3)).await.unwrap();
+        assert_eq!(writes(conn).await, account(false));
+        conn.call(move |c| synced(c, add(1))).await.unwrap_err();
+        conn.call(add(4)).await.unwrap();
+        assert_eq!(writes(conn).await, account(false));
     }
 
     #[cfg(unix)]
