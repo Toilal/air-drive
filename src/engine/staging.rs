@@ -12,8 +12,11 @@
 //! On daemon startup, [`cleanup_orphans`] sweeps the single files that a previous crash left.
 //! What a first sync received stays, for the next one to use.
 
+use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+use tokio::task::JoinSet;
 
 use crate::error::{Error, Result};
 use crate::reconcile::fingerprint;
@@ -106,12 +109,44 @@ pub async fn sync_in_place(path: &Path, local_root: &Path) -> bool {
     is_there
 }
 
+/// How many files are synced at the same time: the filesystem writes them together.
+const SYNCED_AT_A_TIME: usize = 32;
+
+/// [`sync_in_place`] for many files, each folder being synced once.
+pub async fn sync_all_in_place(paths: Vec<PathBuf>, local_root: &Path) -> Result<()> {
+    let folders: BTreeSet<PathBuf> = paths
+        .iter()
+        .flat_map(|path| folders_above(path, local_root))
+        .map(Path::to_owned)
+        .collect();
+    let mut under_way = JoinSet::new();
+    for path in paths {
+        if under_way.len() == SYNCED_AT_A_TIME {
+            under_way
+                .join_next()
+                .await
+                .transpose()
+                .map_err(std::io::Error::from)?;
+        }
+        under_way.spawn(async move { sync_or_log(&path).await });
+    }
+    while let Some(synced) = under_way.join_next().await {
+        synced.map_err(std::io::Error::from)?;
+    }
+    for folder in folders {
+        sync_or_log(&folder).await;
+    }
+    Ok(())
+}
+
+fn folders_above<'a>(path: &'a Path, local_root: &'a Path) -> impl Iterator<Item = &'a Path> {
+    let above = path.ancestors().skip(1);
+    above.take_while(move |folder| folder.starts_with(local_root))
+}
+
 /// Sync to the disk the folders that `path` is in, up to `local_root`.
 pub async fn sync_folders_above(path: &Path, local_root: &Path) {
-    for folder in path.ancestors().skip(1) {
-        if !folder.starts_with(local_root) {
-            break;
-        }
+    for folder in folders_above(path, local_root) {
         sync_or_log(folder).await;
     }
 }

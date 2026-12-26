@@ -271,6 +271,7 @@ pub async fn initial(
     // anything. A new version from Drive of a file that an interrupted pass had synced is
     // downloaded, anything else is a local change, queued once the transfer is over.
     let mut unsettled: Vec<&str> = Vec::new();
+    let mut identical = Vec::new();
     for local in &local_files {
         let path = local.relative_path.as_str();
         let Some(on_drive) = remote_by_path.get(path) else {
@@ -286,8 +287,7 @@ pub async fn initial(
         let is_same = |r: &&&RemoteEntry| r.md5.as_deref() == Some(md5.as_str()) && r.size == size;
         if let Some(same) = on_drive.iter().find(is_same) {
             let id = Some(same.id.clone());
-            staging::sync_in_place(&local_root.join(path), local_root).await;
-            record_synced_item(db, mapping_id, path, id, size, md5).await?;
+            identical.push((path, id, size, md5));
             continue;
         }
         let row = items::get_by_relative_path(db.connection(), mapping_id, path).await?;
@@ -308,6 +308,12 @@ pub async fn initial(
         } else {
             unsettled.push(path);
         }
+    }
+
+    let paths = identical.iter().map(|(path, ..)| local_root.join(path));
+    staging::sync_all_in_place(paths.collect(), local_root).await?;
+    for (path, id, size, md5) in identical {
+        record_synced_item(db, mapping_id, path, id, size, md5).await?;
     }
 
     // 3. Download, by batches of one transfer each. The list already encodes every policy
@@ -1338,8 +1344,11 @@ mod tests {
             .unwrap();
         let root = tmp.path().join("root");
         std::fs::create_dir_all(root.join("d")).unwrap();
-        std::fs::write(root.join("d/a.txt"), "same").unwrap();
-        let (size, md5) = fingerprint::compute_local(&root.join("d/a.txt"))
+        let names: Vec<_> = (0..40).map(|i| format!("{i:02}.txt")).collect();
+        for name in &names {
+            std::fs::write(root.join("d").join(name), "same").unwrap();
+        }
+        let (size, md5) = fingerprint::compute_local(&root.join("d/00.txt"))
             .await
             .unwrap();
         let drive = wiremock::MockServer::builder().start().await;
@@ -1350,8 +1359,11 @@ mod tests {
                 serde_json::json!([{ "id": "d", "name": "d",
                     "mimeType": "application/vnd.google-apps.folder" }])
             } else {
-                serde_json::json!([{ "id": "a", "name": "a.txt", "mimeType": "text/plain",
-                    "size": size.to_string(), "md5Checksum": md5 }])
+                let file = |name| {
+                    serde_json::json!({ "id": name, "name": name, "mimeType": "text/plain",
+                        "size": size.to_string(), "md5Checksum": md5 })
+                };
+                names.iter().map(file).collect()
             };
             wiremock::ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({ "startPageToken": "1", "files": files }))
@@ -1377,7 +1389,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("stopped"), "{error}");
-        assert_eq!(staging::tests::synced_in(&root), ["d/a.txt", "d", ""]);
+        let mut synced = staging::tests::synced_in(&root);
+        let folders = synced.split_off(40);
+        synced.sort();
+        let expected: Vec<_> = (0..40).map(|i| format!("d/{i:02}.txt")).collect();
+        assert_eq!(synced, expected);
+        assert_eq!(folders, ["", "d"]);
     }
 
     /// As when the daemon is started several times without network.
