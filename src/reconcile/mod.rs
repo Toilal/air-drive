@@ -656,8 +656,8 @@ async fn deletion_is_to_queue(
 /// queued on neither side. Empty as soon as one of them is found. One below a symlink that is
 /// not followed, which took the place of its folder, is not expected. The local version of a
 /// file in conflict, set aside, stands for it. The rows can still be at their former path when a
-/// rename was queued by an earlier version (see [`resume_local_renames`]): the new one is looked
-/// at too.
+/// rename was queued by an earlier version (see [`resume_local_renames`]), or was interrupted (see
+/// [`ops::record_begun`]): the new one is looked at too.
 ///
 /// The rows of folders and of native Google Docs do not tell, as they stay when those are
 /// deleted while the daemon is stopped.
@@ -678,7 +678,11 @@ pub async fn missing_files(
             .push(conflict.conflict_relative_path);
     }
     let rows = items::list_for_mapping(conn, mapping_id).await?;
-    let renamed = renames::queued_with_a_path(conn, mapping_id).await?;
+    let mut renamed = renames::queued_with_a_path(conn, mapping_id).await?;
+    for (op, payload) in ops::begun_renames(conn, mapping_id).await? {
+        let path = clashes::path_on_disk(conn, payload).await?;
+        renamed.push((op.id, op.sync_item_id, path));
+    }
     let mut missing = Vec::new();
     for (item, on_disk) in rows.iter().zip(possible_paths(&rows, &renamed)) {
         if item.kind != ItemKind::File
@@ -704,8 +708,8 @@ pub async fn missing_files(
     Ok(missing)
 }
 
-/// The paths each row can be at on disk, given the renames that [`resume_local_renames`] has
-/// still to apply: each one or not, in their order.
+/// The paths each row can be at on disk, given the renames that the rows have still to follow:
+/// each one or not, in their order.
 fn possible_paths(rows: &[SyncItem], renamed: &[(ops::OpId, ItemId, String)]) -> Vec<Vec<String>> {
     let mut paths: Vec<_> = rows
         .iter()
@@ -1775,6 +1779,40 @@ mod tests {
                 .unwrap();
             assert_eq!(missing.is_empty(), found, "{}", on_disk.display());
         }
+    }
+
+    #[tokio::test]
+    async fn the_files_of_a_folder_whose_rename_was_interrupted_are_not_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("e")).unwrap();
+        std::fs::write(root.join("e/a.txt"), "v").unwrap();
+        let db = Db::open(&tmp.path().join("state.db")).await.unwrap();
+        let conn = db.connection();
+        let account = accounts::upsert(conn, "a@example.com", 1).await.unwrap();
+        let mapping_id = mapping::upsert(conn, account, "/home/alice", "rid", None, None, 1)
+            .await
+            .unwrap();
+        record_synced_dir(&db, mapping_id, "d", "d").await.unwrap();
+        record_synced_item(&db, mapping_id, "d/a.txt", Some("a".into()), 1, "m".into())
+            .await
+            .unwrap();
+        let folder = items::get_by_relative_path(conn, mapping_id, "d").await;
+        let payload = ops::encode_payload(&ops::RenamePayload {
+            new_relative_path: "e".to_owned(),
+            folder_id: None,
+            begun: false,
+        });
+        let (id, op) = (folder.unwrap().unwrap().id, Operation::RenameLocal);
+        let op = ops::enqueue(conn, id, op, Some(&payload), 1).await.unwrap();
+        let missing = async || {
+            missing_files(&db, mapping_id, &root, &[], SymlinkPolicy::Skip)
+                .await
+                .unwrap()
+        };
+        assert_eq!(missing().await, ["d/a.txt"]);
+        ops::record_begun(conn, op).await.unwrap();
+        assert!(missing().await.is_empty());
     }
 
     #[test]

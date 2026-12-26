@@ -652,6 +652,7 @@ mod tests {
             let payload = ops::encode_payload(&RenamePayload {
                 new_relative_path: to.to_owned(),
                 folder_id: None,
+                begun: false,
             });
             let (conn, id) = (self.db.connection(), self.id(from).await);
             let op = ops::enqueue(conn, id, Operation::RenameLocal, Some(&payload), 1);

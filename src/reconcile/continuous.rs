@@ -971,6 +971,7 @@ async fn enqueue_local_rename(
     let payload = ops::encode_payload(&ops::RenamePayload {
         new_relative_path: path.to_owned(),
         folder_id: folders.last().map(|folder| folder.id.clone()),
+        begun: false,
     });
     ops::enqueue(
         db.connection(),

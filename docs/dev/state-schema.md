@@ -13,7 +13,7 @@ sibling `src/state/*.rs` files.
 The file is in `WAL` mode with `synchronous = NORMAL`: a write survives the end of the process at
 once, but a power loss only from the next checkpoint on. The disk or Drive can then be ahead of the
 state. For most writes, the scan and the changes of Drive are read again at the next start, from what
-the state has. A file can still be taken for another one, as after a rename made on Drive.
+the state has.
 
 A few writes are synced to the disk before the daemon goes on (`state::synced`, which
 sets `synchronous = FULL` for a single write):
@@ -24,6 +24,7 @@ sets `synchronous = FULL` for a single write):
 | the conflict recorded after such a rename, with the rows it changes | the item of Drive is written at the freed path |
 | the `conflict_record` of a file edited on both sides                | the file is renamed                            |
 | `creates` and `sent` in the payload of a queued `upload`            | the file is created on Drive                   |
+| `begun` in the payload of a queued `rename_local`                   | the item is renamed on the disk                |
 
 Syncing takes a few milliseconds, far more than the write itself, so no other write is synced. The
 files that the first synchronization creates on Drive have no id in the state: Drive is listed again

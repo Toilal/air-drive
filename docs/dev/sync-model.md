@@ -852,7 +852,8 @@ below a symlink that is not followed, in the place of its folder. Folders
 and native Google Docs are not either, as the start-up scan keeps their rows when they are
 deleted while the daemon is stopped. The local version of a file in [conflict](#conflicts),
 set aside, stands for that file, and so does what is at the path of a rename queued by a
-version whose rows had not followed (see [Startup catch-up](#startup-catch-up)).
+version whose rows had not followed, or interrupted (see [Startup
+catch-up](#startup-catch-up)).
 
 - In a terminal, the user is asked. On yes, the start goes on and the scan queues the
   deletions.
@@ -877,6 +878,14 @@ their kind, another round of attempts.
 Then `reconcile::resume_local_renames` takes up the [local renames](#local-renames) that
 had not reached Drive. A `rename_remote` with a path in its payload was queued by a version
 whose rows had not followed: they do now, unless the disk tells that the rename was undone.
+
+Then `daemon::runtime::finish_renames` carries out the `rename_local` that were interrupted, by the
+end of the daemon or a power loss. Such an operation is marked as `begun` before it changes the disk,
+which can then have all of the rename, or a part of it for a folder that is
+[merged](#folder-rename-vs-file-move), when the rows have none. The scan would take what is at the new
+path for new files, and have the Drive items trashed. The folders that a rename changes are synced to
+the disk before the rows move (see [What survives a power
+loss](state-schema.md#what-survives-a-power-loss)). One that fails stays queued.
 
 The event paths only see changes that happen *while the daemon runs*. A change
 made while it was stopped, or during the initial reconciliation, is recovered at start, from

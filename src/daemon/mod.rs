@@ -129,6 +129,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     //     changes are recovered separately by the change poller from the
     //     persisted cursor.
     crate::reconcile::resume_local_renames(&ctx.db, ctx.mapping_id, &ctx.local_root).await?;
+    runtime::finish_renames(&ctx.db, ctx.mapping_id, &ctx.local_root, ctx.symlinks).await?;
     match crate::reconcile::startup_local_scan(
         &ctx.db,
         ctx.mapping_id,
@@ -601,6 +602,121 @@ mod tests {
             from: ctx.local_root.join(from),
             to: ctx.local_root.join(to),
         }
+    }
+
+    /// What a power loss, or the end of the daemon, can leave of a rename made on Drive.
+    #[tokio::test]
+    async fn an_interrupted_rename_is_finished_before_the_scan() {
+        let file = ("x.txt", "y.txt");
+        let folder = ("d", "e");
+        for (rename, on_disk, renamed) in [
+            (
+                file,
+                ["x.txt", "d/a.txt", "d/b.txt"],
+                ["d/a.txt", "d/b.txt", "y.txt"],
+            ),
+            (
+                file,
+                ["y.txt", "d/a.txt", "d/b.txt"],
+                ["d/a.txt", "d/b.txt", "y.txt"],
+            ),
+            (
+                folder,
+                ["x.txt", "d/a.txt", "d/b.txt"],
+                ["e/a.txt", "e/b.txt", "x.txt"],
+            ),
+            (
+                folder,
+                ["x.txt", "d/a.txt", "e/b.txt"],
+                ["e/a.txt", "e/b.txt", "x.txt"],
+            ),
+            (
+                folder,
+                ["x.txt", "e/a.txt", "e/b.txt"],
+                ["e/a.txt", "e/b.txt", "x.txt"],
+            ),
+        ] {
+            for is_superseded in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let ctx = context(tmp.path()).await;
+                let (conn, root) = (ctx.db.connection(), &ctx.local_root);
+                insert_synced(&ctx, "d", ItemKind::Dir).await;
+                for path in ["d/a.txt", "d/b.txt", "x.txt"] {
+                    insert_synced(&ctx, path, ItemKind::File).await;
+                }
+                for path in on_disk {
+                    std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                    std::fs::write(root.join(path), "v0").unwrap();
+                }
+                let (_, md5) = crate::reconcile::fingerprint::compute_local(&root.join(on_disk[0]))
+                    .await
+                    .unwrap();
+                conn.call(move |c| Ok(c.execute("UPDATE sync_item SET md5 = ?1", [md5])?))
+                    .await
+                    .unwrap();
+                let begun = queue_rename(&ctx, rename.0, rename.1).await;
+                crate::state::ops::record_begun(conn, begun).await.unwrap();
+                if is_superseded {
+                    queue_rename(&ctx, rename.0, "later").await;
+                }
+
+                runtime::finish_renames(&ctx.db, ctx.mapping_id, root, ctx.symlinks)
+                    .await
+                    .unwrap();
+                let left = if is_superseded {
+                    vec![(rename.1.to_owned(), Operation::RenameLocal)]
+                } else {
+                    vec![]
+                };
+                assert_eq!(queued(&ctx).await, left);
+                let scan = crate::reconcile::startup_local_scan;
+                scan(&ctx.db, ctx.mapping_id, root, &[], ctx.symlinks)
+                    .await
+                    .unwrap();
+                assert_eq!(queued(&ctx).await, left, "{on_disk:?}");
+                let rows = items::list_for_mapping(conn, ctx.mapping_id).await.unwrap();
+                let mut files: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row.kind == ItemKind::File)
+                    .map(|row| (row.relative_path.as_str(), row.remote_id.as_deref()))
+                    .collect();
+                files.sort();
+                let ids = ["d/a.txt", "d/b.txt", "x.txt"].map(Some);
+                let expected: Vec<_> = renamed.into_iter().zip(ids).collect();
+                assert_eq!(files, expected);
+                assert!(renamed.iter().all(|path| root.join(path).is_file()));
+            }
+        }
+    }
+
+    /// What is at neither path was deleted meanwhile.
+    #[tokio::test]
+    async fn an_interrupted_rename_of_what_was_deleted_since_does_not_stop_the_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path()).await;
+        insert_synced(&ctx, "x.txt", ItemKind::File).await;
+        let op = queue_rename(&ctx, "x.txt", "y.txt").await;
+        crate::state::ops::record_begun(ctx.db.connection(), op)
+            .await
+            .unwrap();
+        runtime::finish_renames(&ctx.db, ctx.mapping_id, &ctx.local_root, ctx.symlinks)
+            .await
+            .unwrap();
+        let left = [("x.txt".to_owned(), Operation::RenameLocal)];
+        assert_eq!(queued(&ctx).await, left);
+    }
+
+    async fn queue_rename(ctx: &DaemonContext, from: &str, to: &str) -> crate::state::ops::OpId {
+        use crate::state::ops;
+        let conn = ctx.db.connection();
+        let item = items::get_by_relative_path(conn, ctx.mapping_id, from).await;
+        let payload = ops::encode_payload(&ops::RenamePayload {
+            new_relative_path: to.to_owned(),
+            folder_id: None,
+            begun: false,
+        });
+        let (id, op) = (item.unwrap().unwrap().id, Operation::RenameLocal);
+        ops::enqueue(conn, id, op, Some(&payload), 1).await.unwrap()
     }
 
     /// The scan sees the folder at neither of its paths, and its event comes late.
