@@ -4,8 +4,9 @@
 //!
 //! - [`Db`] wraps a `tokio_rusqlite::Connection` (async wrapper around `rusqlite` with a
 //!   dedicated thread). At open time, the DB is configured with `WAL` + `synchronous =
-//!   NORMAL` + `foreign_keys = ON`, the `schema_version` bootstrap runs, and forward-only
-//!   migrations are applied. A few writes are synced to the disk by themselves (see [`synced`]).
+//!   NORMAL` + `fullfsync = ON` + `foreign_keys = ON`, the `schema_version` bootstrap runs,
+//!   and forward-only migrations are applied. A few writes are synced to the disk by
+//!   themselves (see [`synced`]).
 //! - One submodule per logical table — [`accounts`], [`mapping`], [`items`], [`ops`],
 //!   [`conflicts`], [`cursor`]. Each exposes typed CRUD helpers as `async fn`.
 //!
