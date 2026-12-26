@@ -249,12 +249,12 @@ async fn create(
     }
     let local = local_root.join(path);
     let (_, md5) = fingerprint::compute_local(&local).await?;
-    staging::sync_in_place(&local, local_root).await;
+    let in_place = staging::sync_in_place(&local, local_root).await;
     *sent = Some(md5.clone());
     let created = engine.upload(&local, parent_id, name, id).await?;
     if created.md5.as_ref().is_some_and(|stored| *stored != md5) {
         // It was edited meanwhile.
-        staging::sync_in_place(&local, local_root).await;
+        in_place.sync_edits().await;
     }
     Ok(Some(created))
 }
@@ -482,7 +482,8 @@ mod tests {
         // Drive got an edit made after the file was hashed.
         let f = Fixture::new(200, |_| Ok(Some("edited"))).await;
         f.run(&["d/a.txt"]).await.unwrap();
-        assert_eq!(synced_in(f.dir.path()), [once, once].concat());
+        let edited = [&once[..], &once, &["d/a.txt and its filesystem"]].concat();
+        assert_eq!(synced_in(f.dir.path()), edited);
     }
 
     #[tokio::test]

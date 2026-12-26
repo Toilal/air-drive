@@ -33,7 +33,7 @@ use crate::drive::changes::RemoteChange;
 use crate::drive::http::DriveHttp;
 use crate::drive::metadata::{self, DriveFileMeta};
 use crate::drive::root::RemoteRoot;
-use crate::engine::staging::{self, FileState, Staged, is_there};
+use crate::engine::staging::{self, FileState, InPlace, Staged, is_there};
 use crate::engine::{Deleted, RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
 use crate::reconcile::{conflict, continuous, fingerprint, links};
@@ -320,11 +320,11 @@ fn uploaded_fingerprint(remote: RemoteFile, (size, md5): (i64, &str)) -> (i64, S
     }
 }
 
-/// Record what Drive stored for `item`. What was `hashed` is on the disk already, but not an
-/// edit sent in its place: it is synced where the file is by now.
+/// Record what Drive stored for `item`, sent from `local`. What was `hashed` is on the disk
+/// already, but not an edit sent in its place.
 async fn record_uploaded(
     db: &Db,
-    local_root: &Path,
+    local: &InPlace,
     item: items::ItemId,
     stored: RemoteFile,
     hashed: (i64, &str),
@@ -332,18 +332,7 @@ async fn record_uploaded(
     let conn = db.connection();
     let (size, md5) = uploaded_fingerprint(stored, hashed);
     if md5 != hashed.1 {
-        for _ in 0..PLACING_TRIES {
-            let Some(row) = items::get_by_id(conn, item).await? else {
-                return Ok(());
-            };
-            let row = once_rename_is_seen(db, local_root, row).await?;
-            let local = local_root.join(&row.relative_path);
-            if staging::sync_in_place(&local, local_root).await
-                || is_missing(db, local_root, &row).await?
-            {
-                break;
-            }
-        }
+        local.sync_edits().await;
     }
     items::update_fingerprint(conn, item, Some(size), Some(&md5), unix_now()).await?;
     items::mark_synced_if_pending(conn, item).await
@@ -574,7 +563,7 @@ async fn execute(
                 }
                 Err(e) => return Err(e),
             };
-            staging::sync_in_place(&local, local_root).await;
+            let in_place = staging::sync_in_place(&local, local_root).await;
 
             // A file at a tombstoned path is a new file: updating the old id would
             // write into Drive's trash.
@@ -627,6 +616,7 @@ async fn execute(
                     size,
                     md5: &md5,
                     sent: &maybe_sent,
+                    in_place: &in_place,
                 };
                 match new.upload(op).await? {
                     FirstUpload::Settled => return ops::settle_uploads(conn, op).await,
@@ -665,7 +655,7 @@ async fn execute(
                 }
                 Updated::Sent(file) | Updated::OtherVersion(file) => file,
             };
-            record_uploaded(db, local_root, item.id, on_drive, (size, &md5)).await?;
+            record_uploaded(db, &in_place, item.id, on_drive, (size, &md5)).await?;
             ops::settle_uploads(conn, op).await?;
         }
 
@@ -928,6 +918,7 @@ struct NewFile<'a> {
     md5: &'a str,
     /// The md5 of what earlier attempts tried to send.
     sent: &'a [String],
+    in_place: &'a InPlace,
 }
 
 /// What the first upload of a file came to.
@@ -1006,7 +997,7 @@ impl NewFile<'_> {
         };
         renames::link_remote(conn, item, &file.id, &creation.path, unix_now()).await?;
         let hashed = (self.size, self.md5);
-        record_uploaded(self.db, self.local_root, item, file, hashed).await?;
+        record_uploaded(self.db, self.in_place, item, file, hashed).await?;
         Ok(FirstUpload::Settled)
     }
 
@@ -1639,7 +1630,7 @@ fn backoff_seconds(attempt: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::staging::tests::{fail_to_sync, synced_in};
+    use crate::engine::staging::tests::{fail_to_sync, synced_in, with_filesystem};
     use crate::state::conflicts;
 
     #[test]
@@ -2885,54 +2876,57 @@ mod tests {
 
     #[tokio::test]
     async fn an_edit_sent_in_place_of_what_was_hashed_is_synced_before_it_is_recorded() {
-        for (stored, at, synced) in [
-            (None, "a.txt", vec![]),
-            (Some("mine"), "a.txt", vec![]),
-            (Some("edit"), "a.txt", vec!["a.txt", ""]),
-            (Some("edit"), "d/b.txt", vec!["d/b.txt", "d", ""]),
+        for (stored, synced) in [
+            (None, vec![]),
+            (Some("mine"), vec![]),
+            (Some("edit"), vec!["a.txt", "", "a.txt and its filesystem"]),
         ] {
             let r = Received::new(None, None).await;
-            let root = r.root.path();
-            std::fs::create_dir(root.join("d")).unwrap();
-            std::fs::write(root.join(at), "edit").unwrap();
+            r.sql(
+                "CREATE TRIGGER stop BEFORE UPDATE ON sync_item
+                 BEGIN SELECT RAISE(ABORT, 'stopped'); END"
+                    .to_owned(),
+            )
+            .await;
             let on_drive = RemoteFile {
                 id: "a".into(),
                 mime: String::new(),
                 size: 4,
                 md5: stored.map(md5_of),
             };
-            let mine = md5_of("mine");
-            let recording = record_uploaded(&r.q.db, root, r.item, on_drive, (4, &mine));
-            let follow = async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                assert!(at == "a.txt" || synced_in(root).is_empty());
-                r.sql(format!("UPDATE sync_item SET relative_path = '{at}'"))
-                    .await;
-            };
-            tokio::join!(recording, follow).0.unwrap();
-            let conn = r.q.db.connection();
-            let row = items::get_by_id(conn, r.item).await.unwrap().unwrap();
-            assert_eq!(row.md5, Some(md5_of(stored.unwrap_or("mine"))));
-            assert_eq!(synced_in(root), synced);
+            let (root, mine) = (r.root.path(), md5_of("mine"));
+            std::fs::write(root.join("a.txt"), "mine").unwrap();
+            let local = staging::sync_in_place(&root.join("a.txt"), root).await;
+            let recorded = record_uploaded(&r.q.db, &local, r.item, on_drive, (4, &mine));
+            recorded.await.unwrap_err();
+            assert_eq!(synced_in(root)[2..], synced);
         }
     }
 
     #[tokio::test]
-    async fn an_upload_is_recorded_when_the_file_is_deleted_meanwhile() {
-        let r = Received::new(None, None).await;
-        let on_drive = RemoteFile {
-            id: "a".into(),
-            mime: String::new(),
-            size: 4,
-            md5: Some(md5_of("edit")),
-        };
-        let mine = md5_of("mine");
-        record_uploaded(&r.q.db, r.root.path(), r.item, on_drive, (4, &mine))
-            .await
-            .unwrap();
-        let conn = r.q.db.connection();
-        let row = items::get_by_id(conn, r.item).await.unwrap().unwrap();
-        assert_eq!(row.md5, Some(md5_of("edit")));
+    async fn an_edit_that_cannot_be_synced_or_is_deleted_is_recorded() {
+        for is_deleted in [false, true] {
+            let r = Received::new(Some("mine"), None).await;
+            let local = r.root.path().join("a.txt");
+            let in_place = staging::sync_in_place(&local, r.root.path()).await;
+            if is_deleted {
+                std::fs::remove_file(&local).unwrap();
+            } else {
+                fail_to_sync(&with_filesystem(&local));
+            }
+            let on_drive = RemoteFile {
+                id: "a".into(),
+                mime: String::new(),
+                size: 4,
+                md5: Some(md5_of("edit")),
+            };
+            let mine = md5_of("mine");
+            record_uploaded(&r.q.db, &in_place, r.item, on_drive, (4, &mine))
+                .await
+                .unwrap();
+            let row = items::get_by_id(r.q.db.connection(), r.item).await;
+            assert_eq!(row.unwrap().unwrap().md5, Some(md5_of("edit")));
+        }
     }
 
     #[tokio::test]
