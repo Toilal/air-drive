@@ -1269,6 +1269,10 @@ async fn place(
             None
         };
 
+        if found.as_ref() == Some(&version.md5) {
+            staging::sync_in_place(&local, local_root).await;
+        }
+
         // The rows stay still from here on.
         let _placing = batch_gate.lock().await;
         if item_of(db, op).await? != item
@@ -1283,7 +1287,7 @@ async fn place(
         let synced = item.synced_md5();
         let is_edited = found.is_some() && found.as_deref() != synced;
         if found.as_ref() == Some(&version.md5) {
-            staging::sync_in_place(&local, local_root).await;
+            // Nothing to write.
         } else if is_edited && synced == Some(version.md5.as_str()) {
             // The upload of the edit is gone when it is what queued this download.
             ops::enqueue(conn, item.id, Operation::Upload, None, unix_now()).await?;
@@ -2940,9 +2944,14 @@ mod tests {
                 .to_owned(),
         )
         .await;
-        r.try_place().await.unwrap_err();
         let expected = [".air-drive-partial/op", "a.txt", ""];
+        let busy = r.gate.lock().await;
+        let placing = tokio::time::timeout(Duration::from_secs(1), r.try_place());
+        placing.await.unwrap_err();
         assert_eq!(synced_in(r.root.path()), expected);
+        drop(busy);
+        r.try_place().await.unwrap_err();
+        assert_eq!(synced_in(r.root.path()), [expected, expected].concat());
     }
 
     /// It would otherwise come back after a power loss, and be uploaded as a new one.
