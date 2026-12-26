@@ -8,6 +8,27 @@ and accounts are all on disk, so a crash or restart resumes cleanly.
 The schema lives in `src/state/schema.rs`; typed accessors per table live in the
 sibling `src/state/*.rs` files.
 
+## What survives a power loss
+
+The file is in `WAL` mode with `synchronous = NORMAL`: a write survives the end of the process at
+once, but a power loss only from the next checkpoint on. The disk or Drive can then be ahead of the
+state. That is fine for most writes, as the scan and the changes of Drive are read again at the next
+start, from what the state has.
+
+What could not be told again is synced to the disk before the daemon goes on (`state::synced`, which
+sets `synchronous = FULL` for a single write):
+
+| Write                                                               | Before                                         |
+| ------------------------------------------------------------------- | ---------------------------------------------- |
+| a row of `conflict_rename`                                          | the file is renamed                            |
+| the conflict recorded after such a rename, with the rows it changes | the item of Drive is written at the freed path |
+| the `conflict_record` of a file edited on both sides                | the file is renamed                            |
+| `creates` and `sent` in the payload of a queued `upload`            | the file is created on Drive                   |
+
+Syncing takes a few milliseconds, far more than the write itself, so no other write is synced. The
+files that the first synchronization creates on Drive have no id in the state: Drive is listed again
+if it is interrupted. `fullfsync = ON` has macOS sync through the cache of the drive.
+
 ## Versioning and migrations
 
 - A `schema_version` table records applied versions. A `BOOTSTRAP` block creates

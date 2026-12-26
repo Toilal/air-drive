@@ -181,8 +181,10 @@ the file found is read again by its id, and one in the trash or renamed since do
 either.
 
 `SyncEngine::upload` creates the file through the Drive API, with an id made beforehand
-(`metadata::generate_id`) and kept in the payload of the `upload`, with the path sent, before
-anything is sent (`ops::record_creation`). An answer can be lost although the file was created.
+(`metadata::generate_id`) and kept in the payload of the `upload`, with the path and the md5
+sent, before anything is sent (`ops::record_creation`), and
+[on the disk](state-schema.md#what-survives-a-power-loss) by then. An answer can be lost although
+the file was created.
 The row is then linked to it by that id (`renames::link_creation`), whatever the file is called
 by then, by the first that finds it:
 
@@ -662,7 +664,8 @@ alone: the file can be deleted on Drive before that has run, and the edit would 
 local file. When the conflict cannot be opened, as in a read-only folder, it is left to the
 `download`, which is tried again.
 
-The record is written before the file is renamed, and removed if the rename fails. After a stop
+The record is written, and [on the disk](state-schema.md#what-survives-a-power-loss), before the
+file is renamed, and removed if the rename fails. After a stop
 between the two, the file still has its name, and the conflict is opened again. The record
 without a copy is dropped then, or by the `download` when there is no conflict any more
 (`conflict::drop_unmade`). It is told by its copy, which is neither on disk nor in `sync_item`.
@@ -683,7 +686,9 @@ taken the place of that one on the computer.
 
 In these cases the record comes after the rename, as it goes with changes of the rows. Both
 paths are written in `conflict_rename` before the rename, and removed with the transaction that
-records the conflict, or once the file has its name back after an error. After a stop between the
+records the conflict, or once the file has its name back after an error. Both writes are
+[on the disk](state-schema.md#what-survives-a-power-loss) before what comes next, the rename or
+the item of Drive written at the freed path. After a stop between the
 two, the next start gives the file its name back (`conflict::undo_noted_renames`), as the scan
 would take the copy for a new file and the file for a deleted one. The operation that had set it
 aside is still queued, or the initial reconciliation still to be made, and opens the conflict

@@ -384,6 +384,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::tests::{note_writes, writes};
 
     // 1_715_000_000 is 2024-05-06T12:53:20Z (verified against the format_iso_z
     // round-trip test below — see the leap-day case).
@@ -507,6 +508,28 @@ mod tests {
         assert_eq!(open, []);
     }
 
+    /// The record is on the disk before the file is renamed: without it, the file is not.
+    #[tokio::test]
+    async fn a_file_edited_on_both_sides_is_renamed_once_its_conflict_is_on_the_disk() {
+        let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
+        let (conn, item) = (db.connection(), doc(&db, item).await);
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("doc.txt"), "mine").unwrap();
+        let stop = "CREATE TRIGGER stop BEFORE INSERT ON conflict_record
+                    BEGIN SELECT RAISE(ABORT, 'stopped'); END";
+        for (sql, is_renamed) in [(stop, false), ("DROP TRIGGER stop", true)] {
+            conn.call(move |c| Ok(c.execute_batch(sql)?)).await.unwrap();
+            if is_renamed {
+                note_writes(conn, "conflict_record").await;
+            }
+            let opened = open_conflict(&db, &item, &root, TS_FIXED).await;
+            assert_eq!(opened.is_ok(), is_renamed);
+            assert_eq!(is_there(&root.join("doc.txt")), !is_renamed);
+        }
+        assert_eq!(writes(conn).await, [("conflict_record".to_owned(), true)]);
+    }
+
     /// The reason of the failure is told, not that its record could not be removed.
     #[tokio::test]
     async fn a_conflict_whose_record_stays_tells_why_the_file_was_not_renamed() {
@@ -601,8 +624,13 @@ mod tests {
             let root = tmp.path().join("root");
             std::fs::create_dir(&root).unwrap();
             std::fs::write(root.join("f"), "mine").unwrap();
-            set_aside_as(&db, &root, item, is_given).await.unwrap();
             let conn = db.connection();
+            for table in ["conflict_rename", "conflict_record"] {
+                note_writes(conn, table).await;
+            }
+            set_aside_as(&db, &root, item, is_given).await.unwrap();
+            let synced = ["conflict_rename", "conflict_record"].map(|t| (t.to_owned(), true));
+            assert_eq!(writes(conn).await, synced);
             let noted = conflicts::noted_renames(conn, mapping).await.unwrap();
             assert_eq!(noted, []);
             let open = conflicts::list_unresolved(conn).await.unwrap();

@@ -18,6 +18,7 @@ use crate::state::renames::{
     ITEM, delete, drop_queued, follow, has_op, is_below, is_replaced, item_at, replace, set_path,
     subtree,
 };
+use crate::state::synced;
 
 /// The local file at `from` was renamed to `to` on disk, for `keeper` to take its name: open
 /// their conflict, and rename the row of the file as [`follow_local`] does. Its Drive file
@@ -29,6 +30,9 @@ use crate::state::renames::{
 /// shortcut of a Google Doc, only changes here: its Drive item keeps its name. Without a
 /// `keeper`, neither file is known from Drive, and the row of the renamed one holds the
 /// conflict, if it has one.
+///
+/// This is synced to the disk, for the item of Drive to be written at `from` next: with a file at
+/// both paths, nothing tells of their conflict but its record.
 pub async fn set_aside(
     conn: &Connection,
     mapping_id: MappingId,
@@ -39,35 +43,37 @@ pub async fn set_aside(
 ) -> Result<()> {
     let (from, to) = (from.to_owned(), to.to_owned());
     conn.call(move |c| {
-        let tx = c.transaction()?;
-        let mut holder = keeper;
-        match item_at(&tx, mapping_id, &from)? {
-            None => conflicts::follow(&tx, mapping_id, &from, &to)?,
-            Some(there) if Some(there.id) == keeper || is_to_be_written(&tx, &there)? => {
-                holder = Some(there.id);
-            }
-            Some(there) if there.state == ItemState::Skipped => {
-                conflicts::follow(&tx, mapping_id, &from, &to)?;
-                drop_queued(&tx, there.id, Operation::RenameLocal)?;
-                set_path(&tx, &there, &to)?;
-                holder = keeper.or(Some(there.id));
-            }
-            Some(there) => {
-                let is_moving = is_moving_on_drive(&tx, &there)?;
-                follow(&tx, there.id, &to, now)?;
-                if !is_moving {
-                    rename_in_place(&tx, &there)?;
+        synced(c, |c| {
+            let tx = c.transaction()?;
+            let mut holder = keeper;
+            match item_at(&tx, mapping_id, &from)? {
+                None => conflicts::follow(&tx, mapping_id, &from, &to)?,
+                Some(there) if Some(there.id) == keeper || is_to_be_written(&tx, &there)? => {
+                    holder = Some(there.id);
                 }
-                holder = keeper.or(Some(there.id));
+                Some(there) if there.state == ItemState::Skipped => {
+                    conflicts::follow(&tx, mapping_id, &from, &to)?;
+                    drop_queued(&tx, there.id, Operation::RenameLocal)?;
+                    set_path(&tx, &there, &to)?;
+                    holder = keeper.or(Some(there.id));
+                }
+                Some(there) => {
+                    let is_moving = is_moving_on_drive(&tx, &there)?;
+                    follow(&tx, there.id, &to, now)?;
+                    if !is_moving {
+                        rename_in_place(&tx, &there)?;
+                    }
+                    holder = keeper.or(Some(there.id));
+                }
             }
-        }
-        if let Some(holder) = holder {
-            let keeper = keeper.unwrap_or(holder);
-            conflicts::reopen(&tx, holder, keeper, &from, &to, now)?;
-        }
-        conflicts::forget_noted(&tx, mapping_id, &to)?;
-        tx.commit()?;
-        Ok(())
+            if let Some(holder) = holder {
+                let keeper = keeper.unwrap_or(holder);
+                conflicts::reopen(&tx, holder, keeper, &from, &to, now)?;
+            }
+            conflicts::forget_noted(&tx, mapping_id, &to)?;
+            tx.commit()?;
+            Ok(())
+        })
     })
     .await
     .map_err(Into::into)
@@ -76,7 +82,7 @@ pub async fn set_aside(
 /// The local file of `item` was renamed from `from` to `to` on disk, for a new Drive file to
 /// take its name: open their conflict, and queue the download of that file, on a row of its
 /// own. `false`, and nothing is done, when `item` is not a new file at `from` any more, or when
-/// the Drive file is another item's.
+/// the Drive file is another item's. It is synced to the disk, as in [`set_aside`].
 pub async fn give_name_to(
     conn: &Connection,
     item: ItemId,
@@ -86,45 +92,47 @@ pub async fn give_name_to(
 ) -> Result<bool> {
     let (from, to, file) = (from.to_owned(), to.to_owned(), file.clone());
     conn.call(move |c| {
-        let tx = c.transaction()?;
-        let mapping_id: Option<i64> = tx
-            .query_row(
-                "SELECT mapping_id FROM sync_item
+        synced(c, |c| {
+            let tx = c.transaction()?;
+            let mapping_id: Option<i64> = tx
+                .query_row(
+                    "SELECT mapping_id FROM sync_item
                  WHERE id = ?1 AND relative_path = ?2 AND remote_id IS NULL
                    AND NOT EXISTS (SELECT 1 FROM sync_item WHERE remote_id = ?3)",
-                params![item.0, from, file.id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(mapping_id) = mapping_id else {
-            return Ok(false);
-        };
-        follow(&tx, item, &to, now)?;
-        tx.execute(
-            "INSERT INTO sync_item
+                    params![item.0, from, file.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(mapping_id) = mapping_id else {
+                return Ok(false);
+            };
+            follow(&tx, item, &to, now)?;
+            tx.execute(
+                "INSERT INTO sync_item
                 (mapping_id, relative_path, kind, remote_id, size, md5, last_synced_at, state)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
-            params![
-                mapping_id,
-                from,
-                ItemKind::File.as_sql(),
-                file.id,
-                file.size,
-                file.md5,
-                ItemState::PendingLocal.as_sql(),
-            ],
-        )?;
-        let keeper = ItemId(tx.last_insert_rowid());
-        let payload = ops::encode_payload(&DownloadPayload {
-            remote_id: file.id,
-            size: file.size,
-            md5: file.md5.unwrap_or_default(),
-        });
-        ops::insert(&tx, keeper, Operation::Download, Some(&payload), now)?;
-        conflicts::reopen(&tx, keeper, keeper, &from, &to, now)?;
-        conflicts::forget_noted(&tx, MappingId(mapping_id), &to)?;
-        tx.commit()?;
-        Ok(true)
+                params![
+                    mapping_id,
+                    from,
+                    ItemKind::File.as_sql(),
+                    file.id,
+                    file.size,
+                    file.md5,
+                    ItemState::PendingLocal.as_sql(),
+                ],
+            )?;
+            let keeper = ItemId(tx.last_insert_rowid());
+            let payload = ops::encode_payload(&DownloadPayload {
+                remote_id: file.id,
+                size: file.size,
+                md5: file.md5.unwrap_or_default(),
+            });
+            ops::insert(&tx, keeper, Operation::Download, Some(&payload), now)?;
+            conflicts::reopen(&tx, keeper, keeper, &from, &to, now)?;
+            conflicts::forget_noted(&tx, MappingId(mapping_id), &to)?;
+            tx.commit()?;
+            Ok(true)
+        })
     })
     .await
     .map_err(Into::into)
