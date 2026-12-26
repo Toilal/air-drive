@@ -1454,7 +1454,11 @@ async fn follow_on_disk(
         }
         match items::rename_subtree(conn, item.mapping_id, from, &to).await {
             Ok(()) => tracing::info!(%from, %to, "followed an interrupted rename"),
-            Err(e) => tracing::debug!(%from, %to, error = %e, "not the one renamed there"),
+            Err(Error::Mapping(e)) => {
+                tracing::debug!(%from, %to, error = %e, "not the one renamed there");
+            }
+            // The scan must not run on rows that did not follow.
+            Err(e) => return Err(e),
         }
     }
     Ok(())

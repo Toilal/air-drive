@@ -616,7 +616,7 @@ mod tests {
             &'a [&'a str],
             &'a [(&'a str, &'a str)],
         );
-        let cases: [Case<'_>; 9] = [
+        let cases: [Case<'_>; 10] = [
             // Nothing, then all of the rename of a file.
             (&["x"], &[("x", "y")], &["x"], &[("x", "x")]),
             (&["x"], &[("x", "y")], &["y"], &[("y", "x")]),
@@ -651,6 +651,13 @@ mod tests {
                 &[("d", "e")],
                 &["e/a", "e/b"],
                 &[("e", "d"), ("e/a", "d/a"), ("e/b", "d/b")],
+            ),
+            // What is there is another item, and what was renamed is gone.
+            (
+                &["d/", "d/a", "e/", "e/a"],
+                &[("d", "e")],
+                &["e/a"],
+                &[("d", "d"), ("d/a", "d/a"), ("e", "e"), ("e/a", "e/a")],
             ),
             // One is to take the name that the other one leaves.
             (
@@ -714,6 +721,23 @@ mod tests {
             }
             assert_eq!(begun.len(), usize::from(renames.contains(&("e", "f"))));
         }
+    }
+
+    /// The scan would have what the rows did not follow trashed on Drive.
+    #[tokio::test]
+    async fn the_start_stops_when_the_rows_cannot_follow_an_interrupted_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path()).await;
+        let conn = ctx.db.connection();
+        insert_synced(&ctx, "x", ItemKind::File).await;
+        std::fs::write(ctx.local_root.join("y"), "v0").unwrap();
+        let op = queue_rename(&ctx, "x", "y").await;
+        crate::state::ops::record_begun(conn, op).await.unwrap();
+        let sql = "CREATE TRIGGER stop BEFORE UPDATE OF relative_path ON sync_item
+                   BEGIN SELECT RAISE(ABORT, 'stopped'); END";
+        conn.call(|c| Ok(c.execute_batch(sql)?)).await.unwrap();
+        let stopped = run(ctx, CancellationToken::new()).await;
+        assert!(stopped.unwrap_err().to_string().contains("stopped"));
     }
 
     async fn queue_rename(ctx: &DaemonContext, from: &str, to: &str) -> crate::state::ops::OpId {

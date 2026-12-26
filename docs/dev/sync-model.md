@@ -883,7 +883,8 @@ Then `daemon::runtime::follow_interrupted_renames` has the rows follow the `rena
 interrupted, by the end of the daemon or a power loss. Such an operation is marked as `begun` before
 it changes the disk, which can then have all of the rename, or a part of it for a folder that is
 [merged](#folder-rename-vs-file-move), when the rows have none. The scan would take what is at the new
-path for new files, and have the Drive items trashed. The disk is left as it is: the operations stay
+path for new files, and have the Drive items trashed, so it does not run when the state cannot be
+written: the daemon stops. The disk is left as it is: the operations stay
 queued, and do the rest in their turn. The folders that a rename changes are synced to the disk before
 the rows move (see [What survives a power loss](state-schema.md#what-survives-a-power-loss)).
 
