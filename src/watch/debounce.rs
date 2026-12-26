@@ -158,6 +158,12 @@ fn take_in(ev: WatchEvent, pending: &mut Pending, deadline: Instant) {
 /// Combine `ev` with the renames still in `pending`, which must all reach the reconciler:
 /// they are what tells which item is at a new path. `None` when `ev` adds nothing.
 fn combine(ev: WatchEvent, pending: &mut Pending, deadline: Instant) -> Option<WatchEvent> {
+    // What happens to the synced folder itself is not to hide that events were lost in it.
+    if let Some(WatchEvent::Lost(_)) = pending.get(ev.path())
+        && !matches!(ev, WatchEvent::Lost(_))
+    {
+        return None;
+    }
     let source = match pending.get(ev.path()) {
         Some(WatchEvent::Renamed { from, .. }) => Some(from.clone()),
         _ => None,
@@ -180,6 +186,7 @@ fn combine(ev: WatchEvent, pending: &mut Pending, deadline: Instant) -> Option<W
             pending.insert_deletion(source, deadline);
             Some(ev)
         }
+        (WatchEvent::Lost(_), Some(_)) => Some(ev),
     }
 }
 
@@ -215,6 +222,7 @@ fn carry_along(from: &Path, to: &Path, pending: &mut Pending, deadline: Instant)
             WatchEvent::Modified(path) => WatchEvent::Modified(moved(path)),
             WatchEvent::Deleted(path) => WatchEvent::Deleted(moved(path)),
             WatchEvent::DeletedIfDir(path) => WatchEvent::DeletedIfDir(moved(path)),
+            WatchEvent::Lost(path) => WatchEvent::Lost(moved(path)),
             WatchEvent::Renamed { from, to } => WatchEvent::Renamed {
                 from: moved(from),
                 to: moved(to),
@@ -260,7 +268,8 @@ fn key_of(ev: &WatchEvent) -> PathBuf {
         WatchEvent::Created(p)
         | WatchEvent::Modified(p)
         | WatchEvent::Deleted(p)
-        | WatchEvent::DeletedIfDir(p) => p.clone(),
+        | WatchEvent::DeletedIfDir(p)
+        | WatchEvent::Lost(p) => p.clone(),
         WatchEvent::Renamed { to, .. } => to.clone(),
     }
 }
@@ -292,6 +301,35 @@ mod tests {
 
         drop(raw_tx);
         let _ = task.await;
+    }
+
+    /// The scan it starts then finds the rows as the events before left them.
+    #[test]
+    fn a_loss_comes_out_once_after_what_came_before() {
+        let root = PathBuf::from("/r");
+        let lost = || WatchEvent::Lost(root.clone());
+        let of = |name: &str| root.join(name);
+        let events = vec![
+            WatchEvent::Modified(root.clone()),
+            WatchEvent::Created(of("a")),
+            lost(),
+            WatchEvent::Modified(root.clone()),
+            WatchEvent::Renamed {
+                from: of("d"),
+                to: of("e"),
+            },
+            lost(),
+            WatchEvent::Deleted(root.clone()),
+        ];
+        let expected = [
+            WatchEvent::Created(of("a")),
+            WatchEvent::Renamed {
+                from: of("d"),
+                to: of("e"),
+            },
+            lost(),
+        ];
+        assert_eq!(coalesce(events), expected);
     }
 
     /// Going through all of them for each one would take minutes.

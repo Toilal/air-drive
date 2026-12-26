@@ -923,11 +923,38 @@ both sides:
   What is renamed once more during that comparison is compared once more. Events that keep
   coming are waited for up to 5 seconds in all.
 
+## Lost events
+
+When too many files change at once, the queue of the kernel gets full
+(`fs.inotify.max_queued_events`, 16,384 events by default) and it drops the next ones. The watcher
+is told, logs a warning and gives a `Lost` event, which goes through the debouncer like the others:
+it reaches the reconciler once those that came before are applied, and several in a row make a
+single one. `daemon::rescan` then:
+
+1. watches the synced folder again from its root, for the folders whose creation or rename was lost;
+2. has the rows follow the renames made on Drive that were interrupted, as at
+   [start-up](#startup-catch-up);
+3. compares the disk with the rows (`reconcile::missed`), as the start-up scan does, but changes
+   nothing: unlike it, operations run and events come meanwhile. It gives the events that are missing;
+4. waits for what the kernel reported so far to be read, then looks at each of them again under
+   `batch_gate`, for what an operation did meanwhile. Those that still hold are sent through the same
+   channel as the events, behind them: the rows have followed the renames by the time a deletion is
+   applied, so that a file that was only renamed is not deleted on Drive. A file being downloaded is
+   not taken for deleted either.
+
+`batch_gate` is not held while the files are read. When none of the synced files is there, nothing is
+taken for deleted: their disk was probably unmounted. That scan, like one that fails, is tried again,
+after 1 second then twice as long each time, up to 5 minutes.
+
+A rename whose events were lost is a deletion and a creation, as when it is made while the daemon is
+stopped. As then, a folder deleted stays on Drive, empty.
+
 ## Safety net
 
 `safety_net_interval_seconds` is reserved for a future *periodic* full
-reconciliation — a backstop for events dropped while the daemon runs (a missed
-inotify event, a poll that errored), constrained to ≥ 5 min so it never becomes
+reconciliation — a backstop for changes missed while the daemon runs (such as a poll that
+errored), constrained to ≥ 5 min so it never becomes
 the primary mode (constitution principle II). That periodic loop is not wired
 yet; the **startup catch-up** above already covers the common
-daemon-was-down case.
+daemon-was-down case, and events that the kernel tells it dropped are
+[looked for](#lost-events) at once.

@@ -44,6 +44,7 @@ dependencies = [
  "globset",
  "hex",
  "jsonschema",
+ "log",
  "md-5",
  "mime_guess",
  "nix",

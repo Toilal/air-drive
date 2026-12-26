@@ -141,6 +141,9 @@ pub async fn apply_local(
             }
         }
 
+        // The daemon looks for what changed ([`crate::reconcile::missed`]).
+        WatchEvent::Lost(_) => {}
+
         WatchEvent::Renamed { from, to } => {
             let from_rel = strip_root(&from, local_root)?;
             let to_rel = strip_root(&to, local_root)?;

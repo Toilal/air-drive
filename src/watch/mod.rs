@@ -116,6 +116,9 @@ pub enum WatchEvent {
         /// Destination path.
         to: PathBuf,
     },
+    /// The system dropped events: anything may have changed below this folder, the synced
+    /// one, and the folders created there may not be watched.
+    Lost(PathBuf),
 }
 
 impl WatchEvent {
@@ -125,16 +128,22 @@ impl WatchEvent {
             WatchEvent::Created(p)
             | WatchEvent::Modified(p)
             | WatchEvent::Deleted(p)
-            | WatchEvent::DeletedIfDir(p) => p,
+            | WatchEvent::DeletedIfDir(p)
+            | WatchEvent::Lost(p) => p,
             WatchEvent::Renamed { to, .. } => to,
         }
     }
 }
 
+/// How many times [`Watcher::watch_again`] starts over when a folder goes meanwhile.
+const WATCH_TRIES: usize = 10;
+
 /// Owns the `notify` watcher handle. Dropping it stops the inotify subscription
 /// and aborts the rename reaper task.
 pub struct Watcher {
-    _inner: RecommendedWatcher,
+    inner: Arc<Mutex<RecommendedWatcher>>,
+    root: Arc<PathBuf>,
+    events: mpsc::UnboundedSender<WatchEvent>,
     reaper: tokio::task::JoinHandle<()>,
 }
 
@@ -169,6 +178,7 @@ impl Watcher {
         let pending_renames: SharedRenames = Arc::new(Mutex::new(HashMap::new()));
         let reaper_renames = pending_renames.clone();
         let reaper_tx = tx.clone();
+        let events = tx.clone();
         let handler = move |res: notify::Result<notify::Event>| {
             let ev = match res {
                 Ok(e) => e,
@@ -207,11 +217,78 @@ impl Watcher {
         ));
         Ok((
             Self {
-                _inner: inner,
+                inner: Arc::new(Mutex::new(inner)),
+                root,
+                events,
                 reaper,
             },
             rx,
         ))
+    }
+
+    /// Watch the synced folder again from its root, for the folders whose creation or rename was
+    /// [lost](WatchEvent::Lost).
+    pub async fn watch_again(&self) -> Result<()> {
+        let mut tries = 1;
+        loop {
+            let root = self.root.clone();
+            let watched = self
+                .with_inner(move |inner| inner.watch(&root, RecursiveMode::Recursive))
+                .await?;
+            match watched {
+                Ok(()) => return Ok(()),
+                // The folders after the one that went are not watched yet.
+                Err(e) if is_not_found(&e) && tries < WATCH_TRIES => tries += 1,
+                Err(e) => return Err(Error::Config(format!("notify watch: {e}"))),
+            }
+            tokio::time::sleep(debounce::DEFAULT_WINDOW).await;
+        }
+    }
+
+    /// Wait until what the system reported so far is in the channel, ahead of what
+    /// [`Self::report`] adds.
+    pub async fn catch_up(&self) -> Result<()> {
+        // A change can be seen just before the system reports it.
+        tokio::time::sleep(debounce::DEFAULT_WINDOW).await;
+        // The thread of `notify` answers between two reads of all there is. The events there were
+        // may be read just after the first answer, never after the second one.
+        for _ in 0..2 {
+            self.with_inner(|inner| inner.configure(notify::Config::default()))
+                .await?
+                .map_err(|e| Error::Config(format!("notify configure: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Add an event that the system did not report.
+    pub fn report(&self, event: WatchEvent) {
+        // Refused only once the receiver is gone, when the daemon stops.
+        let _ = self.events.send(event);
+    }
+
+    /// Every call waits for the thread of `notify`, which may be going through all the folders.
+    async fn with_inner<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&mut RecommendedWatcher) -> T + Send + 'static,
+    ) -> Result<T> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut inner = match inner.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            call(&mut inner)
+        })
+        .await
+        .map_err(|e| Error::Config(format!("the watcher does not answer: {e}")))
+    }
+}
+
+fn is_not_found(error: &notify::Error) -> bool {
+    match &error.kind {
+        notify::ErrorKind::PathNotFound => true,
+        notify::ErrorKind::Io(e) => e.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
     }
 }
 
@@ -221,6 +298,8 @@ impl Watcher {
 /// - files whose name is ignored (never folders: they are synced whatever their name)
 /// - paths in a `.air-drive-partial` folder — those are our own staging artefacts
 /// - paths in a desktop trash that sits inside the root ([`crate::trash::is_in_trash`])
+///
+/// Events that the system dropped come out as a [`WatchEvent::Lost`].
 ///
 /// ## Rename correlation
 ///
@@ -251,6 +330,12 @@ fn convert_event(
     symlinks: SymlinkPolicy,
     pending_renames: &mut PendingRenames,
 ) -> Vec<WatchEvent> {
+    if ev.need_rescan() {
+        tracing::warn!(
+            "the system dropped file events: comparing the whole synced folder with what was synced"
+        );
+        return vec![WatchEvent::Lost(root.to_path_buf())];
+    }
     let mut out = Vec::new();
 
     let paths: Vec<&PathBuf> = ev
@@ -718,6 +803,70 @@ mod tests {
             }
             other => panic!("expected Created/Modified, got {other:?}"),
         }
+    }
+
+    /// Until something comes for `path`, or nothing for a second.
+    async fn is_reported(rx: &mut mpsc::UnboundedReceiver<WatchEvent>, path: &Path) -> bool {
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+            if ev.path() == path {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_was_missed_is_watched_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("missed");
+        std::fs::create_dir(&folder).unwrap();
+        let (watcher, mut rx) =
+            Watcher::start(tmp.path(), default_matcher(), SymlinkPolicy::Skip).unwrap();
+        let missed = folder.clone();
+        let unwatched = watcher.with_inner(move |inner| inner.unwatch(&missed));
+        unwatched.await.unwrap().unwrap();
+        std::fs::write(folder.join("a"), "a").unwrap();
+        assert!(!is_reported(&mut rx, &folder.join("a")).await);
+        watcher.watch_again().await.unwrap();
+        std::fs::write(folder.join("b"), "b").unwrap();
+        assert!(is_reported(&mut rx, &folder.join("b")).await);
+    }
+
+    /// Each link takes long to resolve: the events are still being read well after the pause.
+    #[tokio::test]
+    async fn what_happened_before_comes_before_what_is_reported() {
+        use std::os::unix::fs::symlink;
+        const COUNT: usize = 4_000;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("0"), "x").unwrap();
+        for n in 1..30 {
+            symlink((n - 1).to_string(), tmp.path().join(n.to_string())).unwrap();
+        }
+        let (watcher, mut rx) =
+            Watcher::start(tmp.path(), default_matcher(), SymlinkPolicy::Follow).unwrap();
+        for n in 0..COUNT {
+            symlink("29", tmp.path().join(format!("link {n}"))).unwrap();
+        }
+        watcher.catch_up().await.unwrap();
+        watcher.report(WatchEvent::Lost(tmp.path().to_path_buf()));
+        let mut created = 0;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                WatchEvent::Created(_) => created += 1,
+                WatchEvent::Lost(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(created, COUNT);
+    }
+
+    #[test]
+    fn dropped_events_come_out_as_a_loss() {
+        let root = Path::new("/x");
+        let ev = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        let (ignore, skip) = (default_matcher(), SymlinkPolicy::Skip);
+        let out = convert_event(&ev, root, &ignore, skip, &mut HashMap::new());
+        assert_eq!(out, [WatchEvent::Lost(root.to_path_buf())]);
     }
 
     // --- convert_event: simulate the exact inotify sequences (see the probe in

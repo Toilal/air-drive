@@ -1,0 +1,369 @@
+//! What the daemon does when the system dropped file events.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{Mutex, Notify};
+
+use crate::config::SymlinkPolicy;
+use crate::daemon::runtime;
+use crate::error::Result;
+use crate::reconcile::missed::Missed;
+use crate::state::Db;
+use crate::state::mapping::MappingId;
+use crate::watch::Watcher;
+
+/// How long before the first retry; each one then waits twice as long, up to [`LAST_RETRY`].
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const LAST_RETRY: Duration = Duration::from_secs(300);
+
+/// Looks for what changed in the synced folder without an event.
+pub(super) struct Rescan {
+    pub db: Db,
+    pub mapping_id: MappingId,
+    pub local_root: PathBuf,
+    pub ignore_patterns: Vec<String>,
+    pub symlinks: SymlinkPolicy,
+    pub watcher: Watcher,
+    /// Held while the rows and the disk have to match.
+    pub batch_gate: Arc<Mutex<()>>,
+    /// Signalled when an operation is queued.
+    pub wake: Arc<Notify>,
+}
+
+impl Rescan {
+    /// Look at everything each time `lost` is signalled. The losses signalled meanwhile are looked
+    /// for together, once more. What fails is tried again: the synced files may have been renamed
+    /// just before, or their disk unmounted for a while.
+    pub async fn run(self, lost: Arc<Notify>) {
+        loop {
+            lost.notified().await;
+            let mut retry_in = FIRST_RETRY;
+            while !self.look().await {
+                tokio::select! {
+                    () = tokio::time::sleep(retry_in) => {}
+                    () = lost.notified() => {}
+                }
+                retry_in = (retry_in * 2).min(LAST_RETRY);
+            }
+        }
+    }
+
+    /// Returns whether all the changes were looked for.
+    async fn look(&self) -> bool {
+        // What is in the folders that are watched is still to be looked for.
+        if let Err(e) = self.watcher.watch_again().await {
+            tracing::warn!(error = %e, "some folders may not be watched until the next start");
+        }
+        match self.scan().await {
+            Ok(found) => {
+                tracing::info!(found, "looked for the changes whose events were lost");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot look for the changes whose events were lost; will retry");
+                false
+            }
+        }
+    }
+
+    /// Report the changes that nothing told, and return how many.
+    ///
+    /// They go through the same channel as the events, behind those of what happened before:
+    /// the rows have then followed the renames, and what was only renamed is not deleted on Drive.
+    async fn scan(&self) -> Result<usize> {
+        {
+            let _still = self.batch_gate.lock().await;
+            runtime::follow_interrupted_renames(
+                &self.db,
+                self.mapping_id,
+                &self.local_root,
+                self.symlinks,
+            )
+            .await?;
+        }
+        let missed = Missed::new(
+            &self.db,
+            self.mapping_id,
+            &self.local_root,
+            &self.ignore_patterns,
+            self.symlinks,
+        )?;
+        let found = missed.find().await?;
+        self.watcher.catch_up().await?;
+        let mut reported = 0;
+        for event in found {
+            let _still = self.batch_gate.lock().await;
+            if missed.is_still_true(&event).await? {
+                self.watcher.report(event);
+                reported += 1;
+            }
+        }
+        let _still = self.batch_gate.lock().await;
+        missed.download_replaced().await?;
+        self.wake.notify_one();
+        Ok(reported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::DaemonContext;
+    use crate::daemon::tests::{context, queue_rename, queued};
+    use crate::reconcile::{continuous, fingerprint};
+    use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem};
+    use crate::state::ops::{self, Operation};
+    use crate::watch::{WatchEvent, debounce};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    /// A row, whose content is `v0` for a file.
+    async fn insert(ctx: &DaemonContext, path: &str, kind: ItemKind, id: Option<&str>) -> ItemId {
+        let content = ctx.runtime_dir.with_file_name("content");
+        std::fs::write(&content, "v0").unwrap();
+        let (size, md5) = fingerprint::compute_local(&content).await.unwrap();
+        let is_sent_file = kind == ItemKind::File && id.is_some();
+        let row = NewSyncItem {
+            mapping_id: ctx.mapping_id,
+            relative_path: path.to_owned(),
+            kind,
+            remote_id: id.map(str::to_owned),
+            size: is_sent_file.then_some(size),
+            md5: is_sent_file.then_some(md5),
+            local_inode: None,
+            last_synced_at: 1,
+            state: ItemState::Synced,
+        };
+        items::insert(ctx.db.connection(), &row).await.unwrap()
+    }
+
+    async fn queue(ctx: &DaemonContext, item: ItemId, op: Operation) {
+        ops::enqueue(ctx.db.connection(), item, op, None, 1)
+            .await
+            .unwrap();
+    }
+
+    fn missed(ctx: &DaemonContext) -> Missed<'_> {
+        Missed::new(
+            &ctx.db,
+            ctx.mapping_id,
+            &ctx.local_root,
+            &ctx.watch_ignore_patterns,
+            ctx.symlinks,
+        )
+        .unwrap()
+    }
+
+    /// With a live watcher, whose events come out of the receiver.
+    fn rescan(ctx: &DaemonContext) -> (Rescan, UnboundedReceiver<WatchEvent>) {
+        let ignore = crate::watch::build_ignore_matcher(&ctx.watch_ignore_patterns).unwrap();
+        let (watcher, events) =
+            Watcher::start(&ctx.local_root, Arc::new(ignore), ctx.symlinks).unwrap();
+        let rescan = Rescan {
+            db: ctx.db.clone(),
+            mapping_id: ctx.mapping_id,
+            local_root: ctx.local_root.clone(),
+            ignore_patterns: ctx.watch_ignore_patterns.clone(),
+            symlinks: ctx.symlinks,
+            watcher,
+            batch_gate: Arc::default(),
+            wake: Arc::default(),
+        };
+        (rescan, events)
+    }
+
+    async fn apply_all(ctx: &DaemonContext, events: &mut UnboundedReceiver<WatchEvent>) {
+        let mut received = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            received.push(event);
+        }
+        for event in debounce::coalesce(received) {
+            let (db, root) = (&ctx.db, &ctx.local_root);
+            continuous::apply_local(event, db, ctx.mapping_id, root, ctx.symlinks)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn only_what_differs_from_the_rows_is_found() {
+        use WatchEvent::{Created, Deleted, Modified};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = context(tmp.path()).await;
+        ctx.watch_ignore_patterns = vec!["*.ignored".to_owned()];
+        let root = ctx.local_root.clone();
+        let conn = ctx.db.connection();
+        let on_disk = [
+            ("same", "v0"),
+            ("edited", "v1"),
+            ("back", "v0"),
+            ("trashed", "v0"),
+            ("skipped", "v1"),
+            ("new", "v1"),
+            ("new.ignored", "v1"),
+        ];
+        for (path, content) in on_disk {
+            std::fs::write(root.join(path), content).unwrap();
+        }
+        std::fs::create_dir_all(root.join("new folder/below")).unwrap();
+        std::fs::write(root.join("new folder/below/a"), "v1").unwrap();
+        std::fs::create_dir(root.join("folder")).unwrap();
+        std::os::unix::fs::symlink("nowhere", root.join("replaced")).unwrap();
+
+        for folder in ["folder", "gone folder"] {
+            insert(&ctx, folder, ItemKind::Dir, Some(folder)).await;
+        }
+        for path in ["same", "edited", "gone", "gone.ignored", "replaced"] {
+            insert(&ctx, path, ItemKind::File, Some(path)).await;
+        }
+        insert(&ctx, "never sent", ItemKind::File, None).await;
+        for (path, op) in [
+            ("back", Operation::DeleteRemote),
+            ("being deleted", Operation::DeleteRemote),
+            ("being downloaded", Operation::Download),
+        ] {
+            let item = insert(&ctx, path, ItemKind::File, Some(path)).await;
+            queue(&ctx, item, op).await;
+        }
+        let trashed = insert(&ctx, "trashed", ItemKind::File, Some("trashed")).await;
+        items::mark_trashed(conn, trashed, 1).await.unwrap();
+        let skipped = insert(&ctx, "skipped", ItemKind::File, Some("skipped")).await;
+        items::set_state(conn, skipped, ItemState::Skipped)
+            .await
+            .unwrap();
+
+        let before = queued(&ctx).await;
+        let mut found = missed(&ctx).find().await.unwrap();
+        assert_eq!(queued(&ctx).await, before, "it only looks");
+        found.sort_by(|a, b| a.path().cmp(b.path()));
+        let expected = [
+            Modified(root.join("back")),
+            Modified(root.join("edited")),
+            Deleted(root.join("gone")),
+            Deleted(root.join("never sent")),
+            Created(root.join("new")),
+            Created(root.join("new folder")),
+            Created(root.join("trashed")),
+        ];
+        assert_eq!(found, expected);
+
+        missed(&ctx).download_replaced().await.unwrap();
+        let mut after = queued(&ctx).await;
+        after.retain(|op| !before.contains(op));
+        assert_eq!(after, [("replaced".to_owned(), Operation::Download)]);
+    }
+
+    /// Their disk was probably unmounted.
+    #[tokio::test]
+    async fn nothing_is_taken_for_deleted_when_no_synced_file_is_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path()).await;
+        for path in ["a", "b"] {
+            insert(&ctx, path, ItemKind::File, Some(path)).await;
+        }
+        std::fs::write(ctx.local_root.join("other"), "v1").unwrap();
+        assert!(missed(&ctx).find().await.is_err());
+        std::fs::write(ctx.local_root.join("a"), "v0").unwrap();
+        assert_eq!(missed(&ctx).find().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn what_is_explained_meanwhile_is_not_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path()).await;
+        let at = |path: &str| ctx.local_root.join(path);
+        std::fs::write(at("kept"), "v0").unwrap();
+        std::fs::write(at("new"), "v1").unwrap();
+        for path in ["kept", "written", "downloaded", "followed", "gone"] {
+            insert(&ctx, path, ItemKind::File, Some(path)).await;
+        }
+        let missed = missed(&ctx);
+        let found = missed.find().await.unwrap();
+        assert_eq!(found.len(), 5);
+
+        std::fs::remove_file(at("new")).unwrap();
+        std::fs::write(at("written"), "v0").unwrap();
+        let conn = ctx.db.connection();
+        let row = async |path| {
+            let item = items::get_by_relative_path(conn, ctx.mapping_id, path).await;
+            item.unwrap().unwrap().id
+        };
+        queue(&ctx, row("downloaded").await, Operation::Download).await;
+        items::rename_subtree(conn, ctx.mapping_id, "followed", "elsewhere")
+            .await
+            .unwrap();
+        let mut left = Vec::new();
+        for event in found {
+            if missed.is_still_true(&event).await.unwrap() {
+                left.push(event);
+            }
+        }
+        assert_eq!(left, [WatchEvent::Deleted(at("gone"))]);
+    }
+
+    /// The rows are still at the former path when the scan looks at them.
+    #[tokio::test]
+    async fn what_was_renamed_is_not_deleted_on_drive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path()).await;
+        let root = &ctx.local_root;
+        std::fs::create_dir(root.join("d")).unwrap();
+        insert(&ctx, "d", ItemKind::Dir, Some("d")).await;
+        for path in ["a", "d/b", "gone", "kept"] {
+            insert(&ctx, path, ItemKind::File, Some(path)).await;
+            std::fs::write(root.join(path), "v0").unwrap();
+        }
+        let (rescan, mut events) = rescan(&ctx);
+        std::fs::rename(root.join("a"), root.join("a2")).unwrap();
+        std::fs::rename(root.join("d"), root.join("d2")).unwrap();
+        std::fs::remove_file(root.join("gone")).unwrap();
+        rescan.scan().await.unwrap();
+        apply_all(&ctx, &mut events).await;
+
+        let conn = ctx.db.connection();
+        for (path, id) in [("a2", "a"), ("d2", "d"), ("d2/b", "d/b")] {
+            let row = items::get_by_relative_path(conn, ctx.mapping_id, path).await;
+            assert_eq!(row.unwrap().unwrap().remote_id.as_deref(), Some(id));
+        }
+        let mut deleted = queued(&ctx).await;
+        deleted.retain(|(_, op)| *op == Operation::DeleteRemote);
+        assert_eq!(deleted, [("gone".to_owned(), Operation::DeleteRemote)]);
+    }
+
+    #[tokio::test]
+    async fn the_scan_is_tried_again_once_the_files_are_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path()).await;
+        for path in ["a", "gone"] {
+            insert(&ctx, path, ItemKind::File, Some(path)).await;
+        }
+        let (rescan, mut events) = rescan(&ctx);
+        assert!(!rescan.look().await);
+        assert!(events.try_recv().is_err());
+        let lost = Arc::new(Notify::new());
+        lost.notify_one();
+        let retried = tokio::spawn(rescan.run(lost));
+        tokio::time::sleep(FIRST_RETRY / 2).await;
+        std::fs::write(ctx.local_root.join("a"), "v0").unwrap();
+        let gone = WatchEvent::Deleted(ctx.local_root.join("gone"));
+        let is_found = async { while events.recv().await.unwrap() != gone {} };
+        let in_time = tokio::time::timeout(Duration::from_secs(30), is_found).await;
+        assert!(in_time.is_ok());
+        retried.abort();
+    }
+
+    /// Its events can be among those that were lost.
+    #[tokio::test]
+    async fn a_rename_made_on_drive_and_interrupted_is_followed_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path()).await;
+        insert(&ctx, "x", ItemKind::File, Some("x")).await;
+        std::fs::write(ctx.local_root.join("y"), "v0").unwrap();
+        let op = queue_rename(&ctx, "x", "y").await;
+        ops::record_begun(ctx.db.connection(), op).await.unwrap();
+        let (rescan, mut events) = rescan(&ctx);
+        assert_eq!(rescan.scan().await.unwrap(), 0);
+        assert!(events.try_recv().is_err());
+    }
+}

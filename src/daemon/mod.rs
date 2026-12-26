@@ -11,6 +11,7 @@ pub mod in_flight;
 pub mod lock;
 mod moves;
 pub mod pause;
+mod rescan;
 pub mod runtime;
 
 use std::collections::BTreeSet;
@@ -108,13 +109,16 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     // deletion of a folder halfway through the queuing of what is back in it.
     let batch_gate = Arc::new(tokio::sync::Mutex::new(()));
 
+    // Signalled once the events that came before a loss are applied.
+    let lost = Arc::new(Notify::new());
+
     let (raw_tx, raw_rx) = mpsc::channel::<WatchEvent>(1024);
     let (debounced_tx, mut debounced_rx) = mpsc::channel::<WatchEvent>(1024);
     let (remote_tx, mut remote_rx) = mpsc::channel::<RemoteBatch>(1024);
 
     // 1. Local watcher (notify) → raw events channel.
     let ignore_matcher = Arc::new(watch::build_ignore_matcher(&ctx.watch_ignore_patterns)?);
-    let (_watcher_keepalive, mut watcher_rx) =
+    let (watcher, mut watcher_rx) =
         watch::Watcher::start(&ctx.local_root, ignore_matcher, ctx.symlinks)?;
 
     let retried =
@@ -146,7 +150,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     }
     // Before any operation runs: the scan takes what was renamed meanwhile for deleted and
     // created, until its event tells.
-    catch_up(&ctx, &mut watcher_rx, CATCH_UP_LIMIT, &cancel).await;
+    catch_up(&ctx, &mut watcher_rx, CATCH_UP_LIMIT, &lost, &cancel).await;
 
     // 2. Debounce.
     let raw_forwarder = forward_channel(watcher_rx, raw_tx, cancel.clone());
@@ -166,6 +170,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
         let cancel_local = cancel.clone();
         let activity_local = activity_tx.clone();
         let batch_gate_local = batch_gate.clone();
+        let lost_local = lost.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -173,6 +178,10 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                     _ = cancel_local.cancelled() => return,
                     maybe = debounced_rx.recv() => {
                         let Some(ev) = maybe else { return; };
+                        if matches!(ev, WatchEvent::Lost(_)) {
+                            lost_local.notify_one();
+                            continue;
+                        }
                         let applying = batch_gate_local.lock().await;
                         let applied = continuous::apply_local(ev, &db, mapping_id, &local_root, symlinks).await;
                         drop(applying);
@@ -185,6 +194,28 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                         }
                     }
                 }
+            }
+        })
+    };
+
+    // 3b. Look for what changed when events were lost.
+    let rescan_task = {
+        let rescan = rescan::Rescan {
+            db: ctx.db.clone(),
+            mapping_id: ctx.mapping_id,
+            local_root: ctx.local_root.clone(),
+            ignore_patterns: ctx.watch_ignore_patterns.clone(),
+            symlinks: ctx.symlinks,
+            watcher,
+            batch_gate: batch_gate.clone(),
+            wake: wake.clone(),
+        };
+        let cancel_rescan = cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel_rescan.cancelled() => {}
+                () = rescan.run(lost) => {}
             }
         })
     };
@@ -326,6 +357,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     join_until_deadline("raw-forwarder", raw_forwarder, deadline).await;
     join_until_deadline("debouncer", debounce_task, deadline).await;
     join_until_deadline("local-reconciler", reconcile_local_task, deadline).await;
+    join_until_deadline("rescan", rescan_task, deadline).await;
     join_until_deadline("change-poller", poller_task, deadline).await;
     join_until_deadline("remote-reconciler", reconcile_remote_task, deadline).await;
     join_until_deadline("dispatcher", dispatcher_task, deadline).await;
@@ -359,11 +391,12 @@ const CATCH_UP_LIMIT: Duration = Duration::from_secs(5);
 ///
 /// What is renamed again during that comparison escapes it in the same way: this goes on until
 /// nothing was. `patience` only bounds the waits, as operations that run on what such a
-/// comparison concluded would delete files on Drive.
+/// comparison concluded would delete files on Drive. A loss of events is signalled to `lost`.
 async fn catch_up(
     ctx: &DaemonContext,
     rx: &mut mpsc::UnboundedReceiver<WatchEvent>,
     mut patience: Duration,
+    lost: &Notify,
     cancel: &CancellationToken,
 ) {
     let mut compared = BTreeSet::from([ctx.local_root.clone()]);
@@ -373,6 +406,10 @@ async fn catch_up(
         for ev in debounce::coalesce(events) {
             if cancel.is_cancelled() {
                 return;
+            }
+            if matches!(ev, WatchEvent::Lost(_)) {
+                lost.notify_one();
+                continue;
             }
             let applied =
                 continuous::apply_local(ev, &ctx.db, ctx.mapping_id, &ctx.local_root, ctx.symlinks);
@@ -543,7 +580,7 @@ mod tests {
         }
     }
 
-    async fn context(tmp: &Path) -> DaemonContext {
+    pub(super) async fn context(tmp: &Path) -> DaemonContext {
         use crate::state::{accounts, mapping};
         let local_root = tmp.join("root");
         std::fs::create_dir(&local_root).unwrap();
@@ -587,7 +624,7 @@ mod tests {
         items::insert(ctx.db.connection(), &row).await.unwrap();
     }
 
-    async fn queued(ctx: &DaemonContext) -> Vec<(String, Operation)> {
+    pub(super) async fn queued(ctx: &DaemonContext) -> Vec<(String, Operation)> {
         let conn = ctx.db.connection();
         let mut queued = Vec::new();
         for op in crate::state::ops::all(conn).await.unwrap() {
@@ -740,7 +777,11 @@ mod tests {
         assert!(stopped.unwrap_err().to_string().contains("stopped"));
     }
 
-    async fn queue_rename(ctx: &DaemonContext, from: &str, to: &str) -> crate::state::ops::OpId {
+    pub(super) async fn queue_rename(
+        ctx: &DaemonContext,
+        from: &str,
+        to: &str,
+    ) -> crate::state::ops::OpId {
         use crate::state::ops;
         let conn = ctx.db.connection();
         let item = items::get_by_relative_path(conn, ctx.mapping_id, from).await;
@@ -780,7 +821,11 @@ mod tests {
             tx.send(renamed(&ctx, "e", "last")).unwrap();
         };
         let cancel = CancellationToken::new();
-        tokio::join!(catch_up(&ctx, &mut rx, CATCH_UP_LIMIT, &cancel), late);
+        let lost = Notify::new();
+        tokio::join!(
+            catch_up(&ctx, &mut rx, CATCH_UP_LIMIT, &lost, &cancel),
+            late
+        );
 
         let expected = [
             ("last", Operation::RenameRemote),
@@ -821,7 +866,9 @@ mod tests {
                 assert!(compared < COUNT, "the comparison is over");
             };
             let cancel = CancellationToken::new();
-            let both = async { tokio::join!(catch_up(&ctx, &mut rx, patience, &cancel), again) };
+            let lost = Notify::new();
+            let both =
+                async { tokio::join!(catch_up(&ctx, &mut rx, patience, &lost, &cancel), again) };
             let in_time = tokio::time::timeout(Duration::from_secs(60), both).await;
             assert!(in_time.is_ok(), "never compared");
 
@@ -830,6 +877,18 @@ mod tests {
             expected.extend(uploads);
             assert_eq!(queued(&ctx).await, expected, "{patience:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_loss_during_the_startup_scan_is_signalled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path()).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(WatchEvent::Lost(ctx.local_root.clone())).unwrap();
+        let (lost, cancel) = (Notify::new(), CancellationToken::new());
+        catch_up(&ctx, &mut rx, CATCH_UP_LIMIT, &lost, &cancel).await;
+        let signalled = tokio::time::timeout(Duration::ZERO, lost.notified()).await;
+        assert!(signalled.is_ok());
     }
 
     #[tokio::test]

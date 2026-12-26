@@ -80,6 +80,9 @@ cargo test --test rclone_drive -- --ignored  # e2e (needs real credentials)
 - `tests/integration/startup_scan.rs` covers what changes in the synced folder while the start-up
   scan reads it. It runs `daemon::run` on the only thread of the test, which holds the scan by
   not awaiting.
+- `tests/integration/lost_events.rs` covers what changes while the kernel drops the file events. It
+  holds the thread of `notify` with a logger until the queue of the kernel really is full, so it has
+  a single test: the logger is that of the whole process.
 - `tests/integration/symlinks.rs` covers the links that are not followed at the path of an item
   of Drive.
 - `tests/integration/sync_matrix.rs` exercises each sync scenario across the four

@@ -122,6 +122,8 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 serde_json = "1"
 md-5 = "0.10"
 hex = "0.4"
+# What `notify` logs, to hold its thread.
+log = "0.4"
 # Pseudo-terminals, to answer the questions of the CLI.
 nix = { version = "0.29", features = ["term"] }
 # Auto-load `<repo>/.env` for local e2e runs so developers don't need to
@@ -184,6 +186,10 @@ path = "tests/integration/empty_local_root.rs"
 [[test]]
 name = "startup_scan"
 path = "tests/integration/startup_scan.rs"
+
+[[test]]
+name = "lost_events"
+path = "tests/integration/lost_events.rs"
 
 [[test]]
 name = "symlinks"
