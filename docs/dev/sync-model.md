@@ -84,8 +84,10 @@ A `delete_remote` can wait, while the sync is paused or Drive is unreachable. Wh
 item is back at its path before it runs, live or at start-up, it is cancelled
 (`ops::cancel_remote_delete`). When its deletion was already running, the item is
 uploaded again as a new one, a folder with everything in it. A file with an ignored name, which
-Drive has when it was put there by another client, has its deletion cancelled in the same way, but
-is never uploaded.
+Drive has when it was put there by another client, and the shortcut of a
+[Google Doc](#native-google-docs) have their deletion cancelled in the same way, but are never
+uploaded. Another file saved under the name of that shortcut leaves the deletion of the doc
+queued, and is uploaded as a new one once it has run.
 
 A **folder deleted on Drive** takes what it contains there along. The dispatcher drops the
 rows of all that Drive had in it (`renames::on_drive_in`): a row left behind would tell that
@@ -372,6 +374,9 @@ A `rename_local` can be queued before a local rename and run after it:
   renamed since, on either side, takes the renamed file along, and a new one under its
   former name does not get it. The queued path is for a folder that has no row yet.
 - **It is dropped by a local rename of its own item**, which wins (`renames::follow_local`).
+- **It is dropped when Drive reports the item at the path of its row again**: the rename was
+  undone there (`ops::cancel_local_rename`). One that has [begun](#startup-catch-up) goes on, as the
+  disk can have a part of it: the change waits, the cursor being held, and undoes it once it is over. One that was given up is dropped.
 - **Only the last one of an item runs** (`ops::is_superseded`, `ops::drop_older`): another
   would bring back an older name, or clash with a local file for a name it no longer has.
 - **It is not queued, or not run, when its item would go into itself**: the folder it was

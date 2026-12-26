@@ -922,6 +922,42 @@ pub async fn cancel_local_delete(conn: &Connection, sync_item_id: ItemId) -> Res
     .map_err(Into::into)
 }
 
+/// Drop the pending `RenameLocal` of an item that has its former path back on Drive, if any. One
+/// that has [begun](record_begun) stays while it is tried: nothing else tells what the disk has.
+/// Once it is given up, the events of what it moved have had the rows follow.
+pub async fn cancel_local_rename(conn: &Connection, sync_item_id: ItemId) -> Result<()> {
+    conn.call(move |c| {
+        c.execute(
+            "DELETE FROM pending_operation
+             WHERE sync_item_id = ?1 AND op = ?2
+               AND (attempts >= ?3 OR NOT IFNULL(json_extract(payload, '$.begun'), 0))",
+            params![
+                sync_item_id.0,
+                Operation::RenameLocal.as_sql(),
+                MAX_ATTEMPTS
+            ],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Whether a `RenameLocal` of an item has [begun](record_begun) and is still being tried.
+pub async fn is_local_rename_underway(conn: &Connection, id: ItemId) -> Result<bool> {
+    conn.call(move |c| {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pending_operation
+                            WHERE sync_item_id = ?1 AND op = ?2 AND attempts < ?3
+                              AND json_extract(payload, '$.begun'))",
+            params![id.0, Operation::RenameLocal.as_sql(), MAX_ATTEMPTS],
+            |r| r.get(0),
+        )?)
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// Drop the pending `DeleteRemote` of an item that is back on disk, if any.
 pub async fn cancel_remote_delete(conn: &Connection, item: &SyncItem) -> Result<()> {
     let id = item.id;

@@ -611,7 +611,12 @@ async fn scan_entry(
             return Ok(false);
         }
         // Shortcut pointer for a native Google Doc — never re-upload it.
-        Some(item) if item.state == ItemState::Skipped => return Ok(false),
+        Some(item) if item.state == ItemState::Skipped => {
+            if shortcut::is_back(&item, &abs).await {
+                ops::cancel_remote_delete(conn, &item).await?;
+            }
+            return Ok(false);
+        }
         // Tracked file: replay only if its content actually drifted from the
         // last-synced fingerprint.
         Some(item) if item.trashed_at.is_none() => {

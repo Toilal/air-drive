@@ -467,6 +467,15 @@ async fn us2_2_remote_create_propagates_locally() {
     daemon.shutdown().await;
 }
 
+/// 255 bytes is the longest name that file systems take, whatever a download is staged under.
+#[tokio::test]
+async fn us2_2_remote_file_with_the_longest_name_is_downloaded() {
+    let name = format!("{}.txt", "a".repeat(251));
+    let s = Synced::start(&[]).await;
+    s.mock.insert_file(Some(&s.root_id), &name, b"v0");
+    s.converges(&[(&name, "new", V0)]).await;
+}
+
 // ---------------------------------------------------------------------------
 // nested remote create propagates to the matching local subfolder
 // (regression: the poller used to flatten the path to `<file_name>` instead
@@ -5592,6 +5601,76 @@ async fn us2_18_ignored_files_of_a_folder_renamed_onto_a_local_one_are_kept_here
         ("e/b.txt", "e/b.txt", false),
     ];
     s.settle(&on_drive).await;
+}
+
+#[tokio::test]
+async fn us2_18_rename_undone_on_drive_before_it_ran_changes_nothing() {
+    let paths = ["a.txt", "d/", "d/b.txt", "edited.txt"];
+    let s = Synced::start(&paths).await;
+    s.wait_first_poll().await;
+    s.cli("pause");
+    let renames = [("a.txt", "b.txt"), ("d", "e"), ("edited.txt", "c.txt")];
+    for (was, name) in renames {
+        s.move_on_drive(was, "", name);
+    }
+    s.wait_queued("rename_local", 3).await;
+    for (was, _) in renames {
+        s.move_on_drive(was, "", was);
+    }
+    s.edit_on_drive("edited.txt", b"v1");
+    s.wait_queued("rename_local", 0).await;
+    s.cli("resume");
+    s.converges(&[
+        ("a.txt", "a.txt", V0),
+        ("d", "d", FOLDER),
+        ("d/b.txt", "d/b.txt", V0),
+        ("edited.txt", "edited.txt", Some(b"v1")),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn us2_18_google_doc_whose_shortcut_is_back_before_its_deletion_ran_is_kept() {
+    for restart in [false, true] {
+        let mut s = Synced::start(&[]).await;
+        s.wait_first_poll().await;
+        for name in ["Gone", "Notes"] {
+            let id = s.mock.insert_file(Some(&s.root_id), name, b"");
+            s.mock.state.lock().unwrap().change(&id, |file| {
+                file.mime_type = "application/vnd.google-apps.document".into();
+            });
+            s.ids.insert(name.to_owned(), id);
+        }
+        let written = wait_until(T_REMOTE_TO_LOCAL, || async {
+            s.local("Gone.gdoc").exists() && s.local("Notes.gdoc").exists()
+        });
+        assert!(written.await);
+        s.nothing_waits().await;
+
+        s.cli("pause");
+        let outside = s.fx.config_dir.join("Notes.gdoc");
+        std::fs::rename(s.local("Notes.gdoc"), &outside).unwrap();
+        std::fs::remove_file(s.local("Gone.gdoc")).unwrap();
+        s.wait_queued("delete_remote", 2).await;
+        if restart {
+            s.stop().await;
+        }
+        std::fs::rename(&outside, s.local("Notes.gdoc")).unwrap();
+        if restart {
+            s.run().await;
+        } else {
+            s.wait_queued("delete_remote", 1).await;
+            s.cli("resume");
+        }
+        s.wait_queued("delete_remote", 0).await;
+        let uploads = s.mock.upload_count().await;
+        tokio::time::sleep(SETTLE).await;
+        let on_drive = s.expect(&[("Gone", "Gone", true), ("Notes", "Notes", false)]);
+        assert_eq!(s.remote(), on_drive, "{restart}");
+        assert_eq!(s.mock.upload_count().await, uploads);
+        assert!(s.local("Notes.gdoc").exists());
+        s.stop().await;
+    }
 }
 
 /// The names of the documents on Drive stay what they are there.

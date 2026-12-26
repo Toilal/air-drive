@@ -25,6 +25,7 @@ use std::path::Path;
 use crate::drive::metadata::FOLDER_MIME;
 use crate::engine::staging::create_folders;
 use crate::error::{Error, Result};
+use crate::state::items::{ItemKind, ItemState, SyncItem};
 
 /// Mime prefix shared by every native Google app type (Docs, Sheets, folders, …).
 const NATIVE_PREFIX: &str = "application/vnd.google-apps.";
@@ -119,22 +120,32 @@ const MAX_LEN: u64 = 4096;
 
 /// Whether the file at `path` is a shortcut the daemon wrote, whatever folder it was for.
 pub async fn is_shortcut(path: &Path) -> bool {
-    match tokio::fs::metadata(path).await {
-        Ok(meta) if meta.len() <= MAX_LEN => {}
-        _ => return false,
+    doc_of(path).await.is_some()
+}
+
+/// The Drive id of the doc that the file at `path` leads to. `None` when it is not a shortcut the
+/// daemon wrote.
+async fn doc_of(path: &Path) -> Option<String> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if meta.len() > MAX_LEN {
+        return None;
     }
-    let Ok(body) = tokio::fs::read(path).await else {
-        return false;
-    };
-    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return false;
-    };
-    let (Some(mime), Some(id)) = (body["mime_type"].as_str(), body["doc_id"].as_str()) else {
-        return false;
-    };
-    is_native(mime)
+    let body = tokio::fs::read(path).await.ok()?;
+    let body: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let (mime, id) = (body["mime_type"].as_str()?, body["doc_id"].as_str()?);
+    let is_shortcut = is_native(mime)
         && body["url"] == web_url(mime, id)
-        && path.extension().is_some_and(|ext| ext == extension(mime))
+        && path.extension().is_some_and(|ext| ext == extension(mime));
+    is_shortcut.then(|| id.to_owned())
+}
+
+/// Whether the file at `path`, that of `item`, is what was synced there or a version of it. For
+/// a `skipped` item, only the shortcut of its doc is: any other file has yet to be uploaded, once
+/// the deletion of the doc has run.
+pub(super) async fn is_back(item: &SyncItem, path: &Path) -> bool {
+    item.kind == ItemKind::File
+        && (item.state != ItemState::Skipped
+            || item.remote_id.is_some() && doc_of(path).await == item.remote_id)
 }
 
 /// Write a shortcut file at `path`, creating parent directories as needed. Shared by
