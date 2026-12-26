@@ -13,6 +13,7 @@
 //! What a first sync received stays, for the next one to use.
 
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -151,11 +152,16 @@ pub async fn sync_folders_above(path: &Path, local_root: &Path) {
     }
 }
 
-/// Returns whether something was at `path`: what is gone has nothing to sync.
+/// Returns whether something was at `path`: what is gone has nothing to sync. A filesystem that
+/// never syncs a folder says so for each one, so that is no warning.
 async fn sync_or_log(path: &Path) -> bool {
     match sync(path).await {
         Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
+            tracing::debug!(path = %path.display(), error = %e, "cannot be synced to the disk");
+            true
+        }
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "could not sync to the disk");
             true
