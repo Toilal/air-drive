@@ -75,8 +75,9 @@ pub fn rename_to_free_path(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Create the folder at `path` and those missing above it, each synced to the disk before the
 /// next one: a later call does not sync what is there already.
+/// Fails when something else is at one of these paths.
 pub async fn create_folders(path: &Path) -> Result<()> {
-    let missing: Vec<_> = path.ancestors().take_while(|f| !is_there(f)).collect();
+    let missing: Vec<_> = path.ancestors().take_while(|f| !f.is_dir()).collect();
     for folder in missing.iter().rev() {
         tokio::fs::create_dir_all(folder).await?;
         sync_folder_of(folder).await;
@@ -369,6 +370,32 @@ pub(crate) mod tests {
         staged.promote(&dest, None).await.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
         assert_eq!(synced_in(tmp.path()), [".air-drive-partial/op"]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_is_only_created_where_nothing_else_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name);
+        std::fs::create_dir(path("folder")).unwrap();
+        std::fs::write(path("file"), "mine").unwrap();
+        std::os::unix::fs::symlink("folder", path("link")).unwrap();
+        std::os::unix::fs::symlink("gone", path("dangling")).unwrap();
+        for (at, is_created) in [
+            ("folder", true),
+            ("link", true),
+            ("link/new", true),
+            ("new", true),
+            ("file", false),
+            ("file/new", false),
+            ("dangling", false),
+            ("dangling/new", false),
+        ] {
+            let created = create_folders(&path(at)).await;
+            assert_eq!(created.is_ok(), is_created, "{at}");
+            assert_eq!(path(at).is_dir(), is_created, "{at}");
+        }
+        assert_eq!(std::fs::read(path("file")).unwrap(), b"mine");
+        assert!(!is_there(&path("gone")));
     }
 
     #[tokio::test]

@@ -2779,6 +2779,18 @@ mod tests {
         assert_eq!(copies[..2], [COPY, "renamed.txt"]);
     }
 
+    #[tokio::test]
+    async fn a_file_is_not_taken_for_the_folder_to_create_at_its_path() {
+        let r = Received::new(None, None).await;
+        let new = new_folder(&r, "d").await;
+        std::fs::write(r.root.path().join("d"), "mine").unwrap();
+        create_dir_local(&r.q.db, &r.gate, r.root.path(), SymlinkPolicy::Skip, &new)
+            .await
+            .unwrap_err();
+        let item = items::get_by_id(r.q.db.connection(), new.sync_item_id).await;
+        assert_ne!(item.unwrap().unwrap().state, items::ItemState::Synced);
+    }
+
     /// Without its content or its name on the disk, a file recorded as synced would pass for an
     /// edit or a deletion after a power loss.
     #[tokio::test]
