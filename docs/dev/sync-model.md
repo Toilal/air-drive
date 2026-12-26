@@ -376,7 +376,7 @@ A `rename_local` can be queued before a local rename and run after it:
 - **It is dropped by a local rename of its own item**, which wins (`renames::follow_local`).
 - **It is dropped when Drive reports the item at the path of its row again**: the rename was
   undone there (`ops::cancel_local_rename`). One that has [begun](#startup-catch-up) goes on, as the
-  disk can have a part of it: the change waits, the cursor being held, and undoes it once it is over.
+  disk can have a part of it: the change waits, the cursor being held, and undoes it once it is over. One that was given up is dropped.
 - **Only the last one of an item runs** (`ops::is_superseded`, `ops::drop_older`): another
   would bring back an older name, or clash with a local file for a name it no longer has.
 - **It is not queued, or not run, when its item would go into itself**: the folder it was

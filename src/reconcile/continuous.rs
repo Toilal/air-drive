@@ -1548,7 +1548,8 @@ mod tests {
         }
     }
 
-    /// The disk can have a part of it: it goes on, and is undone once it is over.
+    /// The disk can have a part of it: it goes on, and is undone once it is over. Given up, it must
+    /// not be tried again at the next start.
     #[tokio::test]
     async fn a_rename_that_has_begun_is_undone_once_it_is_over() {
         const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
@@ -1597,7 +1598,8 @@ mod tests {
                 for _ in 0..2 {
                     assert_eq!(read_again().await, is_given_up, "{path}");
                     let left: Vec<_> = renames().await.iter().map(|op| op.id).collect();
-                    assert_eq!(left, [rename.id], "{path}");
+                    let expected: &[_] = if is_given_up { &[] } else { &[rename.id] };
+                    assert_eq!(left, expected, "{path}");
                 }
                 if is_given_up {
                     continue;

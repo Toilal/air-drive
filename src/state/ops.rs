@@ -923,14 +923,19 @@ pub async fn cancel_local_delete(conn: &Connection, sync_item_id: ItemId) -> Res
 }
 
 /// Drop the pending `RenameLocal` of an item that has its former path back on Drive, if any. One
-/// that has [begun](record_begun) stays: nothing else tells what the disk has.
+/// that has [begun](record_begun) stays while it is tried: nothing else tells what the disk has.
+/// Once it is given up, the events of what it moved have had the rows follow.
 pub async fn cancel_local_rename(conn: &Connection, sync_item_id: ItemId) -> Result<()> {
     conn.call(move |c| {
         c.execute(
             "DELETE FROM pending_operation
              WHERE sync_item_id = ?1 AND op = ?2
-               AND NOT IFNULL(json_extract(payload, '$.begun'), 0)",
-            params![sync_item_id.0, Operation::RenameLocal.as_sql()],
+               AND (attempts >= ?3 OR NOT IFNULL(json_extract(payload, '$.begun'), 0))",
+            params![
+                sync_item_id.0,
+                Operation::RenameLocal.as_sql(),
+                MAX_ATTEMPTS
+            ],
         )?;
         Ok(())
     })
