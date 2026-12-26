@@ -467,6 +467,15 @@ async fn us2_2_remote_create_propagates_locally() {
     daemon.shutdown().await;
 }
 
+/// 255 bytes is the longest name that file systems take, whatever a download is staged under.
+#[tokio::test]
+async fn us2_2_remote_file_with_the_longest_name_is_downloaded() {
+    let name = format!("{}.txt", "a".repeat(251));
+    let s = Synced::start(&[]).await;
+    s.mock.insert_file(Some(&s.root_id), &name, b"v0");
+    s.converges(&[(&name, "new", V0)]).await;
+}
+
 // ---------------------------------------------------------------------------
 // nested remote create propagates to the matching local subfolder
 // (regression: the poller used to flatten the path to `<file_name>` instead
