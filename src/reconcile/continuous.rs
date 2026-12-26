@@ -98,7 +98,7 @@ pub async fn apply_local(
                 // directory can land before `notify` registers the recursive
                 // watch on it, so the file's own Created event is never
                 // delivered. Walk the new dir and enqueue everything already
-                // inside it (parent-first) so nothing is silently dropped.
+                // inside it (parent-first) so nothing is silently dropped, but the files to ignore.
                 for (child_rel, is_dir) in walk_subtree(&p, local_root, symlinks)? {
                     if is_dir {
                         enqueue_local_dir(db, mapping_id, &child_rel).await?;

@@ -38,7 +38,7 @@ When a **new directory** is created, a file dropped into it can land before
 `notify` registers the recursive watch on the new subdir, so the file's own
 event is never delivered. To avoid silently missing it, `apply_local`'s
 `Created(dir)` handling **rescans the new directory** and enqueues every entry
-already inside it.
+already inside it, but the files with an ignored name.
 
 A **within-tree rename** arrives from inotify as a correlated `From`+`To` pair
 (matched by cookie) and becomes a single `Renamed` event. A **move out of the
