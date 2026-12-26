@@ -949,7 +949,9 @@ single one. `daemon::rescan` then:
 another folder is at the path of the synced one, by its device and inode, unless a synced file is
 in it: the disk was probably unmounted, and every file would be taken for deleted. This is checked
 first, then after each of the changes was looked at again. What fails is tried again, after 1 second
-then twice as long each time, up to 5 minutes.
+then twice as long each time, up to 5 minutes. When some folders cannot be watched, as past
+`fs.inotify.max_user_watches`, the changes are still looked for after each loss, then once more when
+all the folders are watched; the tries in between do not read the files again.
 
 A rename whose events were lost is a deletion and a creation, as when it is made while the daemon is
 stopped. As then, a folder deleted stays on Drive, empty.

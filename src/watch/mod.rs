@@ -177,6 +177,8 @@ impl Watcher {
             pending_renames: Arc::new(Mutex::new(HashMap::new())),
             events: tx.clone(),
             opened: Arc::default(),
+            #[cfg(test)]
+            is_full: Arc::default(),
         };
         let mut inner = source
             .open()
@@ -214,14 +216,33 @@ impl Watcher {
         if let Err(e) = self.flush().await {
             tracing::debug!(error = %e, "the former watcher does not answer");
         }
+        self.with_inner(|inner| *inner = None).await?;
+        self.watch_the_rest().await
+    }
+
+    /// Watch the folders that [`Self::watch_again`] could not, with no loss since: what is watched
+    /// stays so.
+    pub async fn watch_the_rest(&self) -> Result<()> {
         let source = self.source.clone();
         self.with_inner(move |inner| {
-            *inner = None;
-            let watcher = inner.insert(source.open()?);
+            let watcher = match inner {
+                Some(watcher) => watcher,
+                None => inner.insert(source.open()?),
+            };
+            #[cfg(test)]
+            if source.is_full.load(Ordering::Relaxed) {
+                return Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch));
+            }
             watch_tree(watcher, &source.root)
         })
         .await?
         .map_err(|e| Error::Config(format!("notify watch: {e}")))
+    }
+
+    /// Have all the calls that watch folders fail, as when the system allows no more of them.
+    #[cfg(test)]
+    pub fn set_full(&self, is_full: bool) {
+        self.source.is_full.store(is_full, Ordering::Relaxed);
     }
 
     /// Wait until what the system reported so far is in the channel, ahead of what
@@ -316,6 +337,8 @@ struct Source {
     events: mpsc::UnboundedSender<WatchEvent>,
     /// How many watchers were opened: only the last one is listened to.
     opened: Arc<AtomicUsize>,
+    #[cfg(test)]
+    is_full: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Source {

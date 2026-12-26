@@ -218,6 +218,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
             mapping_id: ctx.mapping_id,
             local_root: ctx.local_root.clone(),
             disk,
+            is_loss_pending: false,
             ignore_patterns: ctx.watch_ignore_patterns.clone(),
             symlinks: ctx.symlinks,
             watcher,

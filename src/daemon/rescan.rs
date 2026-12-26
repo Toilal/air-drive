@@ -28,6 +28,8 @@ pub(super) struct Rescan {
     /// The [identity](identity_of) of the synced folder where the synced files were last known to
     /// be. Without their disk, another folder is at its path, where they all look deleted.
     pub disk: (u64, u64),
+    /// Whether changes may have been missed since all of them were last looked for.
+    pub is_loss_pending: bool,
     pub ignore_patterns: Vec<String>,
     pub symlinks: SymlinkPolicy,
     pub watcher: Watcher,
@@ -47,12 +49,11 @@ impl Rescan {
         loop {
             lost.notified().await;
             let mut retry_in = FIRST_RETRY;
-            let mut is_retry = false;
-            while !self.look(is_retry).await {
-                is_retry = true;
+            self.is_loss_pending = true;
+            while !self.look().await {
                 tokio::select! {
                     () = tokio::time::sleep(retry_in) => {}
-                    () = lost.notified() => {}
+                    () = lost.notified() => self.is_loss_pending = true,
                 }
                 retry_in = (retry_in * 2).min(LAST_RETRY);
             }
@@ -60,24 +61,32 @@ impl Rescan {
     }
 
     /// Returns whether all the folders are watched and all the changes were looked for.
-    async fn look(&mut self, is_retry: bool) -> bool {
+    async fn look(&mut self) -> bool {
         // First of all: what is written without the disk is not to be watched, nor sent.
         if let Err(e) = self.find_disk().await {
+            // The former disk is not watched any more once it is unmounted.
+            self.is_loss_pending = true;
             tracing::warn!(error = %e, "cannot look for the changes whose events were lost; will retry");
             return false;
         }
         // What is in the folders that are watched is still to be looked for.
-        let watched = self.watcher.watch_again().await;
+        let watched = if self.is_loss_pending {
+            self.watcher.watch_again().await
+        } else {
+            self.watcher.watch_the_rest().await
+        };
         if let Err(e) = &watched {
             tracing::warn!(error = %e, "some folders are not watched; will retry");
-            // Reading all the files each time would find little more.
-            if is_retry {
+            // Only the folders that are not watched may have changed: reading all the files each
+            // time would cost too much.
+            if !self.is_loss_pending {
                 return false;
             }
         }
         match self.scan().await {
             Ok(found) => {
                 tracing::info!(found, "looked for the changes whose events were lost");
+                self.is_loss_pending = false;
                 watched.is_ok()
             }
             Err(e) => {
@@ -175,6 +184,7 @@ mod tests {
     use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem};
     use crate::state::ops::{self, Operation};
     use crate::watch::debounce;
+    use std::collections::HashSet;
     use tokio::sync::mpsc::UnboundedReceiver;
 
     /// A row, whose content is `v0` for a file.
@@ -224,6 +234,7 @@ mod tests {
             mapping_id: ctx.mapping_id,
             local_root: ctx.local_root.clone(),
             disk: identity_of(&ctx.local_root).unwrap(),
+            is_loss_pending: true,
             ignore_patterns: ctx.watch_ignore_patterns.clone(),
             symlinks: ctx.symlinks,
             watcher,
@@ -335,7 +346,7 @@ mod tests {
         std::fs::rename(root, &disk).unwrap();
         std::fs::rename(&bare, root).unwrap();
 
-        assert!(!rescan.look(false).await);
+        assert!(!rescan.look().await);
         std::fs::write(root.join("another"), "v1").unwrap();
         rescan.watcher.catch_up().await.unwrap();
         assert!(events.try_recv().is_err(), "it is not watched either");
@@ -347,7 +358,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         std::fs::create_dir(root).unwrap();
         std::fs::rename(disk.join("a"), root.join("a")).unwrap();
-        assert!(rescan.look(true).await);
+        assert!(rescan.look().await);
         let gone = WatchEvent::Deleted(root.join("gone"));
         assert_eq!(events.try_recv().unwrap(), gone);
     }
@@ -410,7 +421,7 @@ mod tests {
         let new = ctx.local_root.join("new");
         std::fs::write(&new, "v1").unwrap();
         let (mut rescan, mut events) = rescan(&ctx);
-        assert!(rescan.look(false).await);
+        assert!(rescan.look().await);
         assert_eq!(events.try_recv().unwrap(), WatchEvent::Created(new));
         let gone = WatchEvent::Deleted(ctx.local_root.join("gone"));
         assert_eq!(events.try_recv().unwrap(), gone);
@@ -477,6 +488,72 @@ mod tests {
         let mut deleted = queued(&ctx).await;
         deleted.retain(|(_, op)| *op == Operation::DeleteRemote);
         assert_eq!(deleted, [("gone".to_owned(), Operation::DeleteRemote)]);
+    }
+
+    /// Each case is a loss, then what the look after it finds.
+    #[tokio::test]
+    async fn the_changes_are_looked_for_after_each_loss_though_not_all_is_watched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path()).await;
+        let (root, disk) = (&ctx.local_root, tmp.path().join("disk"));
+        let (mut rescan, mut events) = rescan(&ctx);
+        let create = |name: &str| {
+            std::fs::write(root.join(name), "v1").unwrap();
+            root.join(name)
+        };
+        let mut found = async || {
+            tokio::time::sleep(debounce::DEFAULT_WINDOW).await;
+            let mut found = HashSet::new();
+            while let Ok(event) = events.try_recv() {
+                found.insert(event.path().to_owned());
+            }
+            found
+        };
+        rescan.watcher.set_full(true);
+
+        // The disk is away at first.
+        std::fs::rename(root, &disk).unwrap();
+        assert!(!rescan.look().await);
+        std::fs::rename(&disk, root).unwrap();
+        let first = create("first");
+        rescan.watcher.watch_again().await.unwrap_err();
+        found().await;
+        assert!(!rescan.look().await);
+        assert!(found().await.contains(&first));
+
+        // Nothing is lost: the files are not all read again.
+        create("unseen");
+        assert!(!rescan.look().await);
+        assert!(found().await.is_empty());
+
+        rescan.is_loss_pending = true;
+        assert!(!rescan.look().await);
+        assert!(found().await.contains(&root.join("unseen")));
+
+        let last = create("last");
+        rescan.watcher.set_full(false);
+        assert!(rescan.look().await);
+        assert!(found().await.contains(&last));
+    }
+
+    #[tokio::test]
+    async fn a_loss_while_not_all_is_watched_has_the_changes_looked_for_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path()).await;
+        let (rescan, mut events) = rescan(&ctx);
+        rescan.watcher.set_full(true);
+        rescan.watcher.watch_again().await.unwrap_err();
+        let lost = Arc::new(Notify::new());
+        let running = tokio::spawn(rescan.run(lost.clone()));
+        for name in ["first", "second"] {
+            let path = ctx.local_root.join(name);
+            std::fs::write(&path, "v1").unwrap();
+            lost.notify_one();
+            let is_found = async { while events.recv().await.unwrap().path() != path {} };
+            let in_time = tokio::time::timeout(Duration::from_secs(10), is_found).await;
+            assert!(in_time.is_ok(), "{name}");
+        }
+        running.abort();
     }
 
     #[tokio::test]
