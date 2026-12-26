@@ -116,6 +116,8 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     let (debounced_tx, mut debounced_rx) = mpsc::channel::<WatchEvent>(1024);
     let (remote_tx, mut remote_rx) = mpsc::channel::<RemoteBatch>(1024);
 
+    let disk = crate::reconcile::identity_of(&ctx.local_root)?;
+
     // 1. Local watcher (notify) → raw events channel.
     let ignore_matcher = Arc::new(watch::build_ignore_matcher(&ctx.watch_ignore_patterns)?);
     let (watcher, mut watcher_rx) =
@@ -204,6 +206,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
             db: ctx.db.clone(),
             mapping_id: ctx.mapping_id,
             local_root: ctx.local_root.clone(),
+            disk,
             ignore_patterns: ctx.watch_ignore_patterns.clone(),
             symlinks: ctx.symlinks,
             watcher,

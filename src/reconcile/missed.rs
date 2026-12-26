@@ -19,7 +19,7 @@ use crate::watch::WatchEvent;
 
 use super::{
     LocalEntry, deletion_is_to_queue, fingerprint_if_there, is_at_or_below, is_ignored, links,
-    missing_files, relative_path, walk_local,
+    relative_path, walk_local,
 };
 
 /// Compares the synced folder with its rows.
@@ -27,7 +27,6 @@ pub struct Missed<'a> {
     db: &'a Db,
     mapping_id: MappingId,
     local_root: &'a Path,
-    ignore_patterns: &'a [String],
     ignore: GlobSet,
     symlinks: SymlinkPolicy,
 }
@@ -38,14 +37,13 @@ impl<'a> Missed<'a> {
         db: &'a Db,
         mapping_id: MappingId,
         local_root: &'a Path,
-        ignore_patterns: &'a [String],
+        ignore_patterns: &[String],
         symlinks: SymlinkPolicy,
     ) -> Result<Self> {
         Ok(Self {
             db,
             mapping_id,
             local_root,
-            ignore_patterns,
             ignore: crate::watch::build_ignore_matcher(ignore_patterns)?,
             symlinks,
         })
@@ -53,30 +51,12 @@ impl<'a> Missed<'a> {
 
     /// The events that tell how the disk differs from the rows. An event that is still to be
     /// applied, or an operation that runs, can explain it too: see [`Self::is_still_true`].
-    ///
-    /// Fails when none of the synced files is there: their disk was probably unmounted, or they
-    /// were all renamed just before the rows follow. None of them is taken for deleted.
     pub async fn find(&self) -> Result<Vec<WatchEvent>> {
         let (root, symlinks) = (self.local_root.to_path_buf(), self.symlinks);
         let entries = tokio::task::spawn_blocking(move || walk_local(&root, symlinks))
             .await
             .map_err(|e| Error::Mapping(format!("the synced folder is not listed: {e}")))??
             .entries;
-        // Once the tree is listed: it may have been unmounted meanwhile.
-        let missing = missing_files(
-            self.db,
-            self.mapping_id,
-            self.local_root,
-            self.ignore_patterns,
-            self.symlinks,
-        );
-        if !missing.await?.is_empty() {
-            return Err(Error::Mapping(format!(
-                "none of the synced files is in `{}` any more",
-                self.local_root.display()
-            )));
-        }
-
         let mut found = Vec::new();
         let mut new_folders = HashSet::new();
         for entry in &entries {

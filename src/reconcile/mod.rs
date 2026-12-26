@@ -365,7 +365,7 @@ pub async fn initial(
 }
 
 /// The device and the inode of a folder.
-fn identity_of(folder: &Path) -> Result<(u64, u64)> {
+pub(crate) fn identity_of(folder: &Path) -> Result<(u64, u64)> {
     let meta = std::fs::metadata(folder)?;
     Ok((meta.dev(), meta.ino()))
 }

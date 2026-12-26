@@ -942,9 +942,11 @@ single one. `daemon::rescan` then:
    applied, so that a file that was only renamed is not deleted on Drive. A file being downloaded is
    not taken for deleted either.
 
-`batch_gate` is not held while the files are read. When none of the synced files is there, nothing is
-taken for deleted: their disk was probably unmounted. That scan, like one that fails, is tried again,
-after 1 second then twice as long each time, up to 5 minutes.
+`batch_gate` is not held while the files are read. Nothing is looked for, watched nor reported once
+another folder is at the path of the synced one, by its device and inode, unless a synced file is
+in it: the disk was probably unmounted, and every file would be taken for deleted. This is checked
+first, then after each of the changes was looked at again. What fails is tried again, after 1 second
+then twice as long each time, up to 5 minutes.
 
 A rename whose events were lost is a deletion and a creation, as when it is made while the daemon is
 stopped. As then, a folder deleted stays on Drive, empty.

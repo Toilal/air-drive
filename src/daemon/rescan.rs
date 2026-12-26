@@ -8,8 +8,9 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::config::SymlinkPolicy;
 use crate::daemon::runtime;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::reconcile::missed::Missed;
+use crate::reconcile::{identity_of, missing_files};
 use crate::state::Db;
 use crate::state::mapping::MappingId;
 use crate::watch::Watcher;
@@ -23,6 +24,9 @@ pub(super) struct Rescan {
     pub db: Db,
     pub mapping_id: MappingId,
     pub local_root: PathBuf,
+    /// The [identity](identity_of) of the synced folder where the synced files were last known to
+    /// be. Without their disk, another folder is at its path, where they all look deleted.
+    pub disk: (u64, u64),
     pub ignore_patterns: Vec<String>,
     pub symlinks: SymlinkPolicy,
     pub watcher: Watcher,
@@ -36,7 +40,7 @@ impl Rescan {
     /// Look at everything each time `lost` is signalled. The losses signalled meanwhile are looked
     /// for together, once more. What fails is tried again: the synced files may have been renamed
     /// just before, or their disk unmounted for a while.
-    pub async fn run(self, lost: Arc<Notify>) {
+    pub async fn run(mut self, lost: Arc<Notify>) {
         loop {
             lost.notified().await;
             let mut retry_in = FIRST_RETRY;
@@ -53,7 +57,12 @@ impl Rescan {
     }
 
     /// Returns whether all the folders are watched and all the changes were looked for.
-    async fn look(&self, is_retry: bool) -> bool {
+    async fn look(&mut self, is_retry: bool) -> bool {
+        // First of all: what is written without the disk is not to be watched, nor sent.
+        if let Err(e) = self.find_disk().await {
+            tracing::warn!(error = %e, "cannot look for the changes whose events were lost; will retry");
+            return false;
+        }
         // What is in the folders that are watched is still to be looked for.
         let watched = self.watcher.watch_again().await;
         if let Err(e) = &watched {
@@ -73,6 +82,37 @@ impl Rescan {
                 false
             }
         }
+    }
+
+    /// Fails when the folder is not the one of [`Self::disk`], unless it holds synced files: their
+    /// disk is back, or the folder was replaced by a copy.
+    async fn find_disk(&mut self) -> Result<()> {
+        let found = identity_of(&self.local_root)?;
+        if found == self.disk {
+            return Ok(());
+        }
+        let missing = missing_files(
+            &self.db,
+            self.mapping_id,
+            &self.local_root,
+            &self.ignore_patterns,
+            self.symlinks,
+        );
+        if !missing.await?.is_empty() || identity_of(&self.local_root)? != found {
+            return self.ensure_same_disk();
+        }
+        self.disk = found;
+        Ok(())
+    }
+
+    fn ensure_same_disk(&self) -> Result<()> {
+        if identity_of(&self.local_root)? == self.disk {
+            return Ok(());
+        }
+        Err(Error::Mapping(format!(
+            "another folder is at `{}`: its disk was probably unmounted",
+            self.local_root.display()
+        )))
     }
 
     /// Report the changes that nothing told, and return how many.
@@ -103,6 +143,8 @@ impl Rescan {
         for event in found {
             let _still = self.batch_gate.lock().await;
             if missed.is_still_true(&event).await? {
+                // Once it is looked at: the disk was there then.
+                self.ensure_same_disk()?;
                 self.watcher.report(event);
                 reported += 1;
             }
@@ -171,6 +213,7 @@ mod tests {
             db: ctx.db.clone(),
             mapping_id: ctx.mapping_id,
             local_root: ctx.local_root.clone(),
+            disk: identity_of(&ctx.local_root).unwrap(),
             ignore_patterns: ctx.watch_ignore_patterns.clone(),
             symlinks: ctx.symlinks,
             watcher,
@@ -261,18 +304,52 @@ mod tests {
         assert_eq!(after, [("replaced".to_owned(), Operation::Download)]);
     }
 
-    /// Their disk was probably unmounted.
+    /// The bare folder that an unmounted disk leaves is stood for by another one, renamed there.
     #[tokio::test]
-    async fn nothing_is_taken_for_deleted_when_no_synced_file_is_there() {
+    async fn nothing_is_reported_without_the_disk_of_the_synced_files() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = context(tmp.path()).await;
-        for path in ["a", "b"] {
+        let root = &ctx.local_root;
+        for path in ["a", "gone"] {
             insert(&ctx, path, ItemKind::File, Some(path)).await;
         }
-        std::fs::write(ctx.local_root.join("other"), "v1").unwrap();
-        assert!(missed(&ctx).find().await.is_err());
-        std::fs::write(ctx.local_root.join("a"), "v0").unwrap();
-        assert_eq!(missed(&ctx).find().await.unwrap().len(), 2);
+        std::fs::write(root.join("a"), "v0").unwrap();
+        let (mut rescan, mut events) = rescan(&ctx);
+        let (disk, bare) = (tmp.path().join("disk"), tmp.path().join("bare"));
+        std::fs::create_dir(&bare).unwrap();
+        std::fs::write(bare.join("stray"), "v1").unwrap();
+        std::fs::rename(root, &disk).unwrap();
+        std::fs::rename(&bare, root).unwrap();
+
+        assert!(!rescan.look(false).await);
+        std::fs::write(root.join("another"), "v1").unwrap();
+        rescan.watcher.catch_up().await.unwrap();
+        assert!(events.try_recv().is_err(), "it is not watched either");
+        // It goes after the folder was looked for.
+        assert!(rescan.scan().await.is_err());
+        assert!(events.try_recv().is_err());
+
+        // Mounted again, with another identity.
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::create_dir(root).unwrap();
+        std::fs::rename(disk.join("a"), root.join("a")).unwrap();
+        assert!(rescan.look(true).await);
+        let gone = WatchEvent::Deleted(root.join("gone"));
+        assert_eq!(events.try_recv().unwrap(), gone);
+    }
+
+    #[tokio::test]
+    async fn the_changes_are_found_when_nothing_synced_is_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path()).await;
+        insert(&ctx, "gone", ItemKind::File, Some("gone")).await;
+        let new = ctx.local_root.join("new");
+        std::fs::write(&new, "v1").unwrap();
+        let (mut rescan, mut events) = rescan(&ctx);
+        assert!(rescan.look(false).await);
+        assert_eq!(events.try_recv().unwrap(), WatchEvent::Created(new));
+        let gone = WatchEvent::Deleted(ctx.local_root.join("gone"));
+        assert_eq!(events.try_recv().unwrap(), gone);
     }
 
     #[tokio::test]
@@ -339,21 +416,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_scan_is_tried_again_once_the_files_are_back() {
+    async fn the_scan_is_tried_again_once_the_disk_is_back() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = context(tmp.path()).await;
+        let (root, disk) = (&ctx.local_root, tmp.path().join("disk"));
         for path in ["a", "gone"] {
             insert(&ctx, path, ItemKind::File, Some(path)).await;
         }
+        std::fs::write(root.join("a"), "v0").unwrap();
         let (rescan, mut events) = rescan(&ctx);
-        assert!(!rescan.look(false).await);
-        assert!(events.try_recv().is_err());
+        std::fs::rename(root, &disk).unwrap();
         let lost = Arc::new(Notify::new());
         lost.notify_one();
         let retried = tokio::spawn(rescan.run(lost));
         tokio::time::sleep(FIRST_RETRY / 2).await;
-        std::fs::write(ctx.local_root.join("a"), "v0").unwrap();
-        let gone = WatchEvent::Deleted(ctx.local_root.join("gone"));
+        assert!(events.try_recv().is_err());
+        std::fs::rename(&disk, root).unwrap();
+        let gone = WatchEvent::Deleted(root.join("gone"));
         let is_found = async { while events.recv().await.unwrap() != gone {} };
         let in_time = tokio::time::timeout(Duration::from_secs(30), is_found).await;
         assert!(in_time.is_ok());
