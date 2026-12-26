@@ -294,7 +294,7 @@ async fn enqueue_local_file(
 ) -> Result<()> {
     match items::get_by_relative_path(db.connection(), mapping_id, rel).await? {
         Some(item) => {
-            if item.kind == ItemKind::File {
+            if shortcut::is_back(&item, &local_root.join(rel)).await {
                 ops::cancel_remote_delete(db.connection(), &item).await?;
             }
             if item.state != ItemState::Skipped {
@@ -1448,7 +1448,12 @@ mod tests {
             let (root, conn) = (&tmp.path().join("root"), db.connection());
             std::fs::create_dir_all(root.join("d")).unwrap();
             insert_synced(&db, mapping_id, "d", ItemKind::Dir).await;
-            for path in ["d/back.gdoc", "d/gone.gdoc"] {
+            for path in [
+                "d/back.gdoc",
+                "d/gone.gdoc",
+                "d/replaced.gdoc",
+                "d/other.gdoc",
+            ] {
                 let id = insert_synced(&db, mapping_id, path, ItemKind::File).await;
                 items::set_state(conn, id, ItemState::Skipped)
                     .await
@@ -1457,15 +1462,23 @@ mod tests {
                     .await
                     .unwrap();
             }
-            std::fs::write(root.join("d/back.gdoc"), "{}").unwrap();
+            for (path, content) in [
+                ("d/back.gdoc", shortcut::content(DOC_MIME, "d/back.gdoc")),
+                ("d/replaced.gdoc", "mine".to_owned()),
+                ("d/other.gdoc", shortcut::content(DOC_MIME, "another")),
+            ] {
+                std::fs::write(root.join(path), content).unwrap();
+            }
             let skip = SymlinkPolicy::Skip;
             match found_by {
                 "its folder" => {
                     local_event(WatchEvent::Created(root.join("d")), &db, mapping_id, root).await;
                 }
                 "itself" => {
-                    let event = WatchEvent::Created(root.join("d/back.gdoc"));
-                    local_event(event, &db, mapping_id, root).await;
+                    for path in ["d/back.gdoc", "d/replaced.gdoc", "d/other.gdoc"] {
+                        let event = WatchEvent::Created(root.join(path));
+                        local_event(event, &db, mapping_id, root).await;
+                    }
                 }
                 _ => {
                     crate::reconcile::startup_local_scan(&db, mapping_id, root, &[], skip)
@@ -1474,15 +1487,14 @@ mod tests {
                 }
             }
             let queued = ops::all(conn).await.unwrap();
-            let gone = items::get_by_relative_path(conn, mapping_id, "d/gone.gdoc").await;
-            let gone = gone.unwrap().unwrap().id;
-            assert!(!queued.is_empty(), "{found_by}");
-            assert!(
-                queued
-                    .iter()
-                    .all(|op| op.op == Operation::DeleteRemote && op.sync_item_id == gone),
-                "{found_by}: {queued:?}"
-            );
+            let mut left = Vec::new();
+            for op in queued {
+                let item = items::get_by_id(conn, op.sync_item_id).await.unwrap();
+                left.push((op.op, item.unwrap().relative_path));
+            }
+            let expected = ["d/gone.gdoc", "d/replaced.gdoc", "d/other.gdoc"]
+                .map(|path| (Operation::DeleteRemote, path.to_owned()));
+            assert_eq!(left, expected, "{found_by}");
         }
     }
 

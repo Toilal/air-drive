@@ -86,7 +86,8 @@ item is back at its path before it runs, live or at start-up, it is cancelled
 uploaded again as a new one, a folder with everything in it. A file with an ignored name, which
 Drive has when it was put there by another client, and the shortcut of a
 [Google Doc](#native-google-docs) have their deletion cancelled in the same way, but are never
-uploaded.
+uploaded. Another file saved under the name of that shortcut leaves the deletion of the doc
+queued, and is uploaded as a new one once it has run.
 
 A **folder deleted on Drive** takes what it contains there along. The dispatcher drops the
 rows of all that Drive had in it (`renames::on_drive_in`): a row left behind would tell that

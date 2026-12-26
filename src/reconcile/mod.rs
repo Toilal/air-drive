@@ -612,7 +612,7 @@ async fn scan_entry(
         }
         // Shortcut pointer for a native Google Doc — never re-upload it.
         Some(item) if item.state == ItemState::Skipped => {
-            if item.kind == ItemKind::File {
+            if shortcut::is_back(&item, &abs).await {
                 ops::cancel_remote_delete(conn, &item).await?;
             }
             return Ok(false);
