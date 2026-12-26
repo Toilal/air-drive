@@ -688,7 +688,9 @@ In these cases the record comes after the rename, as it goes with changes of the
 paths are written in `conflict_rename` before the rename, and removed with the transaction that
 records the conflict, or once the file has its name back after an error. Both writes are
 [on the disk](state-schema.md#what-survives-a-power-loss) before what comes next, the rename or
-the item of Drive written at the freed path. After a stop between the
+the item of Drive written at the freed path. So is the rename before its note is removed
+(`staging::sync_renames_at`), and so is its undoing: the file would else pass for deleted, and its
+Drive file go to the trash. After a stop between the
 two, the next start gives the file its name back (`conflict::undo_noted_renames`), as the scan
 would take the copy for a new file and the file for a deleted one. The operation that had set it
 aside is still queued, or the initial reconciliation still to be made, and opens the conflict

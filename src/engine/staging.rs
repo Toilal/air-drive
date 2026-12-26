@@ -73,6 +73,25 @@ pub fn rename_to_free_path(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
+/// Sync to the disk the renames made in the folder that `path` is in. A power loss can undo them
+/// until then.
+///
+/// Not every filesystem can do it: a failure is only logged.
+pub async fn sync_renames_at(path: &Path) {
+    let folder = path.parent().unwrap_or(path);
+    let synced = match tokio::fs::File::open(folder).await {
+        Ok(opened) => opened.sync_all().await,
+        Err(e) => Err(e),
+    };
+    #[cfg(test)]
+    if synced.is_ok() {
+        tests::SYNCED.lock().unwrap().push(folder.to_owned());
+    }
+    if let Err(e) = synced {
+        tracing::warn!(folder = %folder.display(), error = %e, "could not sync a folder to the disk");
+    }
+}
+
 /// Which file is at a path, and when it was last written: it stays equal as long as the file
 /// is neither replaced nor edited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,8 +256,17 @@ pub fn cleanup_orphans(local_root: &Path) -> Result<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The folders that [`sync_renames_at`] synced, those of all the tests.
+    pub(super) static SYNCED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    /// How many times the renames made in `folder` were synced to the disk.
+    pub(crate) fn times_synced(folder: &Path) -> usize {
+        let synced = SYNCED.lock().unwrap();
+        synced.iter().filter(|path| *path == folder).count()
+    }
 
     #[test]
     fn stage_path_creates_partial_dir() {

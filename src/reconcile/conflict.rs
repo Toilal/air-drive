@@ -33,7 +33,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::engine::RemoteFile;
-use crate::engine::staging::{is_there, rename_to_free_path};
+use crate::engine::staging::{is_there, rename_to_free_path, sync_renames_at};
 use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::conflicts;
@@ -198,6 +198,9 @@ pub async fn give_name_to(
 /// The rename of a local file to its conflict name, noted in the state until the conflict is
 /// recorded: after a stop between the two, [`undo_noted_renames`] undoes it. That of a file
 /// whose path is not UTF-8 is not noted, as the state does not tell its exact name.
+///
+/// The rename, or its undoing, is on the disk before the note goes: the state would else tell of
+/// a file at a path that a power loss took from it, which passes for a deletion.
 struct NotedRename<'a> {
     db: &'a Db,
     mapping_id: MappingId,
@@ -231,11 +234,13 @@ impl<'a> NotedRename<'a> {
             made.forget().await;
             return Err(e.into());
         }
+        sync_renames_at(original).await;
         Ok(made)
     }
 
     async fn undo(&self) -> Result<()> {
         rename_to_free_path(&self.copy, self.original)?;
+        sync_renames_at(self.original).await;
         self.forget().await;
         Ok(())
     }
@@ -280,6 +285,7 @@ pub async fn undo_noted_renames(db: &Db, mapping_id: MappingId, local_root: &Pat
                 }
             }
         }
+        sync_renames_at(&original).await;
         conflicts::forget_rename(conn, mapping_id, &to).await?;
     }
     Ok(())
@@ -384,6 +390,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::staging::tests::times_synced;
     use crate::state::tests::{note_writes, writes};
 
     // 1_715_000_000 is 2024-05-06T12:53:20Z (verified against the format_iso_z
@@ -598,6 +605,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_rename_is_undone_on_the_disk_before_it_is_forgotten() {
+        let (tmp, db, item) = conflicts::tests::open_temp_with_item().await;
+        let (conn, mapping) = (db.connection(), doc(&db, item).await.mapping_id);
+        std::fs::write(tmp.path().join(COPY), "mine").unwrap();
+        conflicts::note_rename(conn, mapping, "doc.txt", COPY)
+            .await
+            .unwrap();
+        let sql = "CREATE TRIGGER stop BEFORE DELETE ON conflict_rename
+                   BEGIN SELECT RAISE(ABORT, 'stopped'); END";
+        conn.call(move |c| Ok(c.execute_batch(sql)?)).await.unwrap();
+        // The second time, the file has its name already.
+        for times in [1, 2] {
+            let undone = undo_noted_renames(&db, mapping, tmp.path()).await;
+            undone.unwrap_err();
+            assert!(is_there(&tmp.path().join("doc.txt")));
+            assert_eq!(times_synced(tmp.path()), times);
+        }
+    }
+
     /// Set aside the file of `item`, at `f`, in one of the two ways.
     async fn set_aside_as(db: &Db, root: &Path, item: ItemId, is_given: bool) -> Result<()> {
         let item = items::get_by_id(db.connection(), item).await?.unwrap();
@@ -667,6 +694,9 @@ mod tests {
                 let error = set_aside_as(&db, &root, item, is_given).await;
                 assert!(error.is_err(), "{step}");
                 assert_eq!(files(&root), expected, "{step}");
+                // Once renamed, and once it has its name back.
+                let synced = if step == "conflict_record" { 2 } else { 0 };
+                assert_eq!(times_synced(&root), synced, "{step}");
                 let noted = conflicts::noted_renames(conn, mapping).await.unwrap();
                 assert_eq!(noted, [], "{step}");
                 let open = conflicts::list_unresolved(conn).await.unwrap();

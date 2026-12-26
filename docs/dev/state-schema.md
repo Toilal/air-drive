@@ -12,10 +12,11 @@ sibling `src/state/*.rs` files.
 
 The file is in `WAL` mode with `synchronous = NORMAL`: a write survives the end of the process at
 once, but a power loss only from the next checkpoint on. The disk or Drive can then be ahead of the
-state. That is fine for most writes, as the scan and the changes of Drive are read again at the next
-start, from what the state has.
+state. For most writes, the scan and the changes of Drive are read again at the next start, from what
+the state has. A file can still be taken for another one, as after a rename made on Drive or an edit
+just sent.
 
-What could not be told again is synced to the disk before the daemon goes on (`state::synced`, which
+A few writes are synced to the disk before the daemon goes on (`state::synced`, which
 sets `synchronous = FULL` for a single write):
 
 | Write                                                               | Before                                         |
