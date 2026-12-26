@@ -324,20 +324,27 @@ pub async fn parents_of(http: &DriveHttp, file_id: &str) -> Result<Vec<String>> 
 /// "Remove from My Drive" — by clearing every current parent via `files.update`,
 /// with no owner change. Used to honour a local deletion of a file the user does
 /// **not** own: they cannot trash it, but they can unlink it from their own
-/// Drive (the owner keeps their copy). No-op if the file already has no parents.
+/// Drive (the owner keeps their copy). No-op if the file already has no parents, or
+/// if it was erased or is no longer shared.
 pub async fn remove_from_my_drive(http: &DriveHttp, file_id: &str) -> Result<()> {
-    let parents = parents_of(http, file_id).await?;
-    if parents.is_empty() {
-        return Ok(());
+    let removed = async {
+        let parents = parents_of(http, file_id).await?;
+        if parents.is_empty() {
+            return Ok(());
+        }
+        let remove = parents.join(",");
+        http.patch_json(
+            &format!("files/{file_id}"),
+            &[("removeParents", remove.as_str()), ("fields", "id")],
+            &serde_json::json!({}),
+        )
+        .await
+        .map(|_| ())
+    };
+    match removed.await {
+        Err(Error::DriveHttp { status: 404, .. }) => Ok(()),
+        removed => removed,
     }
-    let remove = parents.join(",");
-    http.patch_json(
-        &format!("files/{file_id}"),
-        &[("removeParents", remove.as_str()), ("fields", "id")],
-        &serde_json::json!({}),
-    )
-    .await?;
-    Ok(())
 }
 
 /// Resolve the `<remote-folder>` argument of `air-drive map`:
@@ -556,6 +563,7 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": "shared-1" })),
             )
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -566,9 +574,34 @@ mod tests {
         )
         .unwrap();
 
-        // No DELETE/trash mock is mounted: if it didn't PATCH removeParents the
-        // request would 404 and this would error.
         remove_from_my_drive(&http, "shared-1").await.unwrap();
+    }
+
+    /// The file is gone when its folders are asked, or when it is removed from them.
+    #[tokio::test]
+    async fn remove_from_my_drive_is_noop_for_a_file_that_is_gone() {
+        use crate::drive::auth::StaticToken;
+        use std::sync::Arc;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let there = serde_json::json!({ "id": "f", "parents": ["folder"] });
+        let there = ResponseTemplate::new(200).set_body_json(there);
+        for (get, patch, is_done) in [
+            (ResponseTemplate::new(404), 200, true),
+            (there.clone(), 404, true),
+            (there, 403, false),
+        ] {
+            let server = MockServer::builder().start().await;
+            for (verb, answer) in [("GET", get), ("PATCH", ResponseTemplate::new(patch))] {
+                let mock = Mock::given(method(verb)).respond_with(answer);
+                mock.mount(&server).await;
+            }
+            let token = Arc::new(StaticToken::new("t"));
+            let http = DriveHttp::with_bases(token, server.uri(), server.uri()).unwrap();
+            let removed = remove_from_my_drive(&http, "f").await;
+            assert_eq!(removed.is_ok(), is_done, "{patch}");
+        }
     }
 
     #[tokio::test]
@@ -585,6 +618,11 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": "orphan" })),
             )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
             .mount(&server)
             .await;
 
