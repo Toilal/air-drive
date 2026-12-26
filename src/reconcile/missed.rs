@@ -19,7 +19,7 @@ use crate::watch::{LocalKind, WatchEvent, classify_local};
 
 use super::{
     LocalEntry, deletion_is_to_queue, fingerprint_if_there, is_at_or_below, is_ignored, links,
-    relative_path, walk_what_is_readable,
+    relative_path, shortcut, walk_what_is_readable,
 };
 
 /// What [`Missed::find`] finds.
@@ -155,7 +155,10 @@ impl<'a> Missed<'a> {
             _ => return Ok(Some(WatchEvent::Created(abs))),
         };
         if item.state == ItemState::Skipped {
-            return Ok(None);
+            let is_kept = !entry.is_dir
+                && ops::is_queued(conn, item.id, Operation::DeleteRemote).await?
+                && shortcut::is_back(&item, &abs).await;
+            return Ok(is_kept.then_some(WatchEvent::Modified(abs)));
         }
         if entry.is_dir != (item.kind == ItemKind::Dir) {
             let is_deleted = self.is_deleted(&item).await?;

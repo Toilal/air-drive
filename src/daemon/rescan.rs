@@ -273,10 +273,16 @@ mod tests {
             ("back", "v0"),
             ("trashed", "v0"),
             ("skipped", "v1"),
+            ("replaced.gdoc", "v1"),
             ("new", "v1"),
             ("new.ignored", "v1"),
         ];
         for (path, content) in on_disk {
+            std::fs::write(root.join(path), content).unwrap();
+        }
+        for path in ["back.gdoc", "same.gdoc"] {
+            let mime = "application/vnd.google-apps.document";
+            let content = crate::reconcile::shortcut::content(mime, path);
             std::fs::write(root.join(path), content).unwrap();
         }
         std::fs::create_dir_all(root.join("new folder/below")).unwrap();
@@ -301,10 +307,20 @@ mod tests {
         }
         let trashed = insert(&ctx, "trashed", ItemKind::File, Some("trashed")).await;
         items::mark_trashed(conn, trashed, 1).await.unwrap();
-        let skipped = insert(&ctx, "skipped", ItemKind::File, Some("skipped")).await;
-        items::set_state(conn, skipped, ItemState::Skipped)
-            .await
-            .unwrap();
+        for (path, is_deleted) in [
+            ("skipped", false),
+            ("same.gdoc", false),
+            ("back.gdoc", true),
+            ("replaced.gdoc", true),
+        ] {
+            let skipped = insert(&ctx, path, ItemKind::File, Some(path)).await;
+            items::set_state(conn, skipped, ItemState::Skipped)
+                .await
+                .unwrap();
+            if is_deleted {
+                queue(&ctx, skipped, Operation::DeleteRemote).await;
+            }
+        }
 
         let before = queued(&ctx).await;
         let Found {
@@ -315,6 +331,7 @@ mod tests {
         found.sort_by(|a, b| a.path().cmp(b.path()));
         let expected = [
             Modified(root.join("back")),
+            Modified(root.join("back.gdoc")),
             Modified(root.join("edited")),
             Deleted(root.join("gone")),
             Deleted(root.join("never sent")),
