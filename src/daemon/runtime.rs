@@ -33,7 +33,7 @@ use crate::drive::changes::RemoteChange;
 use crate::drive::http::DriveHttp;
 use crate::drive::metadata::{self, DriveFileMeta};
 use crate::drive::root::RemoteRoot;
-use crate::engine::staging::{FileState, Staged, is_there};
+use crate::engine::staging::{self, FileState, Staged, is_there};
 use crate::engine::{Deleted, RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
 use crate::reconcile::{conflict, continuous, fingerprint, links};
@@ -1146,7 +1146,7 @@ async fn create_dir_local(
     bring_back(db, local_root, mapping_id, path).await?;
     links::move_aside(db, mapping_id, local_root, path, symlinks).await?;
     let local = local_root.join(path);
-    tokio::fs::create_dir_all(&local).await.map_err(Error::Io)?;
+    staging::create_folders(&local).await?;
     items::set_state(db.connection(), item.id, items::ItemState::Synced).await
 }
 
@@ -1260,7 +1260,7 @@ async fn place(
                 replaces = None;
             }
             if let Some(parent) = local.parent() {
-                std::fs::create_dir_all(parent)?;
+                staging::create_folders(parent).await?;
             }
             version.promote(&local, replaces).await?;
         }
@@ -1452,7 +1452,7 @@ async fn rename_on_disk(
             )));
         }
         if let Some(folder) = new_local.parent() {
-            tokio::fs::create_dir_all(folder).await.map_err(Error::Io)?;
+            staging::create_folders(folder).await?;
         }
         renamed = rename().await;
     }
@@ -1601,7 +1601,7 @@ fn backoff_seconds(attempt: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::staging;
+    use crate::engine::staging::tests::{fail_to_sync, synced_in};
     use crate::state::conflicts;
 
     #[test]
@@ -2777,6 +2777,72 @@ mod tests {
         let copies = r.copies().await;
         assert_eq!(copies.len(), 3);
         assert_eq!(copies[..2], [COPY, "renamed.txt"]);
+    }
+
+    #[tokio::test]
+    async fn a_file_is_not_taken_for_the_folder_to_create_at_its_path() {
+        let r = Received::new(None, None).await;
+        let new = new_folder(&r, "d").await;
+        std::fs::write(r.root.path().join("d"), "mine").unwrap();
+        create_dir_local(&r.q.db, &r.gate, r.root.path(), SymlinkPolicy::Skip, &new)
+            .await
+            .unwrap_err();
+        let item = items::get_by_id(r.q.db.connection(), new.sync_item_id).await;
+        assert_ne!(item.unwrap().unwrap().state, items::ItemState::Synced);
+    }
+
+    /// Without its content or its name on the disk, a file recorded as synced would pass for an
+    /// edit or a deletion after a power loss.
+    #[tokio::test]
+    async fn what_is_received_is_on_the_disk_before_it_is_recorded() {
+        for (path, folders) in [("a.txt", vec![""]), ("d/a.txt", vec!["", "d"])] {
+            let r = Received::new(None, None).await;
+            r.sql(format!("UPDATE sync_item SET relative_path = '{path}'"))
+                .await;
+            r.sql(
+                "CREATE TRIGGER stop BEFORE UPDATE ON sync_item
+                 BEGIN SELECT RAISE(ABORT, 'stopped'); END"
+                    .to_owned(),
+            )
+            .await;
+            let error = r.try_place().await.unwrap_err().to_string();
+            assert!(error.contains("stopped"), "{error}");
+            let mut expected = vec![".air-drive-partial/op"];
+            expected.extend(folders);
+            assert_eq!(synced_in(r.root.path()), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_that_cannot_be_on_the_disk_is_tried_again() {
+        let d = Dispatch::new(200, |_| Ok(())).await;
+        d.push("a.txt", Operation::Download).await;
+        d.hold_retries().await;
+        let staged = staging::stage_path(d.root.path(), "a.txt").unwrap();
+        fail_to_sync(&staged);
+        d.run_until(async || d.nothing_is_due().await).await;
+        let [op] = d.queued().await.try_into().unwrap();
+        assert!(op.last_error.unwrap().contains("not synced"));
+        assert!(!staged.exists());
+        let local = std::fs::read(d.root.path().join("a.txt")).unwrap();
+        assert_eq!(local, b"content");
+    }
+
+    #[tokio::test]
+    async fn a_new_folder_is_on_the_disk_before_it_is_recorded() {
+        let r = Received::new(None, None).await;
+        let new = new_folder(&r, "d/e").await;
+        r.sql(
+            "CREATE TRIGGER stop BEFORE UPDATE OF state ON sync_item
+             BEGIN SELECT RAISE(ABORT, 'stopped'); END"
+                .to_owned(),
+        )
+        .await;
+        let root = r.root.path();
+        create_dir_local(&r.q.db, &r.gate, root, SymlinkPolicy::Skip, &new)
+            .await
+            .unwrap_err();
+        assert_eq!(synced_in(root), ["", "d"]);
     }
 
     /// The download was queued for a version that Drive does not have any more.

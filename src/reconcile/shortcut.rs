@@ -23,6 +23,7 @@
 use std::path::Path;
 
 use crate::drive::metadata::FOLDER_MIME;
+use crate::engine::staging::create_folders;
 use crate::error::{Error, Result};
 
 /// Mime prefix shared by every native Google app type (Docs, Sheets, folders, …).
@@ -141,7 +142,7 @@ pub async fn is_shortcut(path: &Path) -> bool {
 /// `Operation::WriteShortcut` path.
 pub async fn write(path: &Path, body: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(Error::Io)?;
+        create_folders(parent).await?;
     }
     tokio::fs::write(path, body).await.map_err(Error::Io)
 }

@@ -73,23 +73,33 @@ pub fn rename_to_free_path(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
-/// Sync to the disk the renames made in the folder that `path` is in. A power loss can undo them
-/// until then.
+/// Create the folder at `path` and those missing above it, each synced to the disk before the
+/// next one: a later call does not sync what is there already.
+/// Fails when something else is at one of these paths.
+pub async fn create_folders(path: &Path) -> Result<()> {
+    let missing: Vec<_> = path.ancestors().take_while(|f| !f.is_dir()).collect();
+    for folder in missing.iter().rev() {
+        tokio::fs::create_dir_all(folder).await?;
+        sync_folder_of(folder).await;
+    }
+    Ok(())
+}
+
+/// Sync to the disk what was created or renamed in the folder that `path` is in. A power loss can
+/// undo it until then.
 ///
 /// Not every filesystem can do it: a failure is only logged.
-pub async fn sync_renames_at(path: &Path) {
+pub async fn sync_folder_of(path: &Path) {
     let folder = path.parent().unwrap_or(path);
-    let synced = match tokio::fs::File::open(folder).await {
-        Ok(opened) => opened.sync_all().await,
-        Err(e) => Err(e),
-    };
-    #[cfg(test)]
-    if synced.is_ok() {
-        tests::SYNCED.lock().unwrap().push(folder.to_owned());
-    }
-    if let Err(e) = synced {
+    if let Err(e) = sync(folder).await {
         tracing::warn!(folder = %folder.display(), error = %e, "could not sync a folder to the disk");
     }
+}
+
+async fn sync(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    tests::note_sync(path)?;
+    tokio::fs::File::open(path).await?.sync_all().await
 }
 
 /// Which file is at a path, and when it was last written: it stays equal as long as the file
@@ -131,9 +141,15 @@ pub struct Staged {
 }
 
 impl Staged {
-    /// Take over the bytes written at `path`, a [`stage_path`] or below [`first_sync_dir`].
+    /// Take over the bytes written at `path`, a [`stage_path`] or below [`first_sync_dir`], and
+    /// sync them to the disk: an empty file left by a power loss would pass for an edit, and
+    /// replace the version of Drive.
     pub async fn new(path: PathBuf) -> Result<Self> {
-        match fingerprint::compute_local(&path).await {
+        let read = async {
+            sync(&path).await?;
+            fingerprint::compute_local(&path).await
+        };
+        match read.await {
             Ok((size, md5)) => Ok(Self { path, size, md5 }),
             Err(e) => {
                 discard(&path)?;
@@ -146,15 +162,23 @@ impl Staged {
     /// [state](FileState::read) of what is to be replaced, `None` when nothing is.
     ///
     /// Fails and writes nothing when the parent directory is missing, or when what is at
-    /// `final_path` is not in that state any more.
+    /// `final_path` is not in that state any more. Otherwise the file is synced to the disk in its
+    /// folder: one missing after a power loss would pass for deleted.
     ///
     /// The synced folder can hold folders of other filesystems, that nothing is moved to: the
     /// bytes are copied there first, in a [`PARTIAL_DIR`] next to `final_path`.
     pub async fn promote(&self, final_path: &Path, replaces: Option<FileState>) -> Result<()> {
         match move_to(&self.path, final_path, replaces) {
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
-            moved => return moved,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                self.promote_copy(final_path, replaces).await?;
+            }
+            moved => moved?,
         }
+        sync_folder_of(final_path).await;
+        Ok(())
+    }
+
+    async fn promote_copy(&self, final_path: &Path, replaces: Option<FileState>) -> Result<()> {
         let near = stage_path(
             final_path.parent().unwrap_or(final_path),
             &final_path.file_name().unwrap_or_default().to_string_lossy(),
@@ -177,12 +201,13 @@ impl Drop for Staged {
     }
 }
 
-/// Copy a file with its modification time.
+/// Copy a file with its modification time, and sync the copy to the disk.
 async fn copy_as_it_is(from: &Path, to: &Path) -> Result<()> {
     tokio::fs::copy(from, to).await?;
     let modified = std::fs::metadata(from)?.modified()?;
     let copy = std::fs::File::options().append(true).open(to)?;
-    Ok(copy.set_modified(modified)?)
+    copy.set_modified(modified)?;
+    Ok(sync(to).await?)
 }
 
 fn move_to(from: &Path, to: &Path, replaces: Option<FileState>) -> Result<()> {
@@ -257,15 +282,39 @@ pub fn cleanup_orphans(local_root: &Path) -> Result<usize> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
-    /// The folders that [`sync_renames_at`] synced, those of all the tests.
-    pub(super) static SYNCED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    /// What was synced to the disk, by all the tests.
+    static SYNCED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-    /// How many times the renames made in `folder` were synced to the disk.
-    pub(crate) fn times_synced(folder: &Path) -> usize {
+    /// What cannot be synced to the disk.
+    static UNSYNCABLE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn note_sync(path: &Path) -> std::io::Result<()> {
+        if UNSYNCABLE.lock().unwrap().iter().any(|p| p == path) {
+            return Err(std::io::Error::other("not synced"));
+        }
+        SYNCED.lock().unwrap().push(path.to_owned());
+        Ok(())
+    }
+
+    /// Have every sync of `path` to the disk fail.
+    pub(crate) fn fail_to_sync(path: &Path) {
+        UNSYNCABLE.lock().unwrap().push(path.to_owned());
+    }
+
+    /// The files and folders in `root` that were synced to the disk, in that order. `root` itself
+    /// is at `""`.
+    pub(crate) fn synced_in(root: &Path) -> Vec<String> {
         let synced = SYNCED.lock().unwrap();
-        synced.iter().filter(|path| *path == folder).count()
+        let inside = synced
+            .iter()
+            .filter_map(|path| path.strip_prefix(root).ok());
+        inside
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
     }
 
     #[test]
@@ -308,6 +357,63 @@ pub(crate) mod tests {
             let written = fingerprint::compute_local(&dest).await.unwrap();
             assert_eq!((staged.size, staged.md5.clone()), written);
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_goes_to_a_folder_that_cannot_be_synced() {
+        let tmp = tempfile::tempdir().unwrap();
+        fail_to_sync(tmp.path());
+        let staging = stage_path(tmp.path(), "op").unwrap();
+        std::fs::write(&staging, b"hello").unwrap();
+        let staged = Staged::new(staging).await.unwrap();
+        let dest = tmp.path().join("out.bin");
+        staged.promote(&dest, None).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+        assert_eq!(synced_in(tmp.path()), [".air-drive-partial/op"]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_is_only_created_where_nothing_else_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name);
+        std::fs::create_dir(path("folder")).unwrap();
+        std::fs::write(path("file"), "mine").unwrap();
+        std::os::unix::fs::symlink("folder", path("link")).unwrap();
+        std::os::unix::fs::symlink("gone", path("dangling")).unwrap();
+        for (at, is_created) in [
+            ("folder", true),
+            ("link", true),
+            ("link/new", true),
+            ("new", true),
+            ("file", false),
+            ("file/new", false),
+            ("dangling", false),
+            ("dangling/new", false),
+        ] {
+            let created = create_folders(&path(at)).await;
+            assert_eq!(created.is_ok(), is_created, "{at}");
+            assert_eq!(path(at).is_dir(), is_created, "{at}");
+        }
+        assert_eq!(std::fs::read(path("file")).unwrap(), b"mine");
+        assert!(!is_there(&path("gone")));
+    }
+
+    #[tokio::test]
+    async fn each_folder_created_is_synced_in_the_one_above() {
+        let tmp = tempfile::tempdir().unwrap();
+        for _ in 0..2 {
+            create_folders(&tmp.path().join("a/b")).await.unwrap();
+            assert_eq!(synced_in(tmp.path()), ["", "a"]);
+        }
+        create_folders(&tmp.path().join("a/b/c")).await.unwrap();
+        assert_eq!(synced_in(tmp.path()), ["", "a", "a/b"]);
+        assert!(tmp.path().join("a/b/c").is_dir());
+
+        let too_long = "x".repeat(300);
+        let failed = create_folders(&tmp.path().join("d").join(too_long)).await;
+        failed.unwrap_err();
+        assert!(tmp.path().join("d").is_dir());
+        assert_eq!(synced_in(tmp.path()), ["", "a", "a/b", ""]);
     }
 
     #[tokio::test]
@@ -354,9 +460,12 @@ pub(crate) mod tests {
             Staged::new(staging).await.unwrap()
         };
         for content in ["new", "newer"] {
+            let before = synced_in(other.path()).len();
             let staged = stage(content).await;
             staged.promote(&dest, FileState::read(&dest)).await.unwrap();
             assert_eq!(std::fs::read_to_string(&dest).unwrap(), content);
+            let synced = synced_in(other.path());
+            assert_eq!(synced[before..], [".air-drive-partial/out.bin", ""]);
             let written = std::fs::metadata(&dest).unwrap();
             assert_eq!(written.modified().unwrap(), modified);
         }

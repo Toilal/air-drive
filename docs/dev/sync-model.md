@@ -578,7 +578,9 @@ their files for deleted. The pass:
      there meanwhile is compared with it once it is downloaded: linked when the content is the
      same, otherwise a [conflict](#conflicts), the one from Drive keeping the name. If it is gone
      by then, the one from Drive takes its place;
-   - gets the same queued `download` when it was not received. A batch that fails without Drive
+   - gets the same queued `download` when it was not received, or when what was received cannot be
+     read or [synced to the disk](state-schema.md#what-survives-a-power-loss). Only a full disk
+     stops the pass. A batch that fails without Drive
      or the account being the cause does not stop the next ones. rclone writes a few characters
      otherwise in a name (a line break or another control character, `／`, `‛`), and is not given
      such a name.
@@ -689,7 +691,7 @@ paths are written in `conflict_rename` before the rename, and removed with the t
 records the conflict, or once the file has its name back after an error. Both writes are
 [on the disk](state-schema.md#what-survives-a-power-loss) before what comes next, the rename or
 the item of Drive written at the freed path. So is the rename before its note is removed
-(`staging::sync_renames_at`), and so is its undoing: the file would else pass for deleted, and its
+(`staging::sync_folder_of`), and so is its undoing: the file would else pass for deleted, and its
 Drive file go to the trash. After a stop between the
 two, the next start gives the file its name back (`conflict::undo_noted_renames`), as the scan
 would take the copy for a new file and the file for a deleted one. The operation that had set it

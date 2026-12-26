@@ -81,11 +81,19 @@ impl Downloads<'_> {
         Ok(left)
     }
 
+    /// The content received for `file`, if it can be read and synced to the disk. A full disk
+    /// is about every file.
     async fn received(&self, file: &RemoteEntry) -> Result<Option<Staged>> {
         let path = staging::first_sync_dir(self.local_root).join(&file.relative_path);
-        match path.is_file() {
-            true => Staged::new(path).await.map(Some),
-            false => Ok(None),
+        if !path.is_file() {
+            return Ok(None);
+        }
+        match Staged::new(path).await {
+            Err(Error::Io(e)) if e.kind() != std::io::ErrorKind::StorageFull => {
+                tracing::warn!(relative_path = %file.relative_path, error = %e, "what was received is lost");
+                Ok(None)
+            }
+            received => received.map(Some),
         }
     }
 
@@ -116,7 +124,7 @@ impl Downloads<'_> {
         }
         let local = self.local_root.join(path);
         if let Some(folder) = local.parent() {
-            std::fs::create_dir_all(folder)?;
+            staging::create_folders(folder).await?;
         }
         received.promote(&local, None).await
     }
@@ -178,6 +186,7 @@ fn batches<'a, 'f>(files: &'a [&'f RemoteEntry]) -> Vec<&'a [&'f RemoteEntry]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::staging::tests::{fail_to_sync, synced_in};
     use crate::state::items::{ItemState, SyncItem};
     use crate::state::ops::{self, Operation};
     use crate::state::{accounts, mapping};
@@ -359,6 +368,35 @@ mod tests {
             assert!(fx.row(path).await.is_import_pending());
         }
         let expected = paths.map(|p| (p.to_owned(), Operation::Download));
+        assert_eq!(fx.queued().await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_file_is_on_the_disk_before_it_is_recorded() {
+        let fx = Fixture::new().await;
+        fx.receive("d/a.txt", "theirs");
+        let stop = "CREATE TRIGGER stop BEFORE INSERT ON sync_item
+                    BEGIN SELECT RAISE(ABORT, 'stopped'); END";
+        let conn = fx.db.connection();
+        conn.call(move |c| Ok(c.execute_batch(stop)?))
+            .await
+            .unwrap();
+        let (downloads, file) = (fx.downloads(), on_drive("d/a.txt", "a", "theirs"));
+        let received = downloads.received(&file).await.unwrap();
+        downloads.settle(&file, received).await.unwrap_err();
+        let expected = [".air-drive-partial/first-sync/d/a.txt", "", "d"];
+        assert_eq!(synced_in(&fx.root), expected);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_on_the_disk_is_queued_for_download() {
+        let fx = Fixture::new().await;
+        fx.receive("a.txt", "theirs");
+        fail_to_sync(&staging::first_sync_dir(&fx.root).join("a.txt"));
+        fx.settle(&on_drive("a.txt", "a", "theirs")).await;
+        assert!(!fx.root.join("a.txt").exists());
+        assert!(fx.row("a.txt").await.is_import_pending());
+        let expected = [("a.txt".to_owned(), Operation::Download)];
         assert_eq!(fx.queued().await, expected);
     }
 

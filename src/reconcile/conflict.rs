@@ -33,7 +33,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::engine::RemoteFile;
-use crate::engine::staging::{is_there, rename_to_free_path, sync_renames_at};
+use crate::engine::staging::{is_there, rename_to_free_path, sync_folder_of};
 use crate::error::{Error, Result};
 use crate::state::Db;
 use crate::state::conflicts;
@@ -234,13 +234,13 @@ impl<'a> NotedRename<'a> {
             made.forget().await;
             return Err(e.into());
         }
-        sync_renames_at(original).await;
+        sync_folder_of(original).await;
         Ok(made)
     }
 
     async fn undo(&self) -> Result<()> {
         rename_to_free_path(&self.copy, self.original)?;
-        sync_renames_at(self.original).await;
+        sync_folder_of(self.original).await;
         self.forget().await;
         Ok(())
     }
@@ -285,7 +285,7 @@ pub async fn undo_noted_renames(db: &Db, mapping_id: MappingId, local_root: &Pat
                 }
             }
         }
-        sync_renames_at(&original).await;
+        sync_folder_of(&original).await;
         conflicts::forget_rename(conn, mapping_id, &to).await?;
     }
     Ok(())
@@ -390,7 +390,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::staging::tests::times_synced;
+    use crate::engine::staging::tests::synced_in;
     use crate::state::tests::{note_writes, writes};
 
     // 1_715_000_000 is 2024-05-06T12:53:20Z (verified against the format_iso_z
@@ -621,7 +621,7 @@ mod tests {
             let undone = undo_noted_renames(&db, mapping, tmp.path()).await;
             undone.unwrap_err();
             assert!(is_there(&tmp.path().join("doc.txt")));
-            assert_eq!(times_synced(tmp.path()), times);
+            assert_eq!(synced_in(tmp.path()).len(), times);
         }
     }
 
@@ -696,7 +696,7 @@ mod tests {
                 assert_eq!(files(&root), expected, "{step}");
                 // Once renamed, and once it has its name back.
                 let synced = if step == "conflict_record" { 2 } else { 0 };
-                assert_eq!(times_synced(&root), synced, "{step}");
+                assert_eq!(synced_in(&root).len(), synced, "{step}");
                 let noted = conflicts::noted_renames(conn, mapping).await.unwrap();
                 assert_eq!(noted, [], "{step}");
                 let open = conflicts::list_unresolved(conn).await.unwrap();
