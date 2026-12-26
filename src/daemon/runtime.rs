@@ -502,6 +502,8 @@ async fn settle_remote_deletion(
     left: Vec<items::ItemId>,
 ) -> Result<()> {
     let conn = db.connection();
+    // It would be uploaded as a new one if it came back after a power loss.
+    staging::sync_folders_above(&local_root.join(&item.relative_path), local_root).await;
     for path in renames::forget(conn, left).await? {
         // Nothing happens for a path that holds nothing.
         let created = WatchEvent::Created(local_root.join(&path));
@@ -768,6 +770,8 @@ async fn execute(
                 }
             } else {
                 // Not on Drive — just drop the row.
+                staging::sync_folders_above(&local_root.join(&item.relative_path), local_root)
+                    .await;
                 items::delete(db.connection(), item.id).await?;
             }
         }
@@ -2973,6 +2977,30 @@ mod tests {
                 assert!(op.last_error.unwrap().contains("stopped"));
                 assert_eq!(synced_in(d.root.path()), synced, "{path} {tombstone}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn what_the_user_deleted_is_off_the_disk_before_its_row_is_dropped() {
+        for is_on_drive in [true, false] {
+            let d = Dispatch::new(200, |_| Ok(())).await;
+            std::fs::create_dir(d.root.path().join("d")).unwrap();
+            d.q.push("d/a.txt", Operation::DeleteRemote, 1).await;
+            let conn = d.q.db.connection();
+            if !is_on_drive {
+                let [op] = d.queued().await.try_into().unwrap();
+                items::detach_remote(conn, op.sync_item_id).await.unwrap();
+            }
+            let stop = "CREATE TRIGGER stop BEFORE DELETE ON sync_item
+                        BEGIN SELECT RAISE(ABORT, 'stopped'); END";
+            conn.call(move |c| Ok(c.execute_batch(stop)?))
+                .await
+                .unwrap();
+            d.hold_retries().await;
+            d.run_until(async || d.nothing_is_due().await).await;
+            let [op] = d.queued().await.try_into().unwrap();
+            assert!(op.last_error.unwrap().contains("stopped"));
+            assert_eq!(synced_in(d.root.path()), ["d", ""], "{is_on_drive}");
         }
     }
 
