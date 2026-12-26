@@ -175,8 +175,9 @@ Slides → `.gslides`, anything else → `.glink`). Opening it gives you the doc
 web URL so you can jump straight to it in the browser.
 
 These shortcuts are **one-way**: air-drive creates, renames, and removes them to
-follow the doc on Drive, but never uploads a shortcut back. Editing or deleting a
-`.gdoc` file locally does **not** change the underlying Google Doc. Every shortcut
+follow the doc on Drive, but never uploads a shortcut back. Editing a `.gdoc` file
+does **not** change the underlying Google Doc, but **deleting it deletes the doc on
+Drive**, as `remote_deletes` tells (see [`[sync]`](#sync--synchronisation-policy)). Every shortcut
 is listed under the `skipped` section of [`air-drive status`](cli.md#status) so
 these files are visible rather than silently missing. Those of a folder you no longer
 [map](cli.md#map) stay on the computer, and are not listed.
