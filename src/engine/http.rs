@@ -39,9 +39,6 @@ impl HttpEngine {
         }
     }
 
-    /// Remove a remote object by id, honouring [`RemoteDeleteMode`]: trash
-    /// (recoverable) or permanent `files.delete`. Shared by file and folder
-    /// deletes, which behave identically on Drive.
     fn content_type_for(name: &str) -> &'static str {
         match name.rsplit('.').next().unwrap_or("") {
             "txt" => "text/plain",
