@@ -30,6 +30,9 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
 /// The watcher is held at the first event of this file.
 const HOLD: &str = "hold.ignored";
+/// A folder, synced whatever its name. As a file of this name is ignored, the deletion of one is
+/// taken for that of the folder, which goes from Drive: until then it stays there, empty.
+const BEFORE: &str = "before.ignored";
 const T_DONE: Duration = Duration::from_secs(60);
 /// Longer than the daemon takes to look for what was lost.
 const T_DOWNLOAD: Duration = Duration::from_secs(5);
@@ -117,7 +120,8 @@ fn on_disk(root: &Path) -> Tree {
         for entry in fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
             let relative = path.strip_prefix(root).unwrap().to_string_lossy();
-            if relative.ends_with(".ignored") || relative.starts_with(".air-drive-partial") {
+            let is_ignored = relative.ends_with(".ignored") && !path.is_dir();
+            if is_ignored || relative.starts_with(".air-drive-partial") {
                 continue;
             }
             if path.is_dir() {
@@ -249,6 +253,11 @@ async fn what_changes_while_events_are_lost_reaches_drive() {
     let polls = || mock.state.lock().unwrap().polls;
     assert!(wait_until(T_DONE, || async { is_watched(&root) && polls() > 1 }).await);
 
+    fs::create_dir(root.join(BEFORE)).unwrap();
+    fs::write(root.join(BEFORE).join("a"), "a").unwrap();
+    let is_sent = || async { on_drive(&mock, &root_id).0 == on_disk(&root) };
+    assert!(wait_until(T_DONE, is_sent).await);
+
     // Their downloads last until all the rest is found.
     let incoming = {
         let mut st = mock.state.lock().unwrap();
@@ -271,15 +280,17 @@ async fn what_changes_while_events_are_lost_reaches_drive() {
     fs::write(root.join("edited"), "edited since").unwrap();
     fs::remove_file(root.join("deleted")).unwrap();
     fs::write(root.join("created"), "new").unwrap();
+    fs::rename(root.join(BEFORE), root.join("after")).unwrap();
     fs::create_dir_all(root.join("folder/below")).unwrap();
     fs::write(root.join("folder/below/a"), "a").unwrap();
     hold.release();
 
     let is_same = || async {
-        let (disk, (drive, _)) = (on_disk(&root), on_drive(&mock, &root_id));
+        let (disk, (mut drive, _)) = (on_disk(&root), on_drive(&mock, &root_id));
+        drive.retain(|(path, _)| path != BEFORE);
         disk == drive
     };
-    let expected = 9;
+    let expected = 11;
     let is_all_there = || async { is_same().await && on_disk(&root).len() == expected };
     let is_done = wait_until(T_DONE, is_all_there).await;
     let trees = (on_disk(&root), on_drive(&mock, &root_id).0);
@@ -287,8 +298,13 @@ async fn what_changes_while_events_are_lost_reaches_drive() {
 
     // The folder whose creation was lost is watched since.
     fs::write(root.join("folder/below/later"), "later").unwrap();
+    // One whose rename was lost stays so once another thing goes from its former path.
+    fs::write(root.join(BEFORE), "another").unwrap();
+    fs::remove_file(root.join(BEFORE)).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    fs::write(root.join("after/later"), "later").unwrap();
     let is_sent = wait_until(T_DONE, || async {
-        on_drive(&mock, &root_id).0.len() == expected + 1 && is_same().await
+        on_drive(&mock, &root_id).0.len() == expected + 2 && is_same().await
     });
     assert!(is_sent.await, "{:?}", on_drive(&mock, &root_id).0);
 

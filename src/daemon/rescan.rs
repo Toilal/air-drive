@@ -40,7 +40,9 @@ impl Rescan {
         loop {
             lost.notified().await;
             let mut retry_in = FIRST_RETRY;
-            while !self.look().await {
+            let mut is_retry = false;
+            while !self.look(is_retry).await {
+                is_retry = true;
                 tokio::select! {
                     () = tokio::time::sleep(retry_in) => {}
                     () = lost.notified() => {}
@@ -50,16 +52,21 @@ impl Rescan {
         }
     }
 
-    /// Returns whether all the changes were looked for.
-    async fn look(&self) -> bool {
+    /// Returns whether all the folders are watched and all the changes were looked for.
+    async fn look(&self, is_retry: bool) -> bool {
         // What is in the folders that are watched is still to be looked for.
-        if let Err(e) = self.watcher.watch_again().await {
-            tracing::warn!(error = %e, "some folders may not be watched until the next start");
+        let watched = self.watcher.watch_again().await;
+        if let Err(e) = &watched {
+            tracing::warn!(error = %e, "some folders are not watched; will retry");
+            // Reading all the files each time would find little more.
+            if is_retry {
+                return false;
+            }
         }
         match self.scan().await {
             Ok(found) => {
                 tracing::info!(found, "looked for the changes whose events were lost");
-                true
+                watched.is_ok()
             }
             Err(e) => {
                 tracing::warn!(error = %e, "cannot look for the changes whose events were lost; will retry");
@@ -339,7 +346,7 @@ mod tests {
             insert(&ctx, path, ItemKind::File, Some(path)).await;
         }
         let (rescan, mut events) = rescan(&ctx);
-        assert!(!rescan.look().await);
+        assert!(!rescan.look(false).await);
         assert!(events.try_recv().is_err());
         let lost = Arc::new(Notify::new());
         lost.notify_one();
