@@ -98,10 +98,12 @@ pub async fn sync_folder_of(path: &Path) {
 /// content is sent or recorded: an empty file left by a power loss would pass for an edit, and a
 /// missing one for a deletion.
 ///
-/// A failure is only logged: when the disk fails, Drive is to get the file all the more.
-pub async fn sync_in_place(path: &Path, local_root: &Path) {
-    sync_or_log(path).await;
+/// A failure is only logged: when the disk fails, Drive is to get the file all the more. Returns
+/// whether something was at `path`.
+pub async fn sync_in_place(path: &Path, local_root: &Path) -> bool {
+    let is_there = sync_or_log(path).await;
     sync_folders_above(path, local_root).await;
+    is_there
 }
 
 /// Sync to the disk the folders that `path` is in, up to `local_root`.
@@ -114,13 +116,15 @@ pub async fn sync_folders_above(path: &Path, local_root: &Path) {
     }
 }
 
-/// What is gone has nothing to sync.
-async fn sync_or_log(path: &Path) {
+/// Returns whether something was at `path`: what is gone has nothing to sync.
+async fn sync_or_log(path: &Path) -> bool {
     match sync(path).await {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "could not sync to the disk");
+            true
         }
-        _ => {}
     }
 }
 

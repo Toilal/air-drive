@@ -313,23 +313,40 @@ async fn drive_answers(db: &Db, http: &DriveHttp) -> bool {
 /// Fingerprint to record after an upload: what Drive reports it stored, since the
 /// local file may have changed after it was hashed. Falls back to the local hash
 /// when the engine reports no md5.
-///
-/// What was hashed is on the disk already, but not what `local` got since.
-async fn uploaded_fingerprint(
-    remote: RemoteFile,
-    (size, md5): (i64, &str),
-    local: &Path,
-    local_root: &Path,
-) -> (i64, String) {
+fn uploaded_fingerprint(remote: RemoteFile, (size, md5): (i64, &str)) -> (i64, String) {
     match remote.md5 {
-        Some(remote_md5) => {
-            if remote_md5 != md5 {
-                staging::sync_in_place(local, local_root).await;
-            }
-            (remote.size, remote_md5)
-        }
+        Some(remote_md5) => (remote.size, remote_md5),
         None => (size, md5.to_owned()),
     }
+}
+
+/// Record what Drive stored for `item`. What was `hashed` is on the disk already, but not an
+/// edit sent in its place: it is synced where the file is by now.
+async fn record_uploaded(
+    db: &Db,
+    local_root: &Path,
+    item: items::ItemId,
+    stored: RemoteFile,
+    hashed: (i64, &str),
+) -> Result<()> {
+    let conn = db.connection();
+    let (size, md5) = uploaded_fingerprint(stored, hashed);
+    if md5 != hashed.1 {
+        for _ in 0..PLACING_TRIES {
+            let Some(row) = items::get_by_id(conn, item).await? else {
+                return Ok(());
+            };
+            let row = once_rename_is_seen(db, local_root, row).await?;
+            let local = local_root.join(&row.relative_path);
+            if staging::sync_in_place(&local, local_root).await
+                || is_missing(db, local_root, &row).await?
+            {
+                break;
+            }
+        }
+    }
+    items::update_fingerprint(conn, item, Some(size), Some(&md5), unix_now()).await?;
+    items::mark_synced_if_pending(conn, item).await
 }
 
 /// The next operation to run. A folder deleted on either side leaves the other one in
@@ -646,11 +663,7 @@ async fn execute(
                 }
                 Updated::Sent(file) | Updated::OtherVersion(file) => file,
             };
-            let (size, md5) =
-                uploaded_fingerprint(on_drive, (size, &md5), &local, local_root).await;
-            items::update_fingerprint(db.connection(), item.id, Some(size), Some(&md5), unix_now())
-                .await?;
-            items::mark_synced_if_pending(db.connection(), item.id).await?;
+            record_uploaded(db, local_root, item.id, on_drive, (size, &md5)).await?;
             ops::settle_uploads(conn, op).await?;
         }
 
@@ -989,8 +1002,7 @@ impl NewFile<'_> {
         };
         renames::link_remote(conn, item, &file.id, &creation.path, unix_now()).await?;
         let hashed = (self.size, self.md5);
-        let (size, md5) = uploaded_fingerprint(file, hashed, &local, self.local_root).await;
-        self.record(size, &md5).await?;
+        record_uploaded(self.db, self.local_root, item, file, hashed).await?;
         Ok(FirstUpload::Settled)
     }
 
@@ -2865,22 +2877,54 @@ mod tests {
 
     #[tokio::test]
     async fn an_edit_sent_in_place_of_what_was_hashed_is_synced_before_it_is_recorded() {
-        for (stored, synced) in [(Some("mine"), vec![]), (Some("edit"), vec!["a.txt", ""])] {
-            let root = tempfile::tempdir().unwrap();
-            let local = root.path().join("a.txt");
-            std::fs::write(&local, "edit").unwrap();
+        for (stored, at, synced) in [
+            (None, "a.txt", vec![]),
+            (Some("mine"), "a.txt", vec![]),
+            (Some("edit"), "a.txt", vec!["a.txt", ""]),
+            (Some("edit"), "d/b.txt", vec!["d/b.txt", "d", ""]),
+        ] {
+            let r = Received::new(None, None).await;
+            let root = r.root.path();
+            std::fs::create_dir(root.join("d")).unwrap();
+            std::fs::write(root.join(at), "edit").unwrap();
             let on_drive = RemoteFile {
                 id: "a".into(),
                 mime: String::new(),
                 size: 4,
                 md5: stored.map(md5_of),
             };
-            let hashed = (4, md5_of("mine"));
-            let recorded =
-                uploaded_fingerprint(on_drive, (hashed.0, &hashed.1), &local, root.path()).await;
-            assert_eq!(Some(recorded.1), stored.map(md5_of));
-            assert_eq!(synced_in(root.path()), synced);
+            let mine = md5_of("mine");
+            let recording = record_uploaded(&r.q.db, root, r.item, on_drive, (4, &mine));
+            let follow = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(at == "a.txt" || synced_in(root).is_empty());
+                r.sql(format!("UPDATE sync_item SET relative_path = '{at}'"))
+                    .await;
+            };
+            tokio::join!(recording, follow).0.unwrap();
+            let conn = r.q.db.connection();
+            let row = items::get_by_id(conn, r.item).await.unwrap().unwrap();
+            assert_eq!(row.md5, Some(md5_of(stored.unwrap_or("mine"))));
+            assert_eq!(synced_in(root), synced);
         }
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_recorded_when_the_file_is_deleted_meanwhile() {
+        let r = Received::new(None, None).await;
+        let on_drive = RemoteFile {
+            id: "a".into(),
+            mime: String::new(),
+            size: 4,
+            md5: Some(md5_of("edit")),
+        };
+        let mine = md5_of("mine");
+        record_uploaded(&r.q.db, r.root.path(), r.item, on_drive, (4, &mine))
+            .await
+            .unwrap();
+        let conn = r.q.db.connection();
+        let row = items::get_by_id(conn, r.item).await.unwrap().unwrap();
+        assert_eq!(row.md5, Some(md5_of("edit")));
     }
 
     #[tokio::test]
