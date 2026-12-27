@@ -363,8 +363,13 @@ A row already at the new path gives way (`renames::make_room`): what it describe
 row is set apart under `.air-drive-partial/replaced/`, with only its `delete_remote`, and
 what Drive still reports about it is ignored. What was just added to a replaced folder on
 Drive, and is not on disk yet, is moved to the folder that took its place first. Otherwise its queued upload goes to the moved
-file. Two exceptions:
+file. Three exceptions:
 
+- a file new on Drive and not on disk yet, or a Google document whose shortcut is not, keeps its row and its name when a local file is renamed to
+  it (`conflict::yield_to_new_on_drive`). With the same content, the two become that Drive file, and
+  the other one is deleted on Drive; otherwise the renamed file is set aside as the local version of
+  a [conflict](#conflicts), its row and its Drive file with it. When the download came first and set
+  the file aside before its rename was reported, the row follows it to its copy;
 - a file just imported from Drive in the renamed folder keeps its row;
 - a file that is not on Drive yet, renamed over a synced one, is how many programs save:
   the row there stays, and its Drive file gets the new content (`renames::save_over`).
@@ -693,6 +698,9 @@ as does each file that differs at the [initial reconciliation](#initial-reconcil
 local file is one of its own there: its row goes with it. A local file that has the path of a
 Drive folder at that pass opens one with the folder.
 
+So does a local file renamed to the name of a [new Drive file](#local-renames) that is not
+downloaded yet.
+
 A file renamed on Drive to the name of a local one with another content opens one too. The
 renamed file keeps the name, and unlike the local version of an edit, the local file is one
 of its own: its row goes with it, so its Drive file is renamed, or it is uploaded under its
@@ -709,7 +717,7 @@ the item of Drive written at the freed path. So is the rename before its note is
 Drive file go to the trash. After a stop between the
 two, the next start gives the file its name back (`conflict::undo_noted_renames`), as the scan
 would take the copy for a new file and the file for a deleted one. The operation that had set it
-aside is still queued, or the initial reconciliation still to be made, and opens the conflict
+aside is still queued, as is the download of a new Drive file, or the initial reconciliation still to be made, and opens the conflict
 again if there is still one. This comes before the [look for the synced
 files](#none-of-the-synced-files-is-there), and again when they are found after a wait. Nothing is
 renamed when another file has the former path, or when the row of the file has followed it since:

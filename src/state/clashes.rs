@@ -79,6 +79,92 @@ pub async fn set_aside(
     .map_err(Into::into)
 }
 
+/// The local file of `item`, renamed to the path of `new`, has this content: have it be `new`, a
+/// Drive file, when that is the last version there. The row and the Drive file of `item` go.
+/// `false`, and nothing is done, when the content or the name of one of them is to change.
+///
+/// This is synced to the disk, as in [`merge_into`].
+pub async fn become_new(
+    conn: &Connection,
+    item: &SyncItem,
+    new: &SyncItem,
+    (size, md5): (i64, String),
+    now: i64,
+) -> Result<bool> {
+    let (item, new) = (item.clone(), new.clone());
+    conn.call(move |c| {
+        synced(c, |c| {
+            let tx = c.transaction()?;
+            let is_same = last_version(&tx, &new)?.as_ref() == Some(&md5)
+                && !has_op(&tx, &new, Operation::RenameLocal)?
+                && !has_op(&tx, &item, Operation::RenameLocal)?
+                && !has_op(&tx, &item, Operation::Download)?;
+            if !is_same {
+                return Ok(false);
+            }
+            conflicts::follow(
+                &tx,
+                item.mapping_id,
+                &item.relative_path,
+                &new.relative_path,
+            )?;
+            conflicts::hand_over(&tx, item.id, new.id)?;
+            drop_queued(&tx, new.id, Operation::Download)?;
+            tx.execute(
+                "UPDATE sync_item SET size = ?1, md5 = ?2, last_synced_at = ?3, state = ?4
+                 WHERE id = ?5",
+                params![size, md5, now, ItemState::Synced.as_sql(), new.id.0],
+            )?;
+            if item.trashed_at.is_none() {
+                replace(&tx, &item, now)?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// The md5 of the version of `item` that Drive has, as far as is known here.
+fn last_version(tx: &Transaction<'_>, item: &SyncItem) -> rusqlite::Result<Option<String>> {
+    let downloaded = tx
+        .query_row(
+            "SELECT json_extract(payload, '$.md5') FROM pending_operation
+             WHERE sync_item_id = ?1 AND op = ?2 ORDER BY id DESC LIMIT 1",
+            params![item.id.0, Operation::Download.as_sql()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(downloaded.unwrap_or_else(|| item.md5.clone()))
+}
+
+/// The local file of `item` was renamed to `path`, the one of `keeper`, then to `copy` on disk,
+/// for `keeper` to be written there: have the row of `item` follow it, and open their conflict. It
+/// is synced to the disk, as in [`set_aside`].
+pub async fn set_aside_renamed(
+    conn: &Connection,
+    item: &SyncItem,
+    keeper: ItemId,
+    path: &str,
+    copy: &str,
+    now: i64,
+) -> Result<()> {
+    let (item, path, copy) = (item.clone(), path.to_owned(), copy.to_owned());
+    conn.call(move |c| {
+        synced(c, |c| {
+            let tx = c.transaction()?;
+            follow(&tx, item.id, &copy, now)?;
+            conflicts::reopen(&tx, keeper, keeper, &path, &copy, now)?;
+            conflicts::forget_noted(&tx, item.mapping_id, &copy)?;
+            tx.commit()?;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// The local file of `item` was renamed from `from` to `to` on disk, for a new Drive file to
 /// take its name: open their conflict, and queue the download of that file, on a row of its
 /// own. `false`, and nothing is done, when `item` is not a new file at `from` any more, or when
