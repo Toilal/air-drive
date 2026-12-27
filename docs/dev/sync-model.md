@@ -355,6 +355,8 @@ former name. Its row and Drive are matched by Drive id, never by name:
   closest such folder, found by the ids the poller gives with the change.
 - **A renamed file** is also queued for `upload`, which does nothing when its content is
   the one last synced.
+- **A renamed folder** is then [looked at](#lost-events) for what changed in it right after the
+  rename.
 
 A row already at the new path gives way (`renames::make_room`): what it described was
 **replaced** on disk. If it is linked to a Drive item, that item is deleted by its id: its
@@ -967,6 +969,18 @@ all the folders are watched; the tries in between do not read the files again.
 
 A rename whose events were lost is a deletion and a creation, as when it is made while the daemon is
 stopped. As then, a folder deleted stays on Drive, empty.
+
+### In a folder just renamed
+
+`notify` watches each folder by its path. When one is renamed, it moves the watches below it after it
+has given the event. What changes until then is reported under the former path, where nothing is any
+more, or not at all. So once the rename of a folder is applied, `daemon::rescan` waits for `notify` to
+watch it again, and does steps 2 to 5 in that folder only (`Missed::find_in`). A folder that is not
+there any more is left to its own event.
+
+There, a file is only read when its `ctime` is later than its `last_synced_at` or less than 10 minutes
+old, so that a large folder is not read as a whole each time it is renamed. When this fails, everything
+is looked at, as after a loss.
 
 ## Safety net
 

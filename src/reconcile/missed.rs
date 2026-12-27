@@ -3,9 +3,10 @@
 //! The comparison is that of [`super::startup_local_scan`], but operations run meanwhile, and
 //! events come: it changes nothing, and gives the events that are missing.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use globset::GlobSet;
 
@@ -15,11 +16,12 @@ use crate::state::Db;
 use crate::state::items::{self, ItemId, ItemKind, ItemState, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
+use crate::state::unix_now;
 use crate::watch::{LocalKind, WatchEvent, classify_local};
 
 use super::{
-    LocalEntry, deletion_is_to_queue, fingerprint_if_there, is_at_or_below, is_ignored, links,
-    relative_path, shortcut, walk_what_is_readable,
+    Listing, LocalEntry, collect_entry, deletion_is_to_queue, fingerprint_if_there, is_at_or_below,
+    is_ignored, links, relative_path, shortcut, walk_what_is_readable,
 };
 
 /// What [`Missed::find`] finds.
@@ -62,9 +64,20 @@ impl<'a> Missed<'a> {
     /// applied, or an operation that runs, can explain it too: see [`Self::is_still_true`].
     pub async fn find(&self) -> Result<Found> {
         let (root, symlinks) = (self.local_root.to_path_buf(), self.symlinks);
-        let listing = tokio::task::spawn_blocking(move || walk_what_is_readable(&root, symlinks))
-            .await
-            .map_err(|e| Error::Mapping(format!("the synced folder is not listed: {e}")))??;
+        let listing = list(move || walk_what_is_readable(&root, symlinks)).await?;
+        self.compare(listing, None).await
+    }
+
+    /// Do the same in `folders`, just renamed, whose rows have followed. One that is not there any
+    /// more is left to the event that tells why. Only the files that [`may_have_changed`] are read.
+    pub async fn find_in(&self, folders: BTreeSet<PathBuf>) -> Result<Found> {
+        let (root, symlinks) = (self.local_root.to_path_buf(), self.symlinks);
+        let listed = list(move || list_folders(&root, folders, symlinks)).await?;
+        self.compare(listed.0, Some(&listed.1)).await
+    }
+
+    /// Compare `listing` with the rows, those at or below `tops` only if any.
+    async fn compare(&self, listing: Listing, tops: Option<&HashSet<String>>) -> Result<Found> {
         for (folder, error) in &listing.unreadable {
             tracing::warn!(%folder, %error, "what changed in this folder is not looked for");
         }
@@ -83,7 +96,7 @@ impl<'a> Missed<'a> {
             if is_at_or_below(path, &new_folders) || is_ignored_file(entry) {
                 continue;
             }
-            let event = self.change_of(entry).await?;
+            let event = self.change_of(entry, tops.is_some()).await?;
             let is_new = matches!(event, Some(WatchEvent::Created(_) | WatchEvent::Deleted(_)));
             if entry.is_dir && is_new {
                 new_folders.insert(path.clone());
@@ -92,6 +105,9 @@ impl<'a> Missed<'a> {
         }
         let mut replaced = HashSet::new();
         for item in items::list_for_mapping(self.db.connection(), self.mapping_id).await? {
+            if tops.is_some_and(|tops| !is_at_or_below(&item.relative_path, tops)) {
+                continue;
+            }
             if self.is_replaced_by_link(&item) {
                 replaced.insert(item.id);
             }
@@ -146,7 +162,8 @@ impl<'a> Missed<'a> {
         }
     }
 
-    async fn change_of(&self, entry: &LocalEntry) -> Result<Option<WatchEvent>> {
+    /// With `by_date`, a file that cannot have changed since it was synced is not read.
+    async fn change_of(&self, entry: &LocalEntry, by_date: bool) -> Result<Option<WatchEvent>> {
         let conn = self.db.connection();
         let path = &entry.relative_path;
         let abs = self.local_root.join(path);
@@ -164,7 +181,12 @@ impl<'a> Missed<'a> {
             let is_deleted = self.is_deleted(&item).await?;
             return Ok(is_deleted.then_some(WatchEvent::Deleted(abs)));
         }
-        let is_changed = !entry.is_dir
+        let is_to_read = !entry.is_dir
+            && (!by_date
+                || std::fs::metadata(&abs).is_ok_and(|file| {
+                    may_have_changed(file.ctime(), item.last_synced_at, unix_now())
+                }));
+        let is_changed = is_to_read
             && match fingerprint_if_there(&abs).await {
                 Ok(Some((size, md5))) => item.md5 != Some(md5) || item.size != Some(size),
                 Ok(None) => return Ok(None),
@@ -206,5 +228,65 @@ impl<'a> Missed<'a> {
             || is_replaced_folder
             || deletion_is_to_queue(conn, item, &self.ignore).await?)
             && !ops::is_queued(conn, item.id, Operation::Download).await?)
+    }
+}
+
+async fn list<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| Error::Mapping(format!("the synced folder is not listed: {e}")))?
+}
+
+/// List those of `folders` that are there, with their paths.
+fn list_folders(
+    root: &Path,
+    folders: BTreeSet<PathBuf>,
+    symlinks: SymlinkPolicy,
+) -> Result<(Listing, HashSet<String>)> {
+    let mut found = Listing::default();
+    let mut visited = HashSet::new();
+    let mut tops = HashSet::new();
+    for folder in folders {
+        let path = relative_path(root, &folder)?;
+        if is_at_or_below(&path, &tops)
+            || classify_local(&folder, root, symlinks) != Some(LocalKind::Dir)
+            || links::is_below(root, &path, symlinks)
+        {
+            continue;
+        }
+        collect_entry(root, &folder, symlinks, &mut visited, &mut found)?;
+        tops.insert(path);
+    }
+    Ok((found.sorted(), tops))
+}
+
+/// Whether a file whose `ctime` is `changed_at` may have changed since it was synced. No program
+/// can set the `ctime`, and the rename of a folder leaves that of its files as it is.
+///
+/// A recent one always may: the file can have changed while it was being synced, and the clock of
+/// a network drive can be late.
+fn may_have_changed(changed_at: i64, synced_at: i64, now: i64) -> bool {
+    const RECENT_SECS: i64 = 600;
+    changed_at > synced_at || now - changed_at < RECENT_SECS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_have_changed;
+
+    #[test]
+    fn a_file_is_read_when_it_changed_after_its_sync_or_recently() {
+        let now = 100_000;
+        for (changed_at, synced_at, expected) in [
+            (50_000, 50_001, false),
+            (50_000, 50_000, false),
+            (50_001, 50_000, true),
+            // Edited while it was being sent.
+            (now - 3, now - 1, true),
+            // Written to a network drive whose clock is two minutes late.
+            (now - 120, now - 60, true),
+        ] {
+            assert_eq!(may_have_changed(changed_at, synced_at, now), expected);
+        }
     }
 }

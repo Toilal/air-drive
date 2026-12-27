@@ -253,7 +253,9 @@ impl Watcher {
         self.flush().await
     }
 
-    async fn flush(&self) -> Result<()> {
+    /// Wait until the events read so far are handled, which includes watching again what they
+    /// renamed.
+    pub async fn flush(&self) -> Result<()> {
         // The thread of `notify` answers between two reads of all there is. The events there were
         // may be read just after the first answer, never after the second one.
         for _ in 0..2 {

@@ -113,6 +113,9 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
     // Signalled once the events that came before a loss are applied.
     let lost = Arc::new(Notify::new());
 
+    // The folders whose rename is applied.
+    let (renamed_tx, renamed_rx) = mpsc::unbounded_channel::<PathBuf>();
+
     // Signalled once the events that came before a checkpoint are applied.
     let checkpoint = Arc::new(Notify::new());
 
@@ -205,6 +208,10 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                             }
                             _ => {}
                         }
+                        let renamed = match &ev {
+                            WatchEvent::Renamed { to, .. } if to.is_dir() => Some(to.clone()),
+                            _ => None,
+                        };
                         let applying = batch_gate_local.lock().await;
                         let applied = continuous::apply_local(ev, &db, mapping_id, &local_root, &ignore, symlinks).await;
                         drop(applying);
@@ -214,6 +221,10 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
                             wake_local.notify_one();
                             // A local change set an item pending → refresh emblems.
                             let _ = activity_local.send(());
+                            if let Some(folder) = renamed {
+                                // Refused only once the daemon stops.
+                                let _ = renamed_tx.send(folder);
+                            }
                         }
                     }
                 }
@@ -221,7 +232,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
         })
     };
 
-    // 3b. Look for what changed when events were lost.
+    // 3b. Look for what changed when events were lost, and in the folders just renamed.
     let rescan_task = {
         let rescan = rescan::Rescan {
             db: ctx.db.clone(),
@@ -241,7 +252,7 @@ pub async fn run(ctx: DaemonContext, cancel: CancellationToken) -> Result<()> {
             tokio::select! {
                 biased;
                 _ = cancel_rescan.cancelled() => {}
-                () = rescan.run(lost) => {}
+                () = rescan.run(lost, renamed_rx) => {}
             }
         })
     };
