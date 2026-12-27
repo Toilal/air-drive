@@ -185,6 +185,11 @@ pub(super) fn replace(tx: &Transaction<'_>, item: &SyncItem, now: i64) -> rusqli
         for row in elsewhere {
             replace(tx, &row, now)?;
         }
+        for row in subtree(tx, item.mapping_id, &item.relative_path)? {
+            if row.id != item.id && ops::creation_in(tx, row.id)?.is_some() {
+                replace(tx, &row, now)?;
+            }
+        }
         let mut imported: Vec<String> = Vec::new();
         for row in inside {
             if row.id == item.id {
@@ -1195,6 +1200,19 @@ pub(super) mod tests {
             s.rows().await,
             ["d = d/: ", "d/a = -: upload delete_remote"]
         );
+    }
+
+    #[tokio::test]
+    async fn what_may_have_been_created_is_deleted_with_its_replaced_folder() {
+        let s = State::new(&["d/", "e/"]).await;
+        s.add_maybe_created("d/a").await;
+        s.rename("e", "d").await;
+        let replaced = [
+            "(replaced) = -: delete_remote",
+            "(replaced) = d/: delete_remote",
+        ];
+        let expected = [&replaced[..], &["d = e/: rename_remote"]].concat();
+        assert_eq!(s.rows().await, expected);
     }
 
     #[tokio::test]
