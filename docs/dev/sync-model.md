@@ -355,6 +355,11 @@ former name. Its row and Drive are matched by Drive id, never by name:
   closest such folder, found by the ids the poller gives with the change.
 - **A renamed file** is also queued for `upload`, which does nothing when its content is
   the one last synced.
+- **A renamed folder** is walked for what changed right after the rename
+  (`continuous::enqueue_changed_below`): `notify` reports it under the former path, or not at
+  all until its watches are moved. A file without a row is queued for `upload`, and so is a
+  synced one whose `ctime` is later than its `last_synced_at`, or in the same second if that
+  was less than a minute ago. The others are not hashed again.
 
 A row already at the new path gives way (`renames::make_room`): what it described was
 **replaced** on disk. If it is linked to a Drive item, that item is deleted by its id: its

@@ -14,7 +14,8 @@
 //! that comes again ([`Applied`]). They don't talk to the engine; the dispatcher
 //! (`daemon::runtime`) does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use globset::GlobSet;
@@ -23,7 +24,7 @@ use crate::config::SymlinkPolicy;
 use crate::daemon::in_flight::InFlightOps;
 use crate::drive::changes::{FileSnapshot, FolderRef, RemoteBatch, RemoteChange};
 use crate::error::{Error, Result};
-use crate::reconcile::{conflict, links, shortcut};
+use crate::reconcile::{conflict, is_at_or_below, links, shortcut};
 use crate::state::Db;
 use crate::state::cursor;
 use crate::state::items::{self, ItemId, ItemKind, ItemState, NewSyncItem, SyncItem};
@@ -98,13 +99,7 @@ pub async fn apply_local(
                 // delivered. Walk the new dir and enqueue everything already
                 // inside it (parent-first) so nothing is silently dropped, but the files to ignore.
                 for (child_rel, is_dir) in walk_subtree(&p, local_root, symlinks)? {
-                    if is_dir {
-                        enqueue_local_dir(db, mapping_id, &child_rel).await?;
-                    } else if has_ignored_name(Path::new(&child_rel), ignore) {
-                        keep_on_drive(db, mapping_id, &child_rel).await?;
-                    } else {
-                        enqueue_local_file(db, mapping_id, local_root, &child_rel).await?;
-                    }
+                    enqueue_found(db, mapping_id, local_root, ignore, &child_rel, is_dir).await?;
                 }
                 return Ok(());
             }
@@ -210,6 +205,10 @@ pub async fn apply_local(
                             ops::cancel_remote_delete(conn, &item).await?;
                         }
                     }
+                    if item.kind == ItemKind::Dir && to.is_dir() {
+                        enqueue_changed_below(&to, db, mapping_id, local_root, ignore, symlinks)
+                            .await?;
+                    }
                 }
                 _ => {
                     // Renamed from outside the watched tree (or the daemon never saw
@@ -229,6 +228,71 @@ pub async fn apply_local(
         }
     }
     Ok(())
+}
+
+/// Queue what changed in `dir`, a folder just renamed, whose rows have their new paths. `notify`
+/// reports a change made right after the rename under the former path, or not at all while it
+/// moves its watches.
+async fn enqueue_changed_below(
+    dir: &Path,
+    db: &Db,
+    mapping_id: MappingId,
+    local_root: &Path,
+    ignore: &GlobSet,
+    symlinks: SymlinkPolicy,
+) -> Result<()> {
+    let mut replaced = HashSet::new();
+    for (rel, is_dir) in walk_subtree(dir, local_root, symlinks)? {
+        if is_at_or_below(&rel, &replaced) {
+            continue;
+        }
+        let abs = local_root.join(&rel);
+        let is_ignored = !is_dir && has_ignored_name(&abs, ignore);
+        let item = items::get_by_relative_path(db.connection(), mapping_id, &rel).await?;
+        if let Some(item) = item.filter(|_| !is_ignored) {
+            if (item.kind == ItemKind::Dir) != is_dir {
+                let deleted = WatchEvent::Deleted(abs);
+                let applied = apply_local(deleted, db, mapping_id, local_root, ignore, symlinks);
+                Box::pin(applied).await?;
+                replaced.insert(rel);
+                continue;
+            }
+            if !is_dir && !may_have_changed(&abs, item.last_synced_at, unix_now()) {
+                continue;
+            }
+        }
+        enqueue_found(db, mapping_id, local_root, ignore, &rel, is_dir).await?;
+    }
+    Ok(())
+}
+
+/// Whether the file at `path` may have changed since it was synced at `synced_at`. Its `ctime`
+/// tells, which a program cannot set and which the rename of its folder leaves as it is. Most
+/// files are synced in the second they are written: only a recent one is then in doubt.
+fn may_have_changed(path: &Path, synced_at: i64, now: i64) -> bool {
+    const RECENT_SECS: i64 = 60;
+    std::fs::metadata(path).is_ok_and(|file| {
+        let changed_at = file.ctime();
+        changed_at > synced_at || (changed_at == synced_at && now - changed_at <= RECENT_SECS)
+    })
+}
+
+/// Queue what [`walk_subtree`] found at `rel`.
+async fn enqueue_found(
+    db: &Db,
+    mapping_id: MappingId,
+    local_root: &Path,
+    ignore: &GlobSet,
+    rel: &str,
+    is_dir: bool,
+) -> Result<()> {
+    if is_dir {
+        enqueue_local_dir(db, mapping_id, rel).await
+    } else if has_ignored_name(Path::new(rel), ignore) {
+        keep_on_drive(db, mapping_id, rel).await
+    } else {
+        enqueue_local_file(db, mapping_id, local_root, rel).await
+    }
 }
 
 fn same_kind(kind: ItemKind, found: LocalKind) -> bool {
@@ -1151,6 +1215,85 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_what_may_have_changed_in_a_renamed_folder_is_queued() {
+        let (tmp, db, mapping_id) = setup().await;
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("d/sub")).unwrap();
+        std::fs::create_dir(root.join("d/now_a_folder")).unwrap();
+        for file in [
+            "d/same.txt",
+            "d/sub/same.txt",
+            "d/edited.txt",
+            "d/new.txt",
+            "d/now_a_folder/new.txt",
+            "d/now_a_file",
+            "d/ignored.tmp",
+        ] {
+            std::fs::write(root.join(file), b"x").unwrap();
+        }
+        let folder = ItemKind::Dir;
+        insert_synced(&db, mapping_id, "d", folder).await;
+        insert_synced(&db, mapping_id, "d/sub", folder).await;
+        insert_synced(&db, mapping_id, "d/now_a_file", folder).await;
+        insert_synced(&db, mapping_id, "d/now_a_folder", ItemKind::File).await;
+        insert_synced(&db, mapping_id, "d/edited.txt", ItemKind::File).await;
+        for same in ["d/same.txt", "d/sub/same.txt"] {
+            let id = insert_synced(&db, mapping_id, same, ItemKind::File).await;
+            let conn = db.connection();
+            items::update_fingerprint(conn, id, Some(1), Some("m"), unix_now() + 5)
+                .await
+                .unwrap();
+        }
+
+        std::fs::rename(root.join("d"), root.join("e")).unwrap();
+        let renamed = WatchEvent::Renamed {
+            from: root.join("d"),
+            to: root.join("e"),
+        };
+        let ignore = build_ignore_matcher(&["*.tmp".to_owned()]).unwrap();
+        let skip = SymlinkPolicy::Skip;
+        apply_local(renamed, &db, mapping_id, &root, &ignore, skip)
+            .await
+            .unwrap();
+
+        let mut queued: Vec<(String, String)> = db
+            .connection()
+            .call(|c| {
+                let mut queued = c.prepare(
+                    "SELECT relative_path, op FROM pending_operation
+                     JOIN sync_item ON sync_item.id = sync_item_id",
+                )?;
+                let rows = queued.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .await
+            .unwrap();
+        queued.sort();
+        let expected = [
+            ("e", "rename_remote"),
+            ("e/edited.txt", "upload"),
+            ("e/new.txt", "upload"),
+            ("e/now_a_file", "delete_remote"),
+            ("e/now_a_folder", "delete_remote"),
+        ];
+        assert_eq!(
+            queued,
+            expected.map(|(path, op)| (path.to_owned(), op.to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_file_synced_in_the_second_it_changed_is_only_in_doubt_for_a_while() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let changed_at = std::fs::metadata(tmp.path()).unwrap().ctime();
+        let may_have = |synced_at, now| may_have_changed(tmp.path(), synced_at, now);
+        assert!(may_have(changed_at - 1, changed_at + 3600));
+        assert!(may_have(changed_at, changed_at + 60));
+        assert!(!may_have(changed_at, changed_at + 61));
+        assert!(!may_have(changed_at + 1, changed_at + 1));
     }
 
     /// `a` leaves the path when it is trashed or renamed, before or after `b` takes it.

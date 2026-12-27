@@ -2654,8 +2654,6 @@ async fn us2_15_changes_right_after_a_rename_are_not_lost() {
     s.rename("m.txt", "k/m.txt");
     s.write("k/m.txt", b"v1");
     s.rename("d", "e");
-    // The time for the watcher to follow the folder.
-    tokio::time::sleep(Duration::from_millis(100)).await;
     s.write("e/x.txt", b"v1");
     s.write("e/new.txt", b"v0");
     std::fs::create_dir(s.local("d")).unwrap();
@@ -2671,6 +2669,31 @@ async fn us2_15_changes_right_after_a_rename_are_not_lost() {
         ("e/x.txt", "d/x.txt", V1),
         ("k", "k", FOLDER),
         ("k/m.txt", "m.txt", V1),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn us2_15_folder_renamed_alone_sends_none_of_its_files() {
+    let s = Synced::start(&["d/", "d/a.txt", "d/sub/", "d/sub/b.txt"]).await;
+    s.cli("pause");
+    with_state_db(&s.fx, |c| {
+        c.execute(
+            "UPDATE sync_item SET last_synced_at = strftime('%s', 'now') + 5",
+            [],
+        )
+    })
+    .unwrap();
+    s.rename_seen("d", "e").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.wait_queued("rename_remote", 1).await;
+    s.wait_queued("upload", 0).await;
+    s.cli("resume");
+    s.converges(&[
+        ("e", "d", FOLDER),
+        ("e/a.txt", "d/a.txt", V0),
+        ("e/sub", "d/sub", FOLDER),
+        ("e/sub/b.txt", "d/sub/b.txt", V0),
     ])
     .await;
 }
