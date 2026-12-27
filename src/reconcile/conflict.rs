@@ -224,8 +224,8 @@ pub async fn yield_to_new_on_drive(
         return Ok(false);
     };
     let local = local_root.join(path);
-    let is_new =
-        there.is_import_pending() && ops::is_queued(conn, there.id, Operation::Download).await?;
+    let is_new = ops::is_queued(conn, there.id, Operation::WriteShortcut).await?
+        || there.is_import_pending() && ops::is_queued(conn, there.id, Operation::Download).await?;
     if !is_new && !was_just_synced(&there, &local) || clashes::is_leaving(conn, &there).await? {
         return Ok(false);
     }
@@ -430,7 +430,8 @@ pub async fn set_aside(
         .any(|c| c.original_relative_path == from && c.conflict_relative_path == to);
     Ok(is_recorded
         && (is_there(&local_root.join(from))
-            || ops::is_queued(db.connection(), item, Operation::Download).await?))
+            || ops::is_queued(db.connection(), item, Operation::Download).await?
+            || ops::is_queued(db.connection(), item, Operation::WriteShortcut).await?))
 }
 
 /// When either side of a `conflict_record` is deleted locally, by itself or with a folder

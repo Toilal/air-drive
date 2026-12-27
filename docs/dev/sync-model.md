@@ -365,7 +365,7 @@ what Drive still reports about it is ignored. What was just added to a replaced 
 Drive, and is not on disk yet, is moved to the folder that took its place first. Otherwise its queued upload goes to the moved
 file. Three exceptions:
 
-- a file new on Drive and not on disk yet keeps its row and its name when a local file is renamed to
+- a file new on Drive and not on disk yet, or a Google document whose shortcut is not, keeps its row and its name when a local file is renamed to
   it (`conflict::yield_to_new_on_drive`). With the same content, the two become that Drive file, and
   the other one is deleted on Drive; otherwise the renamed file is set aside as the local version of
   a [conflict](#conflicts), its row and its Drive file with it. When the download came first and set

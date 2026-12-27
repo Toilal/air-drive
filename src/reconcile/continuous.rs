@@ -1273,6 +1273,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_file_renamed_to_a_shortcut_not_written_yet_leaves_it_its_name() {
+        let (tmp, db, mapping_id) = setup().await;
+        let (root, conn) = (tmp.path(), db.connection());
+        let draft = insert_synced(&db, mapping_id, "draft", ItemKind::File).await;
+        let doc = insert_synced(&db, mapping_id, "a.gdoc", ItemKind::File).await;
+        items::set_state(conn, doc, ItemState::Skipped)
+            .await
+            .unwrap();
+        ops::enqueue(conn, doc, Operation::WriteShortcut, None, 1)
+            .await
+            .unwrap();
+        std::fs::write(root.join("a.gdoc"), "mine").unwrap();
+        let to = root.join("a.gdoc");
+        let from = root.join("draft");
+        let renamed = WatchEvent::Renamed {
+            from,
+            to: to.clone(),
+        };
+        local_event(renamed, &db, mapping_id, root).await;
+        let copy = items::get_by_id(conn, draft).await.unwrap().unwrap();
+        let copy = root.join(copy.relative_path);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "mine");
+        // The rename made by the daemon is reported in turn.
+        let renamed = WatchEvent::Renamed { from: to, to: copy };
+        local_event(renamed, &db, mapping_id, root).await;
+        let row = items::get_by_id(conn, doc).await.unwrap().unwrap();
+        assert_eq!(row.relative_path, "a.gdoc");
+        let counts = ops::count_by_op(conn).await.unwrap();
+        assert_eq!(counts.get(&Operation::DeleteRemote), None);
+        assert_eq!(counts.get(&Operation::WriteShortcut), Some(&1));
+    }
+
     /// The download found `draft` at `report` before its rename was reported.
     #[tokio::test]
     async fn a_file_renamed_just_before_a_download_keeps_the_new_drive_file() {
