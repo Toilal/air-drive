@@ -409,11 +409,7 @@ pub async fn bring_back(
                     params![row.id.0, Operation::DeleteRemote.as_sql()],
                 )?;
             } else if !on_disk(&row.relative_path) {
-                if row.remote_id.is_none() {
-                    delete(&tx, &row)?;
-                } else {
-                    delete_on_drive(&tx, &row, now)?;
-                }
+                drop_or_delete_on_drive(&tx, &row, now)?;
             }
         }
         tx.commit()?;
@@ -507,10 +503,10 @@ pub async fn drop_never_sent(conn: &Connection, id: ItemId, now: i64) -> Result<
     .map_err(Into::into)
 }
 
-/// Drop a row without a Drive id that nothing is left of on disk, unless an upload may have
-/// created its file, which is then to be deleted.
+/// Settle a row that nothing is left of on disk: its item is to be deleted on Drive, or the row
+/// is dropped when neither Drive nor an upload without an answer can have put it there.
 fn drop_or_delete_on_drive(tx: &Transaction<'_>, row: &SyncItem, now: i64) -> rusqlite::Result<()> {
-    if ops::creation_in(tx, row.id)?.is_some() {
+    if row.remote_id.is_some() || ops::creation_in(tx, row.id)?.is_some() {
         delete_on_drive(tx, row, now)
     } else {
         delete(tx, row)
@@ -789,6 +785,19 @@ pub(super) mod tests {
             ops::enqueue(self.db.connection(), id, op, None, 1)
                 .await
                 .unwrap();
+        }
+
+        /// Add a file that an upload without an answer may have created.
+        pub async fn add_maybe_created(&self, path: &str) {
+            let item = self.add(path, None, ItemState::PendingLocal).await;
+            let conn = self.db.connection();
+            let upload = ops::enqueue(conn, item, Operation::Upload, None, 1).await;
+            let creation = ops::Creation {
+                id: format!("id of {path}"),
+                path: path.to_owned(),
+            };
+            let recorded = ops::record_creation(conn, upload.unwrap(), &creation, "v0").await;
+            assert!(recorded.unwrap());
         }
 
         pub async fn rename(&self, from: &str, to: &str) {
@@ -1171,6 +1180,20 @@ pub(super) mod tests {
                 "d/x = x/: rename_remote delete_remote",
                 "d/x/y = x/y: ",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn what_may_have_been_created_is_deleted_when_its_folder_is_brought_back() {
+        let s = State::new(&["d/"]).await;
+        s.add_maybe_created("d/a").await;
+        s.queue("d", Operation::DeleteRemote).await;
+        let conn = s.db.connection();
+        let brought_back = bring_back(conn, s.mapping_id, "d/x", |_: &str| false, 1).await;
+        assert!(brought_back.unwrap());
+        assert_eq!(
+            s.rows().await,
+            ["d = d/: ", "d/a = -: upload delete_remote"]
         );
     }
 
