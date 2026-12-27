@@ -2648,7 +2648,16 @@ async fn us2_15_change_of_a_file_waiting_to_be_renamed_updates_it() {
 /// Everything happens within the window of the debouncer.
 #[tokio::test]
 async fn us2_15_changes_right_after_a_rename_are_not_lost() {
-    let s = Synced::start(&["a.txt", "d/", "d/x.txt", "gone.txt", "k/", "m.txt"]).await;
+    let s = Synced::start(&[
+        "a.txt",
+        "d/",
+        "d/gone.txt",
+        "d/x.txt",
+        "gone.txt",
+        "k/",
+        "m.txt",
+    ])
+    .await;
     s.rename("a.txt", "b.txt");
     s.write("b.txt", b"v1");
     s.rename("m.txt", "k/m.txt");
@@ -2656,6 +2665,7 @@ async fn us2_15_changes_right_after_a_rename_are_not_lost() {
     s.rename("d", "e");
     s.write("e/x.txt", b"v1");
     s.write("e/new.txt", b"v0");
+    std::fs::remove_file(s.local("e/gone.txt")).unwrap();
     std::fs::create_dir(s.local("d")).unwrap();
     s.write("d/new.txt", b"v0");
     s.rename("gone.txt", "gone2.txt");
@@ -2677,15 +2687,9 @@ async fn us2_15_changes_right_after_a_rename_are_not_lost() {
 async fn us2_15_folder_renamed_alone_sends_none_of_its_files() {
     let s = Synced::start(&["d/", "d/a.txt", "d/sub/", "d/sub/b.txt"]).await;
     s.cli("pause");
-    with_state_db(&s.fx, |c| {
-        c.execute(
-            "UPDATE sync_item SET last_synced_at = strftime('%s', 'now') + 5",
-            [],
-        )
-    })
-    .unwrap();
     s.rename_seen("d", "e").await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The time to look at what is in the folder.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     s.wait_queued("rename_remote", 1).await;
     s.wait_queued("upload", 0).await;
     s.cli("resume");

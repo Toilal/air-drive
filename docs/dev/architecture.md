@@ -70,10 +70,11 @@ always completes inside systemd's stop timeout.
    its `last_error` set, in the `failed` section of `air-drive status`, until the next
    start. An unreachable Drive counts no attempt, see
    [failure handling](sync-model.md#failure-handling-and-back-off).
-5. **Rescan** (`daemon::rescan`) — idle until the kernel drops file events. It then watches the
-   synced folder anew, compares it with `sync_item`, and sends the missing events to the
-   debouncer, behind the others. It takes the gate below for each of them, not while it reads the
-   files. See [lost events](sync-model.md#lost-events).
+5. **Rescan** (`daemon::rescan`) — idle until the kernel drops file events or a folder is renamed.
+   It then watches the synced folder anew, compares it with `sync_item`, and sends the missing
+   events to the debouncer, behind the others. It takes the gate below for each of them, not while
+   it reads the files. Only the renamed folder is compared, and it needs no new watch. See
+   [lost events](sync-model.md#lost-events).
 
 The reconciler signals the dispatcher on a wake channel whenever it enqueues an
 op, so the dispatcher reacts immediately instead of waiting out its poll
