@@ -1159,8 +1159,8 @@ mod tests {
         .unwrap();
     }
 
-    /// `draft` renamed to `report`, the name of a new Drive file whose version is `v1`. Returns
-    /// the open conflicts, and the paths of the Drive files with what is queued for them.
+    /// `draft` renamed to `report`, the name of a new Drive file whose last version is `v1`.
+    /// Returns the open conflicts, and the paths of the Drive files with what is queued for them.
     async fn renamed_to_a_new_drive_file(
         content: &str,
         queued: &[(&str, Operation)],
@@ -1169,20 +1169,28 @@ mod tests {
         let (root, conn) = (tmp.path().join("root"), db.connection());
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("report"), content).unwrap();
-        insert_synced(&db, mapping_id, "draft", ItemKind::File).await;
+        let draft = insert_synced(&db, mapping_id, "draft", ItemKind::File).await;
         let new = insert_synced(&db, mapping_id, "report", ItemKind::File).await;
         let theirs = tmp.path().join("theirs");
         std::fs::write(&theirs, "v1").unwrap();
         let (size, md5) = crate::reconcile::fingerprint::compute_local(&theirs)
             .await
             .unwrap();
-        items::update_fingerprint(conn, new, Some(size), Some(&md5), 0)
-            .await
-            .unwrap();
         items::set_state(conn, new, ItemState::PendingLocal)
             .await
             .unwrap();
-        ops::enqueue(conn, new, Operation::Download, None, 1)
+        for md5 in ["m", &md5] {
+            let version = ops::encode_payload(&ops::DownloadPayload {
+                remote_id: "report".to_owned(),
+                size,
+                md5: md5.to_owned(),
+            });
+            ops::enqueue(conn, new, Operation::Download, Some(&version), 1)
+                .await
+                .unwrap();
+        }
+        // The conflict of `draft` with a former version goes along.
+        crate::state::conflicts::insert(conn, draft, "draft", "draft.old", 1)
             .await
             .unwrap();
         for (path, op) in queued {
@@ -1212,13 +1220,17 @@ mod tests {
             left.push((path, item.remote_id.unwrap(), op.op));
         }
         left.sort_by_key(|(path, _, op)| (path.clone(), op.as_sql()));
-        let open = conflict_records(&db).await;
-        (open, left)
-    }
-
-    async fn conflict_records(db: &Db) -> usize {
-        let open = crate::state::conflicts::list_unresolved(db.connection()).await;
-        open.unwrap().len()
+        left.dedup();
+        let open = crate::state::conflicts::list_unresolved(conn)
+            .await
+            .unwrap();
+        assert!(open.iter().all(|c| c.original_relative_path != "draft"));
+        if left.iter().all(|(_, id, _)| id != "report")
+            && let Some(row) = items::get_by_id(conn, new).await.unwrap()
+        {
+            assert_eq!((row.state, row.md5), (ItemState::Synced, Some(md5)));
+        }
+        (open.len() - 1, left)
     }
 
     #[tokio::test]
@@ -1239,7 +1251,15 @@ mod tests {
         let deletion = named("replaced", "draft", Operation::DeleteRemote);
         assert_eq!(
             renamed_to_a_new_drive_file("v1", &[]).await,
-            (0, vec![deletion, download])
+            (0, vec![deletion])
+        );
+        // It is deleted on Drive since.
+        let (conflicts, left) =
+            renamed_to_a_new_drive_file("v1", &[("report", Operation::DeleteLocal)]).await;
+        assert_eq!(conflicts, 0);
+        assert!(
+            left.iter()
+                .all(|(path, id, _)| (path.as_str(), id.as_str()) == ("report", "draft"))
         );
         // One of them has another version or another name on Drive.
         for other in [
@@ -1255,30 +1275,44 @@ mod tests {
 
     /// The download found `draft` at `report` before its rename was reported.
     #[tokio::test]
-    async fn a_renamed_file_that_a_download_set_aside_already_keeps_its_drive_file() {
+    async fn a_file_renamed_just_before_a_download_keeps_the_new_drive_file() {
         const COPY: &str = "report.conflict-20260101T000000Z";
-        let (tmp, db, mapping_id) = setup().await;
-        let (root, conn) = (tmp.path(), db.connection());
-        for file in ["report", COPY] {
-            std::fs::write(root.join(file), "v").unwrap();
+        // Renamed over a file synced before, `draft` replaces it.
+        for (is_copied, synced_in, expected) in [
+            (true, 5, [Some(COPY), Some("report")]),
+            (false, 5, [None, Some("report")]),
+            (true, -5, [Some("report"), None]),
+            (false, -5, [Some("report"), None]),
+        ] {
+            let (tmp, db, mapping_id) = setup().await;
+            let (root, conn) = (tmp.path(), db.connection());
+            let draft = insert_synced(&db, mapping_id, "draft", ItemKind::File).await;
+            let report = insert_synced(&db, mapping_id, "report", ItemKind::File).await;
+            std::fs::write(root.join("report"), "v").unwrap();
+            let (size, md5) = crate::reconcile::fingerprint::compute_local(&root.join("report"))
+                .await
+                .unwrap();
+            let synced_at = unix_now() + synced_in;
+            items::update_fingerprint(conn, report, Some(size), Some(&md5), synced_at)
+                .await
+                .unwrap();
+            if is_copied {
+                std::fs::write(root.join(COPY), "mine").unwrap();
+                crate::state::conflicts::insert(conn, report, "report", COPY, 1)
+                    .await
+                    .unwrap();
+            }
+            let event = WatchEvent::Renamed {
+                from: root.join("draft"),
+                to: root.join("report"),
+            };
+            local_event(event, &db, mapping_id, root).await;
+            for (id, path) in [draft, report].into_iter().zip(expected) {
+                let item = items::get_by_id(conn, id).await.unwrap().unwrap();
+                let kept = (!renames::is_replaced(&item)).then_some(item.relative_path.as_str());
+                assert_eq!(kept, path, "{is_copied} {synced_in}");
+            }
         }
-        let draft = insert_synced(&db, mapping_id, "draft", ItemKind::File).await;
-        let report = insert_synced(&db, mapping_id, "report", ItemKind::File).await;
-        crate::state::conflicts::insert(conn, report, "report", COPY, 1)
-            .await
-            .unwrap();
-        let event = WatchEvent::Renamed {
-            from: root.join("draft"),
-            to: root.join("report"),
-        };
-        local_event(event, &db, mapping_id, root).await;
-        for (id, path) in [(draft, COPY), (report, "report")] {
-            let item = items::get_by_id(conn, id).await.unwrap().unwrap();
-            assert_eq!(item.relative_path, path);
-        }
-        assert_eq!(conflict_records(&db).await, 1);
-        let queued = ops::all(conn).await.unwrap();
-        assert!(queued.iter().all(|op| op.sync_item_id == draft));
     }
 
     /// `a` leaves the path when it is trashed or renamed, before or after `b` takes it.
