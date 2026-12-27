@@ -693,7 +693,7 @@ async fn execute(
             }
             // An upload without an answer may have created it.
             if let Some(creation) = ops::creation_of(db.connection(), item.id).await?
-                && link_creation(db, http, item.id, &creation).await?
+                && link_creation(db, http, batch_gate, item.id, &creation).await?
             {
                 item = item_of(db, op).await?;
             }
@@ -937,7 +937,7 @@ impl NewFile<'_> {
         let path = &self.item.relative_path;
         let earlier = ops::creation_of(conn, self.item.id).await?;
         if let Some(creation) = &earlier {
-            let linking = link_creation(self.db, self.http, self.item.id, creation);
+            let linking = self.link(creation);
             if self.while_marked(&creation.id, linking).await? {
                 return Ok(FirstUpload::Linked);
             }
@@ -977,6 +977,10 @@ impl NewFile<'_> {
         done
     }
 
+    async fn link(&self, creation: &Creation) -> Result<bool> {
+        link_creation(self.db, self.http, self.batch_gate, self.item.id, creation).await
+    }
+
     async fn create(&self, creation: &Creation) -> Result<FirstUpload> {
         let (conn, item) = (self.db.connection(), self.item.id);
         let (_, name) = split_parent(&creation.path);
@@ -986,7 +990,7 @@ impl NewFile<'_> {
             .upload(&local, self.parent_id, name, &creation.id);
         let file = match uploading.await {
             Err(e) if e.is_id_taken() => {
-                if link_creation(self.db, self.http, item, creation).await? {
+                if self.link(creation).await? {
                     return Ok(FirstUpload::Linked);
                 }
                 ops::forget_creation(conn, item).await?;
@@ -994,6 +998,8 @@ impl NewFile<'_> {
             }
             uploaded => uploaded?,
         };
+        // With its Drive id but not marked as sent yet, the row is that of a file to download.
+        let _linking = self.batch_gate.lock().await;
         renames::link_remote(conn, item, &file.id, &creation.path, unix_now()).await?;
         let hashed = (self.size, self.md5);
         record_uploaded(self.db, self.in_place, item, file, hashed).await?;
@@ -1056,6 +1062,7 @@ impl NewFile<'_> {
 async fn link_creation(
     db: &Db,
     http: &DriveHttp,
+    batch_gate: &Mutex<()>,
     item: items::ItemId,
     creation: &Creation,
 ) -> Result<bool> {
@@ -1066,6 +1073,7 @@ async fn link_creation(
         Some(there.meta.size.unwrap_or(0)),
         there.meta.md5.as_deref(),
     );
+    let _linking = batch_gate.lock().await;
     renames::link_creation(db.connection(), item, creation, size, md5, unix_now()).await?;
     Ok(true)
 }
@@ -1883,6 +1891,7 @@ mod tests {
         drive: wiremock::MockServer,
         root: tempfile::TempDir,
         in_flight: InFlightOps,
+        batch_gate: Arc<Mutex<()>>,
     }
 
     impl<F: Fn(&str) -> Result<()> + Send + Sync + 'static> Dispatch<F> {
@@ -1893,6 +1902,7 @@ mod tests {
                 drive: wiremock::MockServer::builder().start().await,
                 root: tempfile::tempdir().unwrap(),
                 in_flight: InFlightOps::new(),
+                batch_gate: Arc::default(),
             };
             dispatch.drive_answers(status).await;
             dispatch
@@ -1985,7 +1995,7 @@ mod tests {
                 LocalDeleteMode::Permanent,
                 Arc::default(),
                 SymlinkPolicy::Skip,
-                Arc::default(),
+                self.batch_gate.clone(),
             ));
             let deadline = Instant::now() + Duration::from_secs(20);
             while !done().await {
@@ -2004,6 +2014,40 @@ mod tests {
                 .iter()
                 .all(|op| op.next_attempt_at > now)
         }
+    }
+
+    /// A deletion applied in between would take it for a file to download.
+    #[tokio::test]
+    async fn a_created_file_is_linked_while_no_event_is_applied() {
+        let gate: Arc<Mutex<()>> = Arc::default();
+        let applying = Arc::new(std::sync::Mutex::new(None));
+        let mut d = Dispatch::new(200, {
+            let (gate, applying) = (gate.clone(), applying.clone());
+            move |_: &str| {
+                *applying.lock().unwrap() = gate.clone().try_lock_owned().ok();
+                Ok(())
+            }
+        })
+        .await;
+        d.batch_gate = gate;
+        d.push("a", Operation::Upload).await;
+        let conn = d.q.db.connection();
+        let row = async || {
+            let row = items::get_by_relative_path(conn, d.q.mapping_id, "a").await;
+            row.unwrap().unwrap()
+        };
+        items::detach_remote(conn, row().await.id).await.unwrap();
+        let created = async {
+            while d.engine.calls() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(row().await.remote_id, None);
+            assert!(applying.lock().unwrap().take().is_some());
+        };
+        let linked = d.run_until(async || row().await.remote_id.is_some());
+        tokio::join!(created, linked);
+        assert_eq!(row().await.state, items::ItemState::Synced);
     }
 
     fn unreachable(_: &str) -> Result<()> {
@@ -2077,6 +2121,7 @@ mod tests {
             drive: d.drive,
             root: d.root,
             in_flight: d.in_flight,
+            batch_gate: Arc::default(),
         };
         d.drive_answers(200).await;
         d.push("due.txt", Operation::RenameRemote).await;
