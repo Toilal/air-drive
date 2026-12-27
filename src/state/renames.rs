@@ -476,10 +476,12 @@ pub async fn never_sent_in(
 }
 
 /// Drop the row of an item deleted before it was on Drive, with those of what a folder
-/// contained. What was moved there from elsewhere on Drive is to be deleted there.
-pub async fn drop_never_sent(conn: &Connection, id: ItemId, now: i64) -> Result<()> {
+/// contained. What was moved there from elsewhere on Drive is to be deleted there, and so is
+/// a file that an upload may have created. `false` when the item itself is one of them.
+pub async fn drop_never_sent(conn: &Connection, id: ItemId, now: i64) -> Result<bool> {
     conn.call(move |c| {
         let tx = c.transaction()?;
+        let mut is_dropped = true;
         let item = tx
             .query_row(&format!("{ITEM} WHERE id = ?1"), [id.0], row_to_item)
             .optional()?;
@@ -490,10 +492,36 @@ pub async fn drop_never_sent(conn: &Connection, id: ItemId, now: i64) -> Result<
             }
             for row in subtree(&tx, item.mapping_id, &item.relative_path)? {
                 if row.remote_id.is_none() {
-                    delete(&tx, &row)?;
+                    drop_or_delete_on_drive(&tx, &row, now)?;
                 }
             }
+            is_dropped = tx
+                .query_row("SELECT 1 FROM sync_item WHERE id = ?1", [id.0], |_| Ok(()))
+                .optional()?
+                .is_none();
         }
+        tx.commit()?;
+        Ok(is_dropped)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Drop a row without a Drive id that nothing is left of on disk, unless an upload may have
+/// created its file, which is then to be deleted.
+fn drop_or_delete_on_drive(tx: &Transaction<'_>, row: &SyncItem, now: i64) -> rusqlite::Result<()> {
+    if ops::creation_in(tx, row.id)?.is_some() {
+        delete_on_drive(tx, row, now)
+    } else {
+        delete(tx, row)
+    }
+}
+
+/// [`drop_or_delete_on_drive`], for what a folder deleted on Drive contained.
+pub async fn drop_left_behind(conn: &Connection, row: SyncItem, now: i64) -> Result<()> {
+    conn.call(move |c| {
+        let tx = c.transaction()?;
+        drop_or_delete_on_drive(&tx, &row, now)?;
         tx.commit()?;
         Ok(())
     })

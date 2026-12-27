@@ -487,18 +487,20 @@ pub async fn drop_older(conn: &Connection, op: &PendingOperation) -> Result<()> 
 pub async fn record_sending(conn: &Connection, op: OpId, md5: &str) -> Result<()> {
     let md5 = md5.to_owned();
     conn.call(move |c| Ok(edit_upload(c, op, |payload| payload.add_sent(md5))))
-        .await?
+        .await??;
+    Ok(())
 }
 
 /// Keep in an `Upload` the Drive file it is about to create: whatever happens to the answer,
 /// that file is known by its id ([`creation_of`], [`created_by`]). `md5` is that of what it is
-/// about to send, as in [`record_sending`]. Both are synced to the disk.
+/// about to send, as in [`record_sending`]. Both are synced to the disk. `false` when the
+/// `Upload` is gone, the item having been deleted or replaced: nothing is to be sent.
 pub async fn record_creation(
     conn: &Connection,
     op: OpId,
     creation: &Creation,
     md5: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let (creation, md5) = (creation.clone(), md5.to_owned());
     conn.call(move |c| {
         synced(c, |c| {
@@ -515,7 +517,7 @@ fn edit_upload(
     c: &rusqlite::Connection,
     op: OpId,
     edit: impl FnOnce(&mut UploadPayload),
-) -> Result<()> {
+) -> Result<bool> {
     let stored: Option<Option<String>> = c
         .query_row(
             "SELECT payload FROM pending_operation WHERE id = ?1",
@@ -524,7 +526,7 @@ fn edit_upload(
         )
         .optional()?;
     let mut payload = match stored {
-        None => return Ok(()),
+        None => return Ok(false),
         Some(None) => UploadPayload::default(),
         Some(stored) => decode_payload(&stored)?,
     };
@@ -533,7 +535,7 @@ fn edit_upload(
         "UPDATE pending_operation SET payload = ?1 WHERE id = ?2",
         params![encode_payload(&payload), op.0],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// The Drive file that may have been created for an item which is not linked to it.

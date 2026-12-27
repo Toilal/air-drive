@@ -515,7 +515,7 @@ async fn settle_remote_deletion(
     let on_disk = |rel: &str| std::fs::symlink_metadata(local_root.join(rel)).is_ok();
     for row in renames::never_sent_in(conn, item.mapping_id, &item.relative_path).await? {
         if !on_disk(&row.relative_path) {
-            items::delete(conn, row.id).await?;
+            renames::drop_left_behind(conn, row, unix_now()).await?;
         }
     }
     Ok(())
@@ -919,7 +919,8 @@ struct NewFile<'a> {
 
 /// What the first upload of a file came to.
 enum FirstUpload {
-    /// It was created, or set aside for another file to keep its name.
+    /// It was created, set aside for another file to keep its name, or deleted before anything
+    /// was sent.
     Settled,
     /// It is linked to a file that Drive had already, to be updated like any other.
     Linked,
@@ -954,7 +955,9 @@ impl NewFile<'_> {
         };
         let path = path.clone();
         let creation = Creation { id, path };
-        ops::record_creation(conn, op.id, &creation, self.md5).await?;
+        if !ops::record_creation(conn, op.id, &creation, self.md5).await? {
+            return Ok(FirstUpload::Settled);
+        }
         self.while_marked(&creation.id, self.create(&creation))
             .await
     }

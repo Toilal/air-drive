@@ -138,6 +138,10 @@ pub struct Creations {
     pub answer_lost: bool,
     /// How long the answer takes to arrive.
     pub delay: Duration,
+    /// How many times ids for new files were asked for.
+    pub ids_asked: usize,
+    /// How long these ids take to arrive.
+    pub ids_delay: Duration,
 }
 
 /// How the mock answers the downloads of file contents.
@@ -741,7 +745,10 @@ impl Respond for GenerateIdsResponder {
         let count: usize = count.map_or(10, |(_, count)| count.parse().unwrap());
         let mut st = self.0.lock().unwrap();
         let ids: Vec<_> = (0..count).map(|_| st.mint_id("file")).collect();
-        ResponseTemplate::new(200).set_body_json(json!({ "ids": ids }))
+        st.creations.ids_asked += 1;
+        ResponseTemplate::new(200)
+            .set_delay(st.creations.ids_delay)
+            .set_body_json(json!({ "ids": ids }))
     }
 }
 
