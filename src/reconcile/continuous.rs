@@ -64,12 +64,10 @@ async fn delete_item(
             return Ok(false);
         }
         let conn = db.connection();
-        if item.remote_id.is_some() || ops::creation_of(conn, item.id).await?.is_some() {
-            ops::enqueue(conn, item.id, Operation::DeleteRemote, None, unix_now()).await?;
-        } else {
-            renames::drop_never_sent(db.connection(), item.id, unix_now()).await?;
-            return Ok(true);
+        if item.remote_id.is_none() {
+            return renames::drop_never_sent(conn, item.id, unix_now()).await;
         }
+        ops::enqueue(conn, item.id, Operation::DeleteRemote, None, unix_now()).await?;
     }
     Ok(false)
 }

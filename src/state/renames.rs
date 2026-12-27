@@ -185,6 +185,11 @@ pub(super) fn replace(tx: &Transaction<'_>, item: &SyncItem, now: i64) -> rusqli
         for row in elsewhere {
             replace(tx, &row, now)?;
         }
+        for row in subtree(tx, item.mapping_id, &item.relative_path)? {
+            if row.id != item.id && ops::creation_in(tx, row.id)?.is_some() {
+                replace(tx, &row, now)?;
+            }
+        }
         let mut imported: Vec<String> = Vec::new();
         for row in inside {
             if row.id == item.id {
@@ -409,11 +414,7 @@ pub async fn bring_back(
                     params![row.id.0, Operation::DeleteRemote.as_sql()],
                 )?;
             } else if !on_disk(&row.relative_path) {
-                if row.remote_id.is_none() {
-                    delete(&tx, &row)?;
-                } else {
-                    delete_on_drive(&tx, &row, now)?;
-                }
+                drop_or_delete_on_drive(&tx, &row, now)?;
             }
         }
         tx.commit()?;
@@ -429,7 +430,18 @@ fn delete_on_drive(tx: &Transaction<'_>, item: &SyncItem, now: i64) -> rusqlite:
     let was_there = item.trashed_at.is_none()
         && !item.is_import_pending()
         && !has_op(tx, item, Operation::WriteShortcut)?;
-    if was_there && !has_op(tx, item, Operation::DeleteRemote)? {
+    if !was_there {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2 AND attempts >= ?3",
+        params![
+            item.id.0,
+            Operation::DeleteRemote.as_sql(),
+            ops::MAX_ATTEMPTS
+        ],
+    )?;
+    if !has_op(tx, item, Operation::DeleteRemote)? {
         ops::insert(tx, item.id, Operation::DeleteRemote, None, now)?;
     }
     Ok(())
@@ -476,10 +488,12 @@ pub async fn never_sent_in(
 }
 
 /// Drop the row of an item deleted before it was on Drive, with those of what a folder
-/// contained. What was moved there from elsewhere on Drive is to be deleted there.
-pub async fn drop_never_sent(conn: &Connection, id: ItemId, now: i64) -> Result<()> {
+/// contained. What was moved there from elsewhere on Drive is to be deleted there, and so is
+/// a file that an upload may have created. `false` when the item itself is one of them.
+pub async fn drop_never_sent(conn: &Connection, id: ItemId, now: i64) -> Result<bool> {
     conn.call(move |c| {
         let tx = c.transaction()?;
+        let mut is_dropped = true;
         let item = tx
             .query_row(&format!("{ITEM} WHERE id = ?1"), [id.0], row_to_item)
             .optional()?;
@@ -490,10 +504,36 @@ pub async fn drop_never_sent(conn: &Connection, id: ItemId, now: i64) -> Result<
             }
             for row in subtree(&tx, item.mapping_id, &item.relative_path)? {
                 if row.remote_id.is_none() {
-                    delete(&tx, &row)?;
+                    drop_or_delete_on_drive(&tx, &row, now)?;
                 }
             }
+            is_dropped = tx
+                .query_row("SELECT 1 FROM sync_item WHERE id = ?1", [id.0], |_| Ok(()))
+                .optional()?
+                .is_none();
         }
+        tx.commit()?;
+        Ok(is_dropped)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// Settle a row that nothing is left of on disk: its item is to be deleted on Drive, or the row
+/// is dropped when neither Drive nor an upload without an answer can have put it there.
+fn drop_or_delete_on_drive(tx: &Transaction<'_>, row: &SyncItem, now: i64) -> rusqlite::Result<()> {
+    if row.remote_id.is_some() || ops::creation_in(tx, row.id)?.is_some() {
+        delete_on_drive(tx, row, now)
+    } else {
+        delete(tx, row)
+    }
+}
+
+/// [`drop_or_delete_on_drive`], for what a folder deleted on Drive contained.
+pub async fn drop_left_behind(conn: &Connection, row: SyncItem, now: i64) -> Result<()> {
+    conn.call(move |c| {
+        let tx = c.transaction()?;
+        drop_or_delete_on_drive(&tx, &row, now)?;
         tx.commit()?;
         Ok(())
     })
@@ -761,6 +801,19 @@ pub(super) mod tests {
             ops::enqueue(self.db.connection(), id, op, None, 1)
                 .await
                 .unwrap();
+        }
+
+        /// Add a file that an upload without an answer may have created.
+        pub async fn add_maybe_created(&self, path: &str) {
+            let item = self.add(path, None, ItemState::PendingLocal).await;
+            let conn = self.db.connection();
+            let upload = ops::enqueue(conn, item, Operation::Upload, None, 1).await;
+            let creation = ops::Creation {
+                id: format!("id of {path}"),
+                path: path.to_owned(),
+            };
+            let recorded = ops::record_creation(conn, upload.unwrap(), &creation, "v0").await;
+            assert!(recorded.unwrap());
         }
 
         pub async fn rename(&self, from: &str, to: &str) {
@@ -1144,6 +1197,51 @@ pub(super) mod tests {
                 "d/x/y = x/y: ",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn what_may_have_been_created_is_deleted_when_its_folder_is_brought_back() {
+        let s = State::new(&["d/"]).await;
+        s.add_maybe_created("d/a").await;
+        s.queue("d", Operation::DeleteRemote).await;
+        let conn = s.db.connection();
+        let brought_back = bring_back(conn, s.mapping_id, "d/x", |_: &str| false, 1).await;
+        assert!(brought_back.unwrap());
+        assert_eq!(
+            s.rows().await,
+            ["d = d/: ", "d/a = -: upload delete_remote"]
+        );
+    }
+
+    #[tokio::test]
+    async fn what_may_have_been_created_is_deleted_with_its_replaced_folder() {
+        let s = State::new(&["d/", "e/"]).await;
+        s.add_maybe_created("d/a").await;
+        s.rename("e", "d").await;
+        let replaced = [
+            "(replaced) = -: delete_remote",
+            "(replaced) = d/: delete_remote",
+        ];
+        let expected = [&replaced[..], &["d = e/: rename_remote"]].concat();
+        assert_eq!(s.rows().await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_deletion_given_up_is_queued_again() {
+        let s = State::new(&[]).await;
+        s.add_maybe_created("a").await;
+        let conn = s.db.connection();
+        for _ in 0..2 {
+            let id = s.id("a").await;
+            assert!(!drop_never_sent(conn, id, 1).await.unwrap());
+            assert_eq!(s.rows().await, ["a = -: upload delete_remote"]);
+            let left = ops::all(conn).await.unwrap();
+            assert_eq!(left.last().unwrap().attempts, 0);
+            for _ in 0..ops::MAX_ATTEMPTS {
+                let deletion = left.last().unwrap().id;
+                ops::mark_attempt(conn, deletion, None, 1).await.unwrap();
+            }
+        }
     }
 
     #[tokio::test]

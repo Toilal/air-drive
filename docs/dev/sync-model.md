@@ -201,8 +201,9 @@ by then, by the first that finds it:
   another id is made, and the file is created again.
 
 Until then, the row counts as one that may be on Drive. A local rename since the path sent
-queues a `rename_remote` once it is linked, a deletion queues a `delete_remote`, which looks for
-the id too, and a program that saves by renaming a new file over it updates it.
+queues a `rename_remote` once it is linked, a deletion, of the file or of a folder it is in by
+then, queues a `delete_remote`, which looks for the id too, and a program that saves by renaming
+a new file over it updates it. A file deleted or replaced before its id is kept is not sent.
 
 A file created on Drive between the look-up and the upload leaves two files of the same name
 there, both kept.

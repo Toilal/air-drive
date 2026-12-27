@@ -3877,6 +3877,120 @@ async fn us2_23_file_deleted_while_stopped_after_a_creation_without_an_answer_le
     s.converges(&[("kept.txt", "kept.txt", V0)]).await;
 }
 
+/// How a new file leaves the synced folder.
+#[derive(Clone, Copy, PartialEq)]
+enum Leaves {
+    Deleted,
+    Ignored,
+    WithItsFolder,
+}
+
+/// A new file leaves the synced folder while its first upload is prepared, or while Drive
+/// creates it.
+async fn leaves_during_its_first_upload(leaves: Leaves) {
+    let first_upload = async |is_prepared: bool| {
+        let mut s = Synced::start(&["d/"]).await;
+        s.wait_first_poll().await;
+        let slow = Duration::from_secs(3);
+        s.creations(|c| {
+            *(if is_prepared {
+                &mut c.ids_delay
+            } else {
+                &mut c.delay
+            }) = slow
+        });
+        s.write("d/a.txt", b"v0");
+        let started = wait_until(T_LOCAL_TO_REMOTE, || async {
+            if is_prepared {
+                s.mock.state.lock().unwrap().creations.ids_asked > 0
+            } else {
+                s.live().len() > 1
+            }
+        });
+        assert!(started.await);
+        match leaves {
+            Leaves::Deleted => std::fs::remove_file(s.local("d/a.txt")).unwrap(),
+            Leaves::Ignored => s.rename("d/a.txt", "d/a.txt~"),
+            Leaves::WithItsFolder => s.move_out("d"),
+        }
+        tokio::time::sleep(slow + Duration::from_secs(1)).await;
+        s.nothing_waits().await;
+        if leaves == Leaves::Ignored {
+            assert_eq!(std::fs::read(s.local("d/a.txt~")).unwrap(), b"v0");
+            std::fs::remove_file(s.local("d/a.txt~")).unwrap();
+        }
+        s.uploads += usize::from(!is_prepared);
+        let left = [("d", "d", FOLDER)];
+        let left = &left[usize::from(leaves == Leaves::WithItsFolder)..];
+        s.converges(left).await;
+    };
+    tokio::join!(first_upload(true), first_upload(false));
+}
+
+#[tokio::test]
+async fn us2_23_file_deleted_during_its_first_upload_leaves_drive() {
+    leaves_during_its_first_upload(Leaves::Deleted).await;
+}
+
+#[tokio::test]
+async fn us2_23_file_given_an_ignored_name_during_its_first_upload_leaves_drive() {
+    leaves_during_its_first_upload(Leaves::Ignored).await;
+}
+
+#[tokio::test]
+async fn us2_23_file_moved_out_with_its_folder_during_its_first_upload_leaves_drive() {
+    leaves_during_its_first_upload(Leaves::WithItsFolder).await;
+}
+
+#[tokio::test]
+async fn us2_23_file_replaced_by_a_synced_one_before_its_creation_is_not_sent() {
+    let s = Synced::start(&["b.txt"]).await;
+    s.wait_first_poll().await;
+    s.creations(|c| c.ids_delay = Duration::from_secs(4));
+    s.write("a.txt", b"v1");
+    let prepared = wait_until(T_LOCAL_TO_REMOTE, || async {
+        s.mock.state.lock().unwrap().creations.ids_asked > 0
+    });
+    assert!(prepared.await);
+    s.rename("b.txt", "a.txt");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    s.nothing_waits().await;
+    s.converges(&[("a.txt", "b.txt", V0)]).await;
+}
+
+#[tokio::test]
+async fn us2_23_file_deleted_before_its_first_upload_is_not_sent() {
+    let s = Synced::start(&[]).await;
+    s.wait_first_poll().await;
+    s.cli("pause");
+    s.write("a.txt", b"v0");
+    s.wait_queued("upload", 1).await;
+    std::fs::remove_file(s.local("a.txt")).unwrap();
+    s.nothing_waits().await;
+    s.cli("resume");
+    s.converges(&[]).await;
+}
+
+/// The folder is on Drive already, or not yet.
+#[tokio::test]
+async fn us2_23_file_whose_creation_got_no_answer_leaves_drive_with_the_folder_it_was_moved_to() {
+    let leaves = async |folder: &[&str]| {
+        let mut s = Synced::paused_after_a_creation_without_an_answer_beside(folder).await;
+        s.know_the_created_file();
+        if folder.is_empty() {
+            std::fs::create_dir(s.local("d")).unwrap();
+            s.wait_row("d").await;
+        }
+        s.rename_seen("a.txt", "d/a.txt").await;
+        s.move_out("d");
+        s.wait_queued("delete_remote", 1).await;
+        s.cli("resume");
+        s.nothing_waits().await;
+        s.converges(&[]).await;
+    };
+    tokio::join!(leaves(&["d/"]), leaves(&[]));
+}
+
 #[tokio::test]
 async fn us2_23_save_by_a_rename_over_a_file_whose_creation_got_no_answer_updates_it() {
     let s = Synced::paused_after_a_creation_without_an_answer().await;
