@@ -430,7 +430,18 @@ fn delete_on_drive(tx: &Transaction<'_>, item: &SyncItem, now: i64) -> rusqlite:
     let was_there = item.trashed_at.is_none()
         && !item.is_import_pending()
         && !has_op(tx, item, Operation::WriteShortcut)?;
-    if was_there && !has_op(tx, item, Operation::DeleteRemote)? {
+    if !was_there {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM pending_operation WHERE sync_item_id = ?1 AND op = ?2 AND attempts >= ?3",
+        params![
+            item.id.0,
+            Operation::DeleteRemote.as_sql(),
+            ops::MAX_ATTEMPTS
+        ],
+    )?;
+    if !has_op(tx, item, Operation::DeleteRemote)? {
         ops::insert(tx, item.id, Operation::DeleteRemote, None, now)?;
     }
     Ok(())
@@ -1213,6 +1224,24 @@ pub(super) mod tests {
         ];
         let expected = [&replaced[..], &["d = e/: rename_remote"]].concat();
         assert_eq!(s.rows().await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_deletion_given_up_is_queued_again() {
+        let s = State::new(&[]).await;
+        s.add_maybe_created("a").await;
+        let conn = s.db.connection();
+        for _ in 0..2 {
+            let id = s.id("a").await;
+            assert!(!drop_never_sent(conn, id, 1).await.unwrap());
+            assert_eq!(s.rows().await, ["a = -: upload delete_remote"]);
+            let left = ops::all(conn).await.unwrap();
+            assert_eq!(left.last().unwrap().attempts, 0);
+            for _ in 0..ops::MAX_ATTEMPTS {
+                let deletion = left.last().unwrap().id;
+                ops::mark_attempt(conn, deletion, None, 1).await.unwrap();
+            }
+        }
     }
 
     #[tokio::test]
