@@ -35,12 +35,13 @@ use std::path::{Path, PathBuf};
 use crate::engine::RemoteFile;
 use crate::engine::staging::{is_there, rename_to_free_path, sync_folder_of};
 use crate::error::{Error, Result};
+use crate::reconcile::fingerprint;
 use crate::state::Db;
 use crate::state::conflicts;
-use crate::state::items::{self, ItemId, SyncItem};
+use crate::state::items::{self, ItemId, ItemKind, SyncItem};
 use crate::state::mapping::MappingId;
 use crate::state::ops::{self, Operation};
-use crate::state::{clashes, unix_now};
+use crate::state::{clashes, renames, unix_now};
 
 /// The longest file name that the usual filesystems take.
 const MAX_NAME_BYTES: usize = 255;
@@ -195,6 +196,88 @@ pub async fn give_name_to(
     Ok(())
 }
 
+/// Have the local file of `item`, just renamed to `path`, leave that name to the Drive file whose
+/// row is there and which is not on disk yet. `false`, and nothing is done, when there is none.
+///
+/// With the same content, the local file becomes that Drive file. Otherwise, it is kept as the
+/// local version of a conflict, with its row. The download may have come before the rename was
+/// reported, and set it aside already.
+pub async fn yield_to_new_on_drive(
+    db: &Db,
+    local_root: &Path,
+    item: &SyncItem,
+    path: &str,
+) -> Result<bool> {
+    let (conn, now) = (db.connection(), unix_now());
+    let Some(there) = items::get_by_relative_path(conn, item.mapping_id, path)
+        .await?
+        .filter(|there| there.id != item.id && there.kind == ItemKind::File)
+    else {
+        return Ok(false);
+    };
+    if !there.is_import_pending() {
+        let Some(copy) = copy_without_row(db, local_root, &there).await? else {
+            return Ok(false);
+        };
+        renames::follow_local(conn, item.id, &copy, now).await?;
+        return Ok(true);
+    }
+    let is_new = there.remote_id != item.remote_id
+        && ops::is_queued(conn, there.id, Operation::Download).await?;
+    if !is_new {
+        return Ok(false);
+    }
+    let local = local_root.join(path);
+    if is_duplicate(db, item, &there, &local).await? {
+        clashes::merge_into(conn, item.mapping_id, there.id, &item.relative_path, now).await?;
+        return Ok(true);
+    }
+    let made = NotedRename::make(db, item.mapping_id, local_root, &local, now).await?;
+    let aside = clashes::set_aside_renamed(conn, item, there.id, path, &made.to, now);
+    if let Err(e) = aside.await {
+        made.undo().await?;
+        return Err(e);
+    }
+    tracing::warn!(
+        canonical = %path,
+        conflict = %made.to,
+        "a file was renamed to the name of a new one on Drive, and is kept as a conflict"
+    );
+    Ok(true)
+}
+
+/// The local version of an open conflict of `item` that is on disk and that no row is about.
+async fn copy_without_row(db: &Db, local_root: &Path, item: &SyncItem) -> Result<Option<String>> {
+    let conn = db.connection();
+    for record in conflicts::list_unresolved(conn).await? {
+        let copy = record.conflict_relative_path;
+        if record.sync_item_id == item.id
+            && record.original_relative_path == item.relative_path
+            && is_there(&local_root.join(&copy))
+            && items::get_by_relative_path(conn, item.mapping_id, &copy)
+                .await?
+                .is_none()
+        {
+            return Ok(Some(copy));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the file at `local`, that of `item`, is the version that `new` has on Drive, both
+/// having there the last version and the name known here.
+async fn is_duplicate(db: &Db, item: &SyncItem, new: &SyncItem, local: &Path) -> Result<bool> {
+    let conn = db.connection();
+    let is_known = new.size == std::fs::metadata(local).ok().map(|file| file.len() as i64)
+        && !ops::is_queued(conn, item.id, Operation::Download).await?
+        && !ops::is_queued(conn, item.id, Operation::RenameLocal).await?
+        && !ops::is_queued(conn, new.id, Operation::RenameLocal).await?;
+    Ok(is_known
+        && fingerprint::compute_local(local)
+            .await
+            .is_ok_and(|(_, md5)| new.md5 == Some(md5)))
+}
+
 /// The rename of a local file to its conflict name, noted in the state until the conflict is
 /// recorded: after a stop between the two, [`undo_noted_renames`] undoes it. That of a file
 /// whose path is not UTF-8 is not noted, as the state does not tell its exact name.
@@ -254,7 +337,8 @@ impl<'a> NotedRename<'a> {
     }
 }
 
-/// Give back their name to the files that [`move_aside`] or [`give_name_to`] renamed before the
+/// Give back their name to the files that [`move_aside`], [`give_name_to`] or
+/// [`yield_to_new_on_drive`] renamed before the
 /// daemon was stopped, their conflict not being recorded. What set them aside is still to be
 /// done, and opens the conflict again if there is still one.
 ///
@@ -303,9 +387,10 @@ fn free_conflict_path(canonical: &Path, mut unix_now: i64) -> PathBuf {
     }
 }
 
-/// Whether the rename of `from`, the path of `item`, to `to` is the one [`open_conflict`]
-/// [`move_aside`] or [`give_name_to`] made. The user can make the same one later: `from` then holds nothing any more, while
-/// the version from Drive is there, or on its way, after the daemon's.
+/// Whether the rename of `from`, the path of `item`, to `to` is the one [`open_conflict`],
+/// [`move_aside`], [`give_name_to`] or [`yield_to_new_on_drive`] made. The user can make the same
+/// one later: `from` then holds nothing any more, while the version from Drive is there, or on its
+/// way, after the daemon's.
 pub async fn set_aside(
     db: &Db,
     local_root: &Path,

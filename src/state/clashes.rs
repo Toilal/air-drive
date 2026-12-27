@@ -79,6 +79,32 @@ pub async fn set_aside(
     .map_err(Into::into)
 }
 
+/// The local file of `item` was renamed to `path`, the one of `keeper`, then to `copy` on disk,
+/// for `keeper` to be written there: have the row of `item` follow it, and open their conflict. It
+/// is synced to the disk, as in [`set_aside`].
+pub async fn set_aside_renamed(
+    conn: &Connection,
+    item: &SyncItem,
+    keeper: ItemId,
+    path: &str,
+    copy: &str,
+    now: i64,
+) -> Result<()> {
+    let (item, path, copy) = (item.clone(), path.to_owned(), copy.to_owned());
+    conn.call(move |c| {
+        synced(c, |c| {
+            let tx = c.transaction()?;
+            follow(&tx, item.id, &copy, now)?;
+            conflicts::reopen(&tx, keeper, keeper, &path, &copy, now)?;
+            conflicts::forget_noted(&tx, item.mapping_id, &copy)?;
+            tx.commit()?;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(Into::into)
+}
+
 /// The local file of `item` was renamed from `from` to `to` on disk, for a new Drive file to
 /// take its name: open their conflict, and queue the download of that file, on a row of its
 /// own. `false`, and nothing is done, when `item` is not a new file at `from` any more, or when
@@ -195,7 +221,7 @@ pub async fn merge_into(
                 && !is_to_be_written(&tx, &there)?
             {
                 conflicts::hand_over(&tx, there.id, keeper)?;
-                if there.remote_id.is_some() {
+                if there.remote_id.is_some() || ops::creation_in(&tx, there.id)?.is_some() {
                     replace(&tx, &there, now)?;
                 } else {
                     delete(&tx, &there)?;

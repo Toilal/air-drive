@@ -195,6 +195,12 @@ pub async fn apply_local(
                     if !conflict::set_aside(db, local_root, item.id, &from_rel, &to_rel)
                         .await? =>
                 {
+                    if item.kind == ItemKind::File
+                        && classify_local(&to, local_root, symlinks) == Some(LocalKind::File)
+                        && conflict::yield_to_new_on_drive(db, local_root, &item, &to_rel).await?
+                    {
+                        return Ok(());
+                    }
                     let conn = db.connection();
                     renames::follow_local(conn, item.id, &to_rel, unix_now()).await?;
                     // The start-up scan missed them at their former path.
@@ -1151,6 +1157,128 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// `draft` renamed to `report`, the name of a new Drive file whose version is `v1`. Returns
+    /// the open conflicts, and the paths of the Drive files with what is queued for them.
+    async fn renamed_to_a_new_drive_file(
+        content: &str,
+        queued: &[(&str, Operation)],
+    ) -> (usize, Vec<(String, String, Operation)>) {
+        let (tmp, db, mapping_id) = setup().await;
+        let (root, conn) = (tmp.path().join("root"), db.connection());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("report"), content).unwrap();
+        insert_synced(&db, mapping_id, "draft", ItemKind::File).await;
+        let new = insert_synced(&db, mapping_id, "report", ItemKind::File).await;
+        let theirs = tmp.path().join("theirs");
+        std::fs::write(&theirs, "v1").unwrap();
+        let (size, md5) = crate::reconcile::fingerprint::compute_local(&theirs)
+            .await
+            .unwrap();
+        items::update_fingerprint(conn, new, Some(size), Some(&md5), 0)
+            .await
+            .unwrap();
+        items::set_state(conn, new, ItemState::PendingLocal)
+            .await
+            .unwrap();
+        ops::enqueue(conn, new, Operation::Download, None, 1)
+            .await
+            .unwrap();
+        for (path, op) in queued {
+            let item = items::get_by_relative_path(conn, mapping_id, path).await;
+            let id = item.unwrap().unwrap().id;
+            ops::enqueue(conn, id, *op, None, 1).await.unwrap();
+        }
+        let event = WatchEvent::Renamed {
+            from: root.join("draft"),
+            to: root.join("report"),
+        };
+        local_event(event, &db, mapping_id, &root).await;
+
+        let mut left = Vec::new();
+        for op in ops::all(conn).await.unwrap() {
+            let item = items::get_by_id(conn, op.sync_item_id).await;
+            let item = item.unwrap().unwrap();
+            let path = &item.relative_path;
+            let path = match path.split_once(".conflict-") {
+                Some((name, _)) => {
+                    assert!(root.join(path).is_file());
+                    format!("{name}.conflict")
+                }
+                None if renames::is_replaced(&item) => "replaced".to_owned(),
+                None => path.clone(),
+            };
+            left.push((path, item.remote_id.unwrap(), op.op));
+        }
+        left.sort_by_key(|(path, _, op)| (path.clone(), op.as_sql()));
+        let open = conflict_records(&db).await;
+        (open, left)
+    }
+
+    async fn conflict_records(db: &Db) -> usize {
+        let open = crate::state::conflicts::list_unresolved(db.connection()).await;
+        open.unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn a_file_renamed_to_the_name_of_a_new_drive_file_is_it_or_a_conflict_copy() {
+        let named = |path: &str, id: &str, op| (path.to_owned(), id.to_owned(), op);
+        let download = named("report", "report", Operation::Download);
+        assert_eq!(
+            renamed_to_a_new_drive_file("v0", &[]).await,
+            (
+                1,
+                vec![
+                    download.clone(),
+                    named("report.conflict", "draft", Operation::RenameRemote),
+                    named("report.conflict", "draft", Operation::Upload),
+                ]
+            )
+        );
+        let deletion = named("replaced", "draft", Operation::DeleteRemote);
+        assert_eq!(
+            renamed_to_a_new_drive_file("v1", &[]).await,
+            (0, vec![deletion, download])
+        );
+        // One of them has another version or another name on Drive.
+        for other in [
+            ("draft", Operation::Download),
+            ("draft", Operation::RenameLocal),
+            ("report", Operation::RenameLocal),
+        ] {
+            let (conflicts, left) = renamed_to_a_new_drive_file("v1", &[other]).await;
+            assert_eq!(conflicts, 1, "{other:?}");
+            assert!(left.iter().all(|(_, _, op)| *op != Operation::DeleteRemote));
+        }
+    }
+
+    /// The download found `draft` at `report` before its rename was reported.
+    #[tokio::test]
+    async fn a_renamed_file_that_a_download_set_aside_already_keeps_its_drive_file() {
+        const COPY: &str = "report.conflict-20260101T000000Z";
+        let (tmp, db, mapping_id) = setup().await;
+        let (root, conn) = (tmp.path(), db.connection());
+        for file in ["report", COPY] {
+            std::fs::write(root.join(file), "v").unwrap();
+        }
+        let draft = insert_synced(&db, mapping_id, "draft", ItemKind::File).await;
+        let report = insert_synced(&db, mapping_id, "report", ItemKind::File).await;
+        crate::state::conflicts::insert(conn, report, "report", COPY, 1)
+            .await
+            .unwrap();
+        let event = WatchEvent::Renamed {
+            from: root.join("draft"),
+            to: root.join("report"),
+        };
+        local_event(event, &db, mapping_id, root).await;
+        for (id, path) in [(draft, COPY), (report, "report")] {
+            let item = items::get_by_id(conn, id).await.unwrap().unwrap();
+            assert_eq!(item.relative_path, path);
+        }
+        assert_eq!(conflict_records(&db).await, 1);
+        let queued = ops::all(conn).await.unwrap();
+        assert!(queued.iter().all(|op| op.sync_item_id == draft));
     }
 
     /// `a` leaves the path when it is trashed or renamed, before or after `b` takes it.

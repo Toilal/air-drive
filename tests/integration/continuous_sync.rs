@@ -5592,6 +5592,58 @@ async fn us2_18_rename_on_drive_onto_the_same_content_leaves_one_file() {
         .await;
 }
 
+/// A local file renamed to `report.txt`, a file of `content` just created on Drive that is not
+/// downloaded yet.
+async fn renamed_to_a_new_drive_file(from: &str, content: &[u8]) -> Synced {
+    let mut s = Synced::start_held(&["d/", "d/draft.txt"], Held::Paused).await;
+    s.wait_first_poll().await;
+    if from != "d/draft.txt" {
+        s.write(from, b"v0");
+        s.wait_queued("upload", 1).await;
+    }
+    let new = s.mock.insert_file(Some(&s.root_id), "report.txt", content);
+    s.ids.insert("report.txt".to_owned(), new);
+    s.wait_downloads(1, 0).await;
+    s.rename(from, "report.txt");
+    s
+}
+
+#[tokio::test]
+async fn us2_18_local_rename_to_the_name_of_a_new_drive_file_keeps_both() {
+    let s = renamed_to_a_new_drive_file("d/draft.txt", b"mine").await;
+    let copy = s.wait_copy("report.txt").await;
+    s.release(Held::Paused);
+    s.converges(&[
+        ("d", "d", FOLDER),
+        (&copy, "d/draft.txt", V0),
+        ("report.txt", "report.txt", MINE),
+    ])
+    .await;
+
+    let s = renamed_to_a_new_drive_file("not_sent.txt", b"mine").await;
+    let copy = s.wait_copy("report.txt").await;
+    s.release(Held::Paused);
+    s.converges(&[
+        ("d", "d", FOLDER),
+        ("d/draft.txt", "d/draft.txt", V0),
+        (&copy, "new", V0),
+        ("report.txt", "report.txt", MINE),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn us2_18_local_rename_to_the_name_of_the_same_new_drive_file_leaves_one_file() {
+    let s = renamed_to_a_new_drive_file("d/draft.txt", b"v0").await;
+    s.wait_queued("delete_remote", 1).await;
+    s.release(Held::Paused);
+    s.nothing_waits().await;
+    assert_eq!(s.conflicts(), []);
+    assert!(s.is_trashed("d/draft.txt"));
+    s.converges(&[("d", "d", FOLDER), ("report.txt", "report.txt", V0)])
+        .await;
+}
+
 /// The local file has the content the renamed one is about to lose.
 #[tokio::test]
 async fn us2_18_file_changed_and_renamed_on_drive_keeps_a_local_file() {
