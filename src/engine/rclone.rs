@@ -47,7 +47,9 @@ use tokio::process::Command;
 use crate::config::RemoteDeleteMode;
 use crate::drive::auth::{RcloneToken, TokenProvider};
 use crate::drive::http::DriveHttp;
-use crate::engine::http::{OnDrive, check_version, in_trash, parse_remote_file, version_to_keep};
+use crate::engine::http::{
+    OnDrive, check_version, in_trash, parse_remote_file, remove, version_to_keep,
+};
 use crate::engine::staging::{self, Staged};
 use crate::engine::{BulkDownload, Deleted, RemoteFile, SyncEngine, Updated};
 use crate::error::{Error, Result};
@@ -446,10 +448,7 @@ impl SyncEngine for RcloneEngine {
         // to resolve it, and reports "directory not found". This mirrors
         // `remove_dir_remote` and `HttpEngine::delete_remote`, keeping the two
         // engines substitutable (principle IV).
-        match self.delete_mode {
-            RemoteDeleteMode::Trash => crate::drive::metadata::trash(&self.http, remote_id).await?,
-            RemoteDeleteMode::Permanent => self.http.delete(&format!("files/{remote_id}")).await?,
-        }
+        remove(&self.http, self.delete_mode, remote_id).await?;
         Ok(Deleted::Done)
     }
 
@@ -472,10 +471,7 @@ impl SyncEngine for RcloneEngine {
         // `rclone delete` removes files, not a directory itself; address the
         // (expected-empty) folder by id via the Drive API, honouring the same
         // trash-vs-permanent policy as file deletes.
-        match self.delete_mode {
-            RemoteDeleteMode::Trash => crate::drive::metadata::trash(&self.http, remote_id).await,
-            RemoteDeleteMode::Permanent => self.http.delete(&format!("files/{remote_id}")).await,
-        }
+        remove(&self.http, self.delete_mode, remote_id).await
     }
 
     async fn bulk_download(
@@ -721,6 +717,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "file-abc",
             })))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -736,8 +733,6 @@ mod tests {
             RemoteDeleteMode::Trash,
         );
 
-        // No DELETE mock is mounted: if the engine issued one, wiremock would 404
-        // and `delete_remote` would error. A clean return proves it PATCHed.
         engine.delete_remote("file-abc", None).await.unwrap();
     }
 

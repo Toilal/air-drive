@@ -288,14 +288,16 @@ Drive backend addresses by path, so it cannot locate an object given only its id
 (the same reason `rename_remote` goes straight to the Drive API). The trashed/
 deleted echo that later returns from `changes.list` is dropped by the `in_flight`
 tracker, which is consulted before both the `removed` and `trashed` branches of
-`apply_remote`.
+`apply_remote`. An item that no longer exists on Drive (`404`) is deleted already: it
+is a success, and its rows are settled as after any deletion.
 
 **Files the user doesn't own.** Trashing a file requires ownership, so
 propagating a local delete of a merely-shared file fails with `403
 insufficientFilePermissions`. That error is permanent (never retried). The
 dispatcher falls back to **"Remove from My Drive"** — a `files.update` clearing
 the file's parents, which unlinks it from the user's tree (the owner keeps their
-copy), matching the local deletion. If even that is refused (e.g. the file lives
+copy), matching the local deletion. One erased or no longer shared meanwhile is
+settled in the same way. If even that is refused (e.g. the file lives
 in a folder the user doesn't own), the dispatcher gives up gracefully: it marks
 the `sync_item` `skipped` so neither side re-syncs it and logs an actionable
 warning, rather than looping on a delete that can never succeed.

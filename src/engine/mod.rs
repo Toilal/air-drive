@@ -136,7 +136,7 @@ pub trait SyncEngine: Send + Sync + 'static {
     /// implementation MUST compare them with the version Drive has just before it deletes the
     /// file, and delete nothing when Drive has another one. The file is deleted when it is in
     /// Drive's trash already, when Drive does not tell the md5, or refuses to for a reason
-    /// about the file.
+    /// about the file. One that no longer exists on Drive is [`Deleted::Done`].
     async fn delete_remote(&self, remote_id: &str, versions: Option<&[String]>) -> Result<Deleted>;
 
     /// Create an empty folder on Drive under `remote_parent_id` and return its
@@ -147,6 +147,7 @@ pub trait SyncEngine: Send + Sync + 'static {
 
     /// Remove a remote folder (Drive trash) by id. Callers MUST delete a
     /// folder's children first; this only removes the (expected-empty) folder.
+    /// One that no longer exists on Drive is a success.
     async fn remove_dir_remote(&self, remote_id: &str) -> Result<()>;
 
     /// **Bootstrap-only.** Download `items`, each at its `rel_path` below
@@ -185,6 +186,14 @@ mod tests {
     use crate::drive::http::DriveHttp;
 
     fn engines(drive: &MockServer, root: &Path) -> [Box<dyn SyncEngine>; 2] {
+        engines_with(drive, root, RemoteDeleteMode::Trash)
+    }
+
+    fn engines_with(
+        drive: &MockServer,
+        root: &Path,
+        mode: RemoteDeleteMode,
+    ) -> [Box<dyn SyncEngine>; 2] {
         let token = Arc::new(StaticToken::new("t"));
         let http = DriveHttp::with_bases(token.clone(), drive.uri(), drive.uri()).unwrap();
         let binary = rclone::RcloneBinary {
@@ -192,7 +201,6 @@ mod tests {
             version: "1.65.0".into(),
             source: rclone::RcloneSource::Path,
         };
-        let mode = RemoteDeleteMode::Trash;
         let root = root.to_owned();
         [
             Box::new(http::HttpEngine::new(http.clone(), mode)),
@@ -381,6 +389,28 @@ mod tests {
             let (deleted, methods) = delete(engine, unreadable, Some(&known)).await;
             deleted.unwrap_err();
             assert_eq!(methods, "GET");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_item_already_gone_from_drive_is_deleted() {
+        for mode in [RemoteDeleteMode::Trash, RemoteDeleteMode::Permanent] {
+            for (status, is_done) in [(404, true), (403, false), (400, false)] {
+                let drive = MockServer::builder().start().await;
+                let mock = Mock::given(wiremock::matchers::any());
+                let mock = mock.respond_with(ResponseTemplate::new(status));
+                mock.mount(&drive).await;
+                let dir = tempfile::tempdir().unwrap();
+                let versions = ["v1".to_owned()];
+                for engine in engines_with(&drive, dir.path(), mode) {
+                    for versions in [None, Some(&versions[..])] {
+                        let deleted = engine.delete_remote("f", versions).await;
+                        assert_eq!(deleted.is_ok(), is_done, "{mode:?} {status}");
+                    }
+                    let removed = engine.remove_dir_remote("d").await;
+                    assert_eq!(removed.is_ok(), is_done, "{mode:?} {status}");
+                }
+            }
         }
     }
 }
