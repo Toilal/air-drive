@@ -768,10 +768,10 @@ async fn execute(
                     Err(e) => return Err(e),
                 }
             } else {
-                // Not on Drive — just drop the row.
-                staging::sync_folders_above(&local_root.join(&item.relative_path), local_root)
-                    .await;
-                items::delete(db.connection(), item.id).await?;
+                // Not on Drive.
+                let _settling = batch_gate.lock().await;
+                let left = vec![item.id];
+                settle_remote_deletion(db, local_root, ignore, symlinks, &item, left).await?;
             }
         }
 
@@ -2014,6 +2014,23 @@ mod tests {
                 .iter()
                 .all(|op| op.next_attempt_at > now)
         }
+    }
+
+    /// The deletion runs before the upload queued since.
+    #[tokio::test]
+    async fn a_file_that_was_never_created_is_sent_when_it_is_back_before_its_deletion_runs() {
+        let d = Dispatch::new(200, |_| Ok(())).await;
+        d.push("a", Operation::DeleteRemote).await;
+        let conn = d.q.db.connection();
+        let row = async || items::get_by_relative_path(conn, d.q.mapping_id, "a").await;
+        let id = row().await.unwrap().unwrap().id;
+        items::detach_remote(conn, id).await.unwrap();
+        ops::enqueue(conn, id, Operation::Upload, None, 2)
+            .await
+            .unwrap();
+        d.run_until(async || d.queued().await.is_empty()).await;
+        let sent = row().await.unwrap().map(|row| row.remote_id);
+        assert_eq!(sent, Some(Some("id of a".to_owned())));
     }
 
     /// A deletion applied in between would take it for a file to download.
